@@ -30,8 +30,15 @@ def apply_budget(cfg: DictConfig) -> None:
         batch_cap = budget.get('max_target_batch_size')
         if batch_cap is not None:
             cfg.model.training.batch_size = min(int(batch_cap), int(cfg.model.training.batch_size))
+    
     name = str(cfg.attack.name)
-    overrides = OmegaConf.to_container(budget.get('attack_overrides', {}).get(name, {}), resolve=True)
+    raw = budget.get('attack_overrides', {}).get(name, {})
+    overrides = (
+        OmegaConf.to_container(raw, resolve=True)
+        if OmegaConf.is_config(raw)
+        else dict(raw)
+    )
+    
     for key, value in dict(overrides or {}).items():
         path = f'attack.{key}'
         if OmegaConf.select(cfg, path) is None and '.' not in str(key):

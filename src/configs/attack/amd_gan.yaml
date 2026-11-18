@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # Hydra configs/attack/amd_gan.yaml
 # action=train_attack -> AMDGANFeatureAttack.train(config=..., seed=..., gpu=...)
 # action=evaluate_attack -> registry constructs AMDGANFeatureAttack from settings.
@@ -38,6 +39,6 @@ checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.va
 # Must not overwrite GAN coordinates before independent gatekeeper verification.
 # The inherited FeatureSpaceAttack finalizer still protects victim packets,
 # padding, and exact authoritative float64 <-> float32 consistency.
-discrete_projection: true
+physical_finalizer: lattice
 clip_ranges: ${dataset.clip_ranges}
 immutable_features: ${dataset.immutable_features}

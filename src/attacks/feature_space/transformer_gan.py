@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import json as _json
 import logging
 import os
 from pathlib import Path
@@ -29,7 +30,10 @@ from torch import nn
 
 from attacks.base import AttackResult, FeatureSpaceAttack
 from core.registry import DATASETS, register_attack
-from core.provenance import trained_generator_provenance, verify_generator_artifact_provenance
+from core.provenance import (
+    authorized_attack_training_indices, trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
 from orchestrator.device import configure_process_device
 
 
@@ -259,7 +263,7 @@ class TransformerGANAttack(FeatureSpaceAttack):
         feature_names: Sequence[str] = (),
         immutable_features: Sequence[str] = (),
         clip_ranges: Mapping[str, tuple[float, float]] | None = None,
-        discrete_projection: bool = False,
+        physical_finalizer: str = "auto",
         seed: int | None = None,
         device: str = "auto",
         checkpoint: str | None = None,
@@ -295,7 +299,7 @@ class TransformerGANAttack(FeatureSpaceAttack):
             "feature_names": names,
             "immutable_features": immutable,
             "clip_ranges": dict(clip_ranges or {}),
-            "discrete_projection": bool(discrete_projection),
+            "physical_finalizer": physical_finalizer,
         }
         base_initializer = super().__init__
         signature = inspect.signature(base_initializer)
@@ -576,7 +580,6 @@ class TransformerGANAttack(FeatureSpaceAttack):
         classifier = config.get(source_role, {})
         if not isinstance(classifier, Mapping) or not classifier.get('checkpoint'):
             raise ValueError(f"{source_role}.checkpoint is required for generator training")
-        import json as _json
         source_path = Path(str(classifier['checkpoint']).format(seed=seed))
         sidecar_path = source_path.parent / 'training_provenance.json'
         if not sidecar_path.is_file():
@@ -594,7 +597,6 @@ class TransformerGANAttack(FeatureSpaceAttack):
         if not callable(getattr(dataset, "raw_arrays", None)):
             raise TypeError("Registered dataset must provide raw_arrays()")
         raw, labels = dataset.raw_arrays()
-        from core.provenance import authorized_attack_training_indices
         training_indices = authorized_attack_training_indices(
             dataset, np.asarray(labels), config, seed, role=source_role,
         )
@@ -649,7 +651,7 @@ class TransformerGANAttack(FeatureSpaceAttack):
             feature_names=names,
             immutable_features=attack_cfg.get("immutable_features", ()),
             clip_ranges=attack_cfg.get("clip_ranges"),
-            discrete_projection=bool(attack_cfg.get("discrete_projection", False)),
+            physical_finalizer=attack_cfg.get("physical_finalizer", "auto"),
             seed=seed,
             device=str(device),
             checkpoint=attack_cfg.get("checkpoint"),

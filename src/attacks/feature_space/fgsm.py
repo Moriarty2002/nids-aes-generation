@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.budget_mode import require_finite
 from core.exceptions import IncompatibleThreatModelError
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
@@ -35,7 +36,9 @@ class FGSMAttack(FeatureSpaceAttack):
     when the endpoint attacker is allowed to modify that packet. The ``DIR``
     channel itself and configured immutable fields are always frozen. Full RFC
     and physical realizability checks remain post-generation work for the
-    EvaluationEngine's UniversalConstraintGatekeeper.
+    EvaluationEngine's UniversalConstraintGatekeeper. The canonical NIDS
+    final-proposal adapter chooses physical values within the original budget,
+    and this adaptation is not Goodfellow's projection.
     """
     hard_budget_norm = "linf"
 
@@ -60,6 +63,9 @@ class FGSMAttack(FeatureSpaceAttack):
             raise ValueError("feature_names must not contain duplicates")
         if self.target_label is not None:
             self.targeted = True
+        # Full physical validation belongs to generation preflight, before any
+        # model forward. Raw equation probes and Lee's mask-only helper need
+        # construction without a physical-generation request.
 
     def generate(self, x: Any, y: Any, **kwargs: Any) -> AttackResult:
         """Generate one masked FGSM step, allocating only this batch on the model device."""
@@ -114,6 +120,8 @@ class FGSMAttack(FeatureSpaceAttack):
                 gradient = torch.autograd.grad(
                     objective, x_leaf, only_inputs=True, retain_graph=False, create_graph=False
                 )[0].detach()
+                if self.budget_mode == 'unbounded':
+                    require_finite(logits, objective, gradient)
 
                 with torch.no_grad():
                     # FGSM starts from delta=0: no random initialization.

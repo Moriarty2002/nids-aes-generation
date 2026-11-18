@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: transformer_gan
 variant: "transformer_d${.model_dim}_h${.num_heads}_l${.num_layers}_z${.noise_dim}_ff${.feedforward_dim}"
 
@@ -27,6 +28,6 @@ learning_rate: 0.0001
 
 # Experiment checkpoint path is stable across train_attack/evaluate_attack runs.
 checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"
-discrete_projection: true
+physical_finalizer: lattice
 clip_ranges: ${dataset.clip_ranges}
 immutable_features: ${dataset.immutable_features}

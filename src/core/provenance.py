@@ -8,13 +8,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import struct
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
+from attacks.budget_mode import training_configuration
 from core.exceptions import ConfigurationError
+from workflow.seeds import role_seed
 
 SPLIT_VERSION = 1
 
@@ -305,7 +309,6 @@ def split_indices(manifest: Mapping[str, Any], dataset: Any, partition: str) -> 
 def validate_registered_split_protocol(manifest: Mapping[str, Any],
                                        config: Mapping[str, Any], worker_seed: int) -> None:
     """Check caller claims against an identity-verified checkpoint split."""
-    from workflow.seeds import role_seed
     saved = manifest['split_policy']
     options = dict(config.get('data_split') or {})
     budget = str((config.get('budget') or {}).get('name', 'smoke'))
@@ -343,7 +346,6 @@ def authorized_attack_training_indices(dataset: Any, labels: np.ndarray,
     config_block = config.get(role)
     if not isinstance(config_block, Mapping) or not config_block.get('checkpoint'):
         raise ConfigurationError(f'{role}.checkpoint is required for train_attack provenance')
-    from workflow.seeds import role_seed
     source_seed = role_seed(config, 'surrogate' if role == 'surrogate_model' else 'target', seed)
     checkpoint = Path(str(config_block['checkpoint']).format(seed=int(source_seed)))
     if not checkpoint.is_file():
@@ -399,8 +401,6 @@ def _update_fitted_estimator_digest(digest: Any, value: Any, ancestors: set[int]
     their explicit __getstate__ arrays, not Python object addresses. Numeric
     buffers are hashed in bounded pieces; any unsupported state fails closed.
     """
-    import struct
-
     cls = type(value)
     typ = (cls.__module__ + '.' + cls.__qualname__).encode('utf-8')
     digest.update(len(typ).to_bytes(4, 'big') + typ)
@@ -494,8 +494,6 @@ def frozen_model_state_sha256(wrapper: Any) -> str:
     Pickler writes to a digest sink so it never materializes an extra giant
     serialized estimator in RAM. Must be called after fit, before detector fit.
     """
-    import torch
-
     digest = hashlib.sha256()
     if isinstance(getattr(wrapper, 'model', None), torch.nn.Module):
         digest.update(b'nids:pytorch-state-v1\0')
@@ -547,7 +545,7 @@ def generator_artifact_provenance(
         raise ConfigurationError('Generator requires exact authorized surrogate-state fingerprint')
     if not manifest.get('train_ids'):
         raise ConfigurationError('Generator provenance requires explicit nonempty training IDs')
-    attack = dict(attack_config)
+    attack = training_configuration(attack_config)
     attack.pop('checkpoint', None)
     attack.pop('output_dir', None)  # relocatable raw-PCAP output, not an algorithm input
     attack.pop('variant', None)

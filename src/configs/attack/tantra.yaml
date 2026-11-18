@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # Place at configs/attack/tantra.yaml (matching MIRAGE's attack group schema).
 # Paired preprocessing must re-extract float64 physical_features + valid_mask.
 name: tantra

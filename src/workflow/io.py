@@ -94,6 +94,7 @@ def _normalization_from_checkpoint(
     dataset_feature_names: tuple[str, ...],
     *,
     role: str,
+    require_unfloored_positive_std: bool = False,
 ) -> FeatureNormalization:
     feature_names = tuple(str(x) for x in checkpoint_data["feature_names"])
     if feature_names != dataset_feature_names:
@@ -103,6 +104,13 @@ def _normalization_from_checkpoint(
         )
     mean = np.asarray(checkpoint_data["normalization_mean"], dtype=np.float32)
     std = np.asarray(checkpoint_data["normalization_std"], dtype=np.float32)
+    if require_unfloored_positive_std:
+        raw_std = np.asarray(checkpoint_data["normalization_std"], dtype=np.float64)
+        if (mean.shape != std.shape or mean.size not in (len(feature_names), 20*len(feature_names))
+                or not np.isfinite(mean).all() or not np.isfinite(raw_std).all()
+                or np.any(raw_std <= 0) or not np.isfinite(std).all()
+                or np.any(std < np.float32(1e-12))):
+            raise ValueError(f"{role} normalization is invalid or would be silently floored")
     return FeatureNormalization(mean=mean, std=std, feature_names=feature_names)
 
 

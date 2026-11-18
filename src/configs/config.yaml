@@ -15,9 +15,9 @@ gpu: cpu
 gpu_partitions: [cpu]
 seeds: [1, 2, 3, 4, 5]
 parallel_workers: 5
-# auto: TTY stage bars / redirected stage milestones; on: force enabled;
+# auto: TTY stage bars / redirected stage milestones - on: force enabled;
 # off: no status snapshots or live renderer (file logging remains active).
-progress: auto
+progress: on
 
 # Null = independent worker replicate; explicit integer = frozen artifact or
 # RNG role shared across experiments. For paired attack comparisons, freeze

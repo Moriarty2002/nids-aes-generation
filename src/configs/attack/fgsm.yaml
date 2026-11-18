@@ -1,3 +1,5 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
+# Original FGSM optimizer with the mandatory NIDS physical final-proposal adapter.
 name: fgsm
 epsilon: 0.01
 targeted: false
@@ -5,4 +7,6 @@ target_label: null
 clip_min: null
 clip_max: null
 immutable_features: ${dataset.immutable_features}
-variant: "eps${attack.epsilon}"
+clip_ranges: ${dataset.clip_ranges}
+physical_finalizer: auto
+variant: "eps${attack.epsilon}_${attack.physical_finalizer}"

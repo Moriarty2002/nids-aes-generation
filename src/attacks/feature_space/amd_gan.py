@@ -16,10 +16,13 @@ Topology: flat physical packet features or masked (B,T,F); no raw PCAP.
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
+import json
 import logging
 import math
 import os
+import pickle
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -29,6 +32,10 @@ import shap
 import torch
 from scipy.stats import spearmanr
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix,
+    f1_score, precision_recall_fscore_support,
+)
 from torch import nn
 from torch.nn import functional as F
 
@@ -230,7 +237,6 @@ def _classifier_schema(
     sidecar = path.parent / "training_provenance.json"
     if not sidecar.is_file():
         raise ValueError(f"Classifier schema provenance missing: {sidecar}; retrain classifier")
-    import json
     checkpoint = json.loads(sidecar.read_text(encoding="utf-8"))
     input_shape = tuple(int(v) for v in checkpoint.get("input_shape", ()))
     if len(input_shape) not in (1, 2) or any(v < 1 for v in input_shape):
@@ -301,7 +307,7 @@ class AMDGANFeatureAttack(FeatureSpaceAttack):
         feature_names: Sequence[str] = (),
         immutable_features: Sequence[str] = (),
         clip_ranges: Mapping[str, tuple[float, float]] | None = None,
-        discrete_projection: bool = False,
+        physical_finalizer: str = "auto",
         checkpoint: str | None = None,
         config: Mapping[str, Any] | None = None,
         **kwargs: Any,
@@ -318,7 +324,7 @@ class AMDGANFeatureAttack(FeatureSpaceAttack):
         self.config = config
         self.checkpoint = checkpoint
         base_kwargs = {
-            "discrete_projection": bool(discrete_projection),
+            "physical_finalizer": physical_finalizer,
             "clip_ranges": dict(clip_ranges or {}),
             "feature_names": tuple(str(name).upper() for name in feature_names),
             "immutable_features": tuple(str(name).upper() for name in immutable_features),
@@ -759,7 +765,7 @@ class AMDGANFeatureAttack(FeatureSpaceAttack):
             "learning_rate_large", "learning_rate_small", "learning_rate_nano",
             "xai_threshold", "xai_samples", "xai_trees", "max_categories",
             "target_label", "immutable_features", "feature_names",
-            "clip_ranges", "discrete_projection", "checkpoint",
+            "clip_ranges", "physical_finalizer", "checkpoint",
         )
         params = {name: attack_cfg[name] for name in supported if name in attack_cfg}
         params["seed"] = int(seed)
@@ -1038,7 +1044,6 @@ class AMDGANFeatureAttack(FeatureSpaceAttack):
         test supports are explicit. Split membership must be validated by the
         experiment owner before calling; provided train/test IDs must not overlap.
         """
-        from sklearn.metrics import accuracy_score, f1_score
         if (not train_sample_ids or not test_sample_ids or
                 len(set(map(str, train_sample_ids))) != len(train_sample_ids) or
                 len(set(map(str, test_sample_ids))) != len(test_sample_ids) or
@@ -1101,9 +1106,6 @@ class AMDGANFeatureAttack(FeatureSpaceAttack):
         coerced to classify fabricated flows. This independent in-memory RF is
         a packet-level robustness diagnostic, distinct from TSTR and feasible ASR.
         """
-        import hashlib
-        import pickle
-        from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, precision_recall_fscore_support
         if (not train_sample_ids or not test_sample_ids or
                 len(set(train_sample_ids)) != len(train_sample_ids) or
                 len(set(test_sample_ids)) != len(test_sample_ids) or

@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: bim
 epsilon: 0.01
 alpha: 0.002
@@ -8,3 +9,4 @@ clip_min: null
 clip_max: null
 immutable_features: ${dataset.immutable_features}
 variant: "eps${attack.epsilon}_alpha${attack.alpha}_steps${attack.steps}"
+physical_finalizer: auto

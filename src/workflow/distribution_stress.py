@@ -16,6 +16,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from attacks.budget_mode import validate_configuration
+from attacks.feature_space.amd_gan import ciciomt_scenarios, plan_class_populations
 from core.exceptions import ConfigurationError
 from core.provenance import (
     _file_sha256, generator_artifact_provenance, load_split_manifest,
@@ -39,6 +41,7 @@ def distribution_stress_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     produces TSTR diagnostic metrics, not feasible-ASR or target scores.
     """
     cfg = _cfg(config)
+    validate_configuration(cfg['attack'], action='evaluate_distribution_stress')
     if cfg.get('attack', {}).get('name') != 'amd_gan':
         raise ConfigurationError('Distribution stress requires the AMD-GAN class-specific recipe')
     configure_process_device(gpu)
@@ -127,7 +130,7 @@ def distribution_stress_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     classifier_trees = int(study_cfg.get('classifier_trees', 100))
     if samples_per_class < 1 or classifier_trees < 1:
         raise ConfigurationError('Distribution study size and diagnostic classifier trees must be positive')
-    from attacks.feature_space.amd_gan import ciciomt_scenarios, plan_class_populations
+
     populations = study_cfg.get('populations') or ciciomt_scenarios()
     count_scale = float(study_cfg.get('count_scale', .001 if str(cfg.get('budget',{}).get('name','smoke')) == 'smoke' else 1.))
     planned = plan_class_populations(populations, target_meta['class_mapping'], scale=count_scale)

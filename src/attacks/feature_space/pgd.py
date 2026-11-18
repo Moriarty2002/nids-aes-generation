@@ -7,11 +7,12 @@ import numpy as np
 import torch
 
 from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.budget_mode import require_finite
 from core.exceptions import IncompatibleThreatModelError
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
 from ._linf_utils import (classification_loss, immutable_feature_mask,
-                         project_linf_delta, validate_target_label)
+                         project_linf_delta, project_box_delta, validate_target_label)
 
 
 @dataclass
@@ -69,6 +70,9 @@ class PGDAttack(FeatureSpaceAttack):
         delta: torch.Tensor,
         perturbation_mask: torch.Tensor,
     ) -> torch.Tensor:
+        if self.budget_mode == 'unbounded':
+            return project_box_delta(x0, delta, perturbation_mask,
+                clip_min=self.clip_min, clip_max=self.clip_max, feature_names=self.feature_names)
         return project_linf_delta(
             x0, delta, perturbation_mask, epsilon=self.epsilon,
             clip_min=self.clip_min, clip_max=self.clip_max, feature_names=self.feature_names,
@@ -137,8 +141,11 @@ class PGDAttack(FeatureSpaceAttack):
             generator = torch.Generator(device=model.device)
             generator.manual_seed(int(seed))
 
-        delta = torch.empty_like(x0)
-        delta.uniform_(-self.epsilon, self.epsilon, generator=generator)
+        # No uniform law exists on an unlimited ball. This explicitly declared
+        # unprojected adaptation starts clean while native random-start PGD stands.
+        delta = torch.zeros_like(x0) if self.budget_mode == 'unbounded' else torch.empty_like(x0)
+        if self.budget_mode == 'native':
+            delta.uniform_(-self.epsilon, self.epsilon, generator=generator)
         delta = self._projection(x0, delta, perturbation_mask).detach()
 
         # Deliberately no gatekeeper, rule projection, or protocol validation is
@@ -150,6 +157,8 @@ class PGDAttack(FeatureSpaceAttack):
             loss = classification_loss(logits, target)
 
             grad = torch.autograd.grad(loss, delta, only_inputs=True, retain_graph=False)[0].detach()
+            if self.budget_mode == 'unbounded':
+                require_finite(logits, loss, grad)
             with torch.no_grad():
                 direction = -1.0 if effective_targeted else 1.0
                 delta.add_(direction * self.alpha * grad.sign())

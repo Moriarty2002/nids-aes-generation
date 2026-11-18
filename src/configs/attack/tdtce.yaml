@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: tdtce
 # Table 1 AdaLN-G I (N=6, image p=4). Here a patch is four ORDERED
 # packet tokens, not a 2-D image square. The train-only surrogate, masks,
@@ -24,7 +25,7 @@ weight_pre: 1.0
 weight_mahal: 0.1
 targeted: true
 target_label: 0
-discrete_projection: true
+physical_finalizer: lattice
 clip_ranges: ${dataset.clip_ranges} # set to null to disable clipping
 immutable_features: ${dataset.immutable_features}
 mahalanobis_full_cov_max_dim: 512

@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.budget_mode import require_finite
 from core.exceptions import IncompatibleThreatModelError
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
@@ -16,6 +17,7 @@ from ._linf_utils import (
     immutable_feature_mask,
     predicted_labels,
     project_linf_delta,
+    project_box_delta,
     resolve_target,
     validate_target_label,
 )
@@ -122,17 +124,23 @@ class BIMAttack(FeatureSpaceAttack):
                     gradient = torch.autograd.grad(
                         objective, delta, only_inputs=True, retain_graph=False, create_graph=False
                     )[0].detach()
+                    if self.budget_mode == 'unbounded':
+                        require_finite(logits, objective, gradient)
 
                     with torch.no_grad():
                         delta = delta + float(self.alpha) * gradient.sign()
                         # Mask on every update before and after projection, so a box
                         # clamp cannot perturb DIR or victim-owned packet metadata.
                         delta = delta * mask
-                        delta = project_linf_delta(
+                        # Radius-free BIM retains finite signed updates/box/mask;
+                        # it is an experimental ablation, not bounded BIM.
+                        projector = project_linf_delta if self.budget_mode == 'native' else project_box_delta
+                        radius = {'epsilon': self.epsilon} if self.budget_mode == 'native' else {}
+                        delta = projector(
                             x0,
                             delta,
                             mask,
-                            epsilon=self.epsilon,
+                            **radius,
                             clip_min=self.clip_min,
                             clip_max=self.clip_max,
                             feature_names=self.feature_names,

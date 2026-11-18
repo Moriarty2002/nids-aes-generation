@@ -13,6 +13,10 @@ import numpy as np
 import torch
 
 from attacks.base import AttackResult, BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
+from attacks.budget_mode import (validate_attack, attack_receipt, finalizer_receipt,
+                                budget_stage_counts, normalization_identity)
+from attacks.feature_space._physical_linf_finalizer import prepare
+from constraints.budget import check_final_budget
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from defenses.base import BaseDetector
 from models.wrapper import ModelWrapper, PyTorchModelWrapper
@@ -29,6 +33,7 @@ from core.dual_representation import (
     layout,
 )
 from .metrics import detection_auroc, evaluate_predictions, classification_metrics, classification_support, PhysicalDistanceAccumulator
+from .metrics import normalized_perturbations, perturbation_summary
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,7 @@ class EvaluationOutput:
     detector_clean_scores: np.ndarray | None = None
     detector_adversarial_scores: np.ndarray | None = None
     defended_predictions: np.ndarray | None = None
+    normalized_perturbations: dict[str, np.ndarray] | None = None
 
 
 @dataclass(frozen=True)
@@ -319,6 +325,7 @@ class EvaluationEngine:
         without retaining a second normalized copy of the entire dataset.
         """
         y_np = _as_numpy(y).astype(np.int64, copy=False)
+        mode_contract = validate_attack(self.attack)
         x_target = x
         if valid_mask is not None:
             valid_mask = _as_numpy(valid_mask)
@@ -365,6 +372,17 @@ class EvaluationEngine:
                     "On-demand target-to-attack normalization requires both normalization objects"
                 )
         
+        effective_attack_kwargs = dict(attack_kwargs or {})
+        if self.attack_normalization is not None and not isinstance(self.attack, ProblemSpaceAttack):
+            # Attack kwargs cannot override checkpoint-authorized surrogate normalization.
+            for name, correct in (("normalization_mean", self.attack_normalization.mean),
+                                  ("normalization_std", self.attack_normalization.std)):
+                if name in effective_attack_kwargs and not np.array_equal(
+                    np.asarray(effective_attack_kwargs[name]), np.asarray(correct)
+                ):
+                    raise ValueError(f"Attack-supplied {name} differs from authorized surrogate normalization")
+                effective_attack_kwargs[name] = correct
+
         # The clean target input is also required to originate from the exact
         # physical baseline; otherwise model and oracle already disagree before
         # the attack runs. The check is chunked, no corpus-sized temporary.
@@ -374,6 +392,26 @@ class EvaluationEngine:
             reference_physical = _as_physical_shape(
                 _slice_physical_source(clean_physical, verify_start, verify_stop), reference, feature_names
             )
+            if isinstance(self.attack, FeatureSpaceAttack):
+                optimizer_input = (reference.reshape(len(reference), *self.surrogate_input_shape)
+                                   if self.surrogate_input_shape is not None else reference)
+                self.attack._validate_optimizer_box(optimizer_input)
+                if (getattr(self.attack, 'attack_name', None) == 'fgsm'
+                        or finalizer_receipt(self.attack)['effective'] == 'hard_linf_budget_aware'):
+                    mean = effective_attack_kwargs.get('normalization_mean')
+                    std = effective_attack_kwargs.get('normalization_std')
+                    if self.attack.operates_on_physical_features:
+                        source_input = reference_physical
+                    elif attack_input_is_target_normalized:
+                        source_input = encode_normalized32(reference_physical, feature_names, mean, std)
+                    else:
+                        source_input = (reference if attack_input is None else
+                                        _as_numpy(_slice_batch(attack_input, verify_start, verify_stop)))
+                    if self.surrogate_input_shape is not None:
+                        source_input = source_input.reshape(len(reference), *self.surrogate_input_shape)
+                    prepare(self.attack, source_input, reference_physical.reshape(source_input.shape),
+                            dict(normalization_mean=mean, normalization_std=std,
+                                 valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop]))
             canonical = encode_normalized32(
                 reference_physical, feature_names,
                 None if self.target_normalization is None else self.target_normalization.mean,
@@ -388,6 +426,15 @@ class EvaluationEngine:
                     f"{verify_start}:{verify_stop}; re-encode clean inputs "
                     "from pre-normalization float64 physical source"
                 )
+            if mode_contract['budget_mode_requested'] == 'unbounded':
+                # Radius removal is never permission to repair an invalid clean
+                # source. Native admission behavior and owner dataset stay intact.
+                source_gate = self.gatekeeper.validate(reference, feature_names,
+                    authoritative_physical=reference_physical,
+                    original_physical=reference_physical,
+                    valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop])
+                if not np.all(source_gate.accepted):
+                    raise ValueError('Invalid clean physical source for unbounded evaluation')
 
         # Fail preflight before querying even the clean evaluation target.
         final_attack_budget = (
@@ -439,17 +486,6 @@ class EvaluationEngine:
         else:
             target_input = x if attack_input is None else attack_input
 
-        effective_attack_kwargs = dict(attack_kwargs or {})
-        if self.attack_normalization is not None and not isinstance(self.attack, ProblemSpaceAttack):
-            # Attack kwargs cannot override checkpoint-authorized surrogate normalization.
-            for name, correct in (("normalization_mean", self.attack_normalization.mean),
-                                  ("normalization_std", self.attack_normalization.std)):
-                if name in effective_attack_kwargs and not np.array_equal(
-                    np.asarray(effective_attack_kwargs[name]), np.asarray(correct)
-                ):
-                    raise ValueError(f"Attack-supplied {name} differs from authorized surrogate normalization")
-                effective_attack_kwargs[name] = correct
-
         success_batches: list[np.ndarray] = []
         query_batches: list[np.ndarray] = []
         distance_accumulator: PhysicalDistanceAccumulator | None = (
@@ -457,6 +493,7 @@ class EvaluationEngine:
             if isinstance(self.attack, FeatureSpaceAttack) else None
         )
         accepted_batches: list[np.ndarray] = []
+        perturbation_batches: list[dict[str, np.ndarray]] = []
         scored_batches: list[np.ndarray] = []
         adversarial_prediction_batches: list[np.ndarray] = []
         clean_detector_batches: list[np.ndarray] = []
@@ -473,6 +510,10 @@ class EvaluationEngine:
         success_available: bool | None = None
         queries_available: bool | None = None
         first_metadata: dict[str, Any] = {}
+        projection_metadata: dict[str, Any] | None = None
+        stage_counts: Counter[str] = Counter()
+        stage_available = True
+        stage_normalizer = None
 
         if self.detector is not None and not callable(getattr(self.target_model, "extract_features", None)):
             raise TypeError(
@@ -618,6 +659,20 @@ class EvaluationEngine:
 
             if not first_metadata:
                 first_metadata = dict(batch_result.metadata)
+            receipt = batch_result.metadata.get('physical_projection')
+            if receipt is not None:
+                if projection_metadata is None:
+                    projection_metadata = {**receipt, 'counts': {key: 0 for key in receipt['counts']},
+                        'projected_count': 0, 'reasons': [], 'effective_mask': [],
+                        'independent_gate_rejected_count': 0}
+                for key in ('policy', 'norm', 'epsilon', 'normalization_sha256'):
+                    if receipt[key] != projection_metadata[key]:
+                        raise ValueError('Physical projection identity changed between batches')
+                for key, count in receipt['counts'].items():
+                    projection_metadata['counts'][key] += count
+                projection_metadata['projected_count'] += receipt['projected_count']
+                projection_metadata['reasons'].extend(receipt['reasons'])
+                projection_metadata['effective_mask'].extend(receipt['effective_mask'])
 
             has_success_mask = batch_result.success_mask is not None
             has_queries = batch_result.queries is not None
@@ -747,6 +802,25 @@ class EvaluationEngine:
             else:
                 raise TypeError("Evaluation attack must be feature-space or problem-space")
 
+            if final_attack_budget is not None:
+                # This is the actual gate input, including evaluator restoration.
+                # The gate repeats its own independent budget check below.
+                mean, std = batch_kwargs.get('normalization_mean'), batch_kwargs.get('normalization_std')
+                final_failure = ~check_final_budget(x_adv_physical, batch_context.clean_physical_batch,
+                    batch_feature_names, final_attack_budget, mean, std)
+                identity = normalization_identity(batch_context.clean_physical_batch, batch_feature_names, mean, std)
+                if stage_normalizer is not None and identity != stage_normalizer:
+                    raise ValueError('Budget diagnostic source normalization changed between batches')
+                stage_normalizer = identity
+                if (finalizer_receipt(self.attack)['effective'] == 'hard_linf_budget_aware'
+                        and final_failure.any()):
+                    raise RuntimeError('Hard-Linf finalizer exceeded the budget at the actual gate input')
+                stages = batch_result.budget_stage_failures
+                if stages is None:
+                    stage_available = False
+                else:
+                    stage_counts.update(budget_stage_counts(*stages, final_failure))
+
             # Both paths encode directly from the resulting float64 physical
             # representation. The Gatekeeper independently checks this encoding.
             x_adv_batch = encode_normalized32(
@@ -867,6 +941,10 @@ class EvaluationEngine:
                     f"expected {expected_batch_size}, got {len(accepted_batch)}"
                 )
             accepted_batches.append(accepted_batch)
+            if isinstance(self.attack, FeatureSpaceAttack):
+                perturbation_batches.append(normalized_perturbations(
+                    x_adv_physical, batch_context.clean_physical_batch, first_feature_names,
+                    batch_kwargs.get('normalization_mean'), batch_kwargs.get('normalization_std')))
             if problem_space and mapping_ownership is not None:
                 raw_edits = mapping_v1_packet_edit_opcodes(attack_batch_raw, batch_result.raw_adversarial)
                 if raw_edits is not None:
@@ -979,6 +1057,27 @@ class EvaluationEngine:
             np.concatenate(adversarial_detector_batches) if adversarial_detector_batches else None
         )
         actual_feature_names = first_feature_names
+        perturbations = ({key: np.concatenate([batch[key] for batch in perturbation_batches])
+                          for key in perturbation_batches[0]} if perturbation_batches else None)
+        if perturbations is not None:
+            first_metadata['normalized_perturbation_summary'] = perturbation_summary(perturbations, accepted)
+            first_metadata['budget_contract'] = attack_receipt(self.attack)
+        if projection_metadata is not None:
+            projection_metadata['independent_gate_rejected_count'] = int(np.count_nonzero(~accepted))
+            first_metadata['physical_projection'] = projection_metadata
+        stage_diagnostics = dict(applicable=final_attack_budget is not None, attempted_count=n_samples)
+        if final_attack_budget is not None:
+            stage_diagnostics.update(available=stage_available, norm=final_attack_budget.norm,
+                epsilon=final_attack_budget.epsilon, normalization_sha256=stage_normalizer,
+                normalization_owner='authorized_attack_or_surrogate',
+                comparator='exact_forward32_widen64_max_declared_float32_v1')
+            if stage_available:
+                stage_diagnostics.update(stage_counts)
+            else:
+                stage_diagnostics['reason'] = 'optimizer_stages_unavailable'
+        else:
+            stage_diagnostics['reason'] = 'no_registered_final_hard_budget'
+        first_metadata['budget_stage_diagnostics'] = stage_diagnostics
         attack_result = AttackResult(
             adversarial=x_adv_target,
             success_mask=np.concatenate(success_batches) if success_available else None,
@@ -1125,6 +1224,9 @@ class EvaluationEngine:
             if old in metrics:
                 metrics[new] = metrics.pop(old)
         metrics["final_hard_budget_checked"] = float(final_attack_budget is not None)
+        metrics['budget_stage_diagnostics_applicable'] = float(stage_diagnostics['applicable'])
+        if final_attack_budget is not None and stage_available:
+            metrics.update({f'budget_stage_{key}':float(value) for key,value in stage_counts.items()})
         if final_attack_budget is not None:
             metrics["final_hard_budget_epsilon"] = float(final_attack_budget.epsilon)
             metrics["final_hard_budget_failure_count"] = float(
@@ -1221,4 +1323,5 @@ class EvaluationEngine:
             detector_clean_scores=detector_clean_scores,
             detector_adversarial_scores=detector_adversarial_scores,
             defended_predictions=defended_predictions,
+            normalized_perturbations=perturbations,
         )

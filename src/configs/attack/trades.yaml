@@ -1,9 +1,10 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # @package attack
 name: trades
 epsilon: 0.04
 alpha: 0.01
 steps: 10
 trades_beta: 6.0
-discrete_projection: false
+physical_finalizer: continuous
 immutable_features: ${dataset.immutable_features}
 variant: "eps${.epsilon}_steps${.steps}"

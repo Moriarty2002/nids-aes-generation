@@ -11,6 +11,9 @@ import torch
 from models.wrapper import ModelWrapper
 from core.dual_representation import decode_physical64, encode_normalized32, layout
 from constraints.budget import FinalAttackBudget
+from attacks.budget_mode import validate_attack, attack_receipt, finalizer_receipt, capture_budget_stages
+from src.attacks.feature_space._linf_utils import project_box_delta
+from src.attacks.feature_space._physical_linf_finalizer import finalize, prepare
 
 
 @dataclass
@@ -24,6 +27,7 @@ class AttackResult:
     feature_names: tuple[str, ...] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     authoritative_physical: np.ndarray | torch.Tensor | None = None
+    budget_stage_failures: tuple[np.ndarray, np.ndarray] | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("adversarial", "raw_adversarial", "success_mask", "authoritative_physical"):
@@ -70,7 +74,7 @@ class BaseAttack(ABC):
 class FeatureSpaceAttack(BaseAttack):
     """Base class for normalized feature-space attacks.
 
-    ``discrete_projection`` is an optional *post-generation* transformation.  It
+    ``physical_finalizer`` selects a *post-generation* transformation. It
     is deliberately separate from the attack objective and from the universal
     constraint gatekeeper: attacks optimize their continuous feature-space
     objective first, then this optional adapter snaps selected physical fields
@@ -83,7 +87,8 @@ class FeatureSpaceAttack(BaseAttack):
     not inherit this class and are unaffected.
     """
 
-    discrete_projection: bool = False
+    physical_finalizer: str = 'auto'
+    budget_mode: str = 'native'
     clip_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
     feature_names: tuple[str, ...] = ()
     immutable_features: tuple[str, ...] = ()
@@ -106,11 +111,11 @@ class FeatureSpaceAttack(BaseAttack):
         super().__init_subclass__(**kwargs)
 
         implementation = cls.__dict__.get("generate")
-        if implementation is None or getattr(implementation, "_discrete_projector_wrapped", False):
+        if implementation is None or getattr(implementation, "_physical_finalizer_wrapped", False):
             return
 
         @wraps(implementation)
-        def _generate_with_discrete_projection(
+        def _generate_with_physical_finalizer(
             self: "FeatureSpaceAttack",
             *args: Any,
             **call_kwargs: Any,
@@ -118,6 +123,13 @@ class FeatureSpaceAttack(BaseAttack):
             # Engine supplies the unquantized physical baseline. Never forward
             # this internal argument to concrete PGD/gradient-attack methods.
             clean_authoritative = call_kwargs.pop("_clean_authoritative_physical", None)
+            validate_attack(self)
+            self._validate_optimizer_box(args[0] if args else call_kwargs.get('x'))
+            policy = finalizer_receipt(self)
+            context = None
+            if getattr(self, 'attack_name', None) == 'fgsm' or policy['effective'] == 'hard_linf_budget_aware':
+                original = args[0] if args else call_kwargs.get("x")
+                context = prepare(self, original, clean_authoritative, call_kwargs)
             result = implementation(self, *args, **call_kwargs)
 
             if not isinstance(result, AttackResult) or result.adversarial is None:
@@ -141,6 +153,10 @@ class FeatureSpaceAttack(BaseAttack):
 
             if not isinstance(source, (np.ndarray, torch.Tensor)):
                 raise TypeError("Feature attack must return a NumPy array or PyTorch tensor")
+            if self.budget_mode == 'unbounded':
+                finite = torch.isfinite(source).all() if isinstance(source, torch.Tensor) else np.isfinite(source).all()
+                if not bool(finite):
+                    raise ValueError('Nonfinite unbounded attack proposal')
 
             physical_mode = bool(self.operates_on_physical_features)
 
@@ -178,6 +194,14 @@ class FeatureSpaceAttack(BaseAttack):
                     "Authoritative clean physical baseline is required; "
                     "normalized float32 values cannot recover exact physical truth"
                 )
+
+            result.budget_stage_failures = capture_budget_stages(
+                self, source, clean_authoritative, names, mean, std)
+            result.metadata['physical_finalizer'] = policy
+            if policy['effective'] == 'hard_linf_budget_aware':
+                result = finalize(self, result, context)
+                result.metadata['budget_contract'] = attack_receipt(self)
+                return result
 
             if physical_mode and (
                 not isinstance(clean_authoritative, (np.ndarray, torch.Tensor))
@@ -269,6 +293,12 @@ class FeatureSpaceAttack(BaseAttack):
                 valid_mask=call_kwargs.get("valid_mask"),
             )
 
+            if context is not None:
+                invalid = ~context.eligible
+                if isinstance(physical, torch.Tensor):
+                    invalid = torch.as_tensor(invalid, device=physical.device)
+                physical[invalid] = clean_physical[invalid]
+
             result.authoritative_physical = physical
 
             # Sole output conversion for the surrogate/model contract.
@@ -282,24 +312,28 @@ class FeatureSpaceAttack(BaseAttack):
             result.metadata.update({
                 "range_clipping_enabled": bool(self.clip_ranges),
                 "range_clipping_applied": bool(self.clip_ranges),
-                "discrete_projection_enabled": bool(self.discrete_projection),
-                "discrete_projection_applied": bool(
-                    self.discrete_projection
+                "lattice_projection_enabled": policy['effective'] == 'lattice',
+                "lattice_projection_applied": bool(
+                    policy['effective'] == 'lattice'
                     and {str(n).upper() for n in names}.intersection(
                         {"PL", "TTL", "WIN"}
                     )
                 ),
                 "dual_authoritative_representation": True,
                 "source_domain": ("physical_float64" if physical_mode else "normalized_float32"),
+                "budget_contract": attack_receipt(self),
             })
 
             return result
 
-        setattr(_generate_with_discrete_projection, "_discrete_projector_wrapped", True)
-        setattr(cls, "generate", _generate_with_discrete_projection)
+        setattr(_generate_with_physical_finalizer, "_physical_finalizer_wrapped", True)
+        setattr(cls, "generate", _generate_with_physical_finalizer)
 
     def final_budget_contract(self) -> FinalAttackBudget | None:
         """Immutable declaration read by the *independent* admission oracle."""
+        validate_attack(self)
+        if self.budget_mode == 'unbounded':
+            return None
         norm = self.hard_budget_norm
         if norm is None:
             if hasattr(self, "epsilon"):
@@ -310,6 +344,14 @@ class FeatureSpaceAttack(BaseAttack):
         if not hasattr(self, "epsilon"):
             raise ValueError(f"{type(self).__name__} declares a norm but has no epsilon")
         return FinalAttackBudget(norm=norm, epsilon=float(self.epsilon))
+
+    def _validate_optimizer_box(self, original: Any) -> None:
+        """Malformed optional bounds must fail before a source/target forward."""
+        if (getattr(self, 'attack_name', None) in {'fgsm', 'bim', 'pgd'}
+                and (self.clip_min is not None or self.clip_max is not None)):
+            value = torch.as_tensor(original, dtype=torch.float32)
+            project_box_delta(value, torch.zeros_like(value), torch.zeros_like(value),
+                clip_min=self.clip_min, clip_max=self.clip_max, feature_names=self.feature_names)
 
     def _restore_protected_values(
         self,
@@ -417,25 +459,8 @@ class FeatureSpaceAttack(BaseAttack):
         x_adv: np.ndarray | torch.Tensor,
         feature_names: Sequence[str],
     ) -> np.ndarray | torch.Tensor:
-        """Snap PL/TTL/WIN directly to float64 physical integers IN PLACE.
-        
-        Option A (default): ``discrete_projection=False`` returns the original
-        object unchanged, preserving continuous attack outputs but unfeasible
-        for real-world deployment.
-
-        Option B: with projection enabled and both normalization vectors supplied,
-        this converts normalized values to physical units, applies ``np.round``
-        to only the named discrete fields, then normalizes them again. It handles
-        tabular ``(N,F)``, flattened sequence ``(N,T*F)``, and sequence
-        ``(N,T,F)`` representations. Normalization vectors may be per-feature
-        ``(F,)`` or per-flattened-coordinate ``(T*F,)``.
-
-        This method does not alter any gatekeeper rules and is not a substitute
-        for the post-generation realizability check. If normalization metadata
-        is absent, the original batch is returned and the independent gatekeeper
-        remains responsible for reporting non-integral features.
-        """
-        if not self.discrete_projection:
+        """Round named physical64 integer fields; admission remains independent."""
+        if finalizer_receipt(self)['effective'] != 'lattice':
             return x_adv
         b, t, f = layout(x_adv, feature_names)
         if x_adv.dtype != (torch.float64 if isinstance(x_adv, torch.Tensor) else np.float64):

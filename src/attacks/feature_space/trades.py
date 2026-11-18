@@ -33,11 +33,11 @@ class TRADESAttack(FeatureSpaceAttack):
         alpha: float = 0.01,
         steps: int = 10,
         trades_beta: float = 6.0,
-        discrete_projection: bool = True,
+        physical_finalizer: str = 'auto',
         immutable_features: tuple[str, ...] = (),
         **kwargs: Any,
     ) -> None:
-        super().__init__(discrete_projection=discrete_projection, **kwargs)
+        super().__init__(physical_finalizer=physical_finalizer, **kwargs)
         self.epsilon = float(epsilon)
         self.alpha = float(alpha)
         self.steps = int(steps)

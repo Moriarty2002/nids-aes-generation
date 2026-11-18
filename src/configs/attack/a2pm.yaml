@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # Author ordered patterns; frozen TRAIN fitting and physical packet adaptation.
 # Probabilities/ratios are author documentation examples, not CICIoMT optima.
 name: a2pm
@@ -17,7 +18,7 @@ params:
   max_iterations: 20
   patience: 0
   target_label: 0
-# 0 disables early stopping; smoke's two iterations remains author-valid.
-discrete_projection: false
+# 0 disables early stopping
+physical_finalizer: continuous
 immutable_features: [DIR, FLG]
 checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"

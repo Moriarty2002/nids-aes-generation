@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any, Mapping
@@ -9,10 +11,16 @@ import numpy as np
 import torch
 
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
+from attacks.budget_mode import validate_configuration, attack_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.exceptions import ConfigurationError
-from core.provenance import load_split_manifest, split_indices, validate_research_split_manifest, manifest_hash, source_revision_sha256, frozen_model_state_sha256, generator_artifact_provenance, _file_sha256
+from core.provenance import (
+    _digest_strings, _file_sha256, frozen_model_state_sha256,
+    generator_artifact_provenance, load_split_manifest, manifest_hash,
+    source_revision_sha256, split_indices, validate_research_split_manifest,
+)
 from core.registry import DETECTORS, PREPROCESSORS
+from defenses.lee_contract import validate_config
 from evaluator.engine import EvaluationEngine
 from evaluator.logger import ExperimentReporter
 from evaluator.metrics import classification_metrics, classification_support, CLASSIFICATION_METRIC_POLICY_VERSION
@@ -24,6 +32,7 @@ from .seeds import role_seed
 from .experiment import ExperimentStore
 from .factory import _build_model, _cfg, _inject_dynamic_dataset_shape, _instantiate_attack, _instantiate_dataset
 from .io import _load_checkpoint, _load_checkpoint_metadata, _normalization_from_checkpoint, _save_json
+from .calibrate_detector import _editable_mask, load_registered_lee_detector
 
 def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                          logger: logging.Logger | None = None,
@@ -35,6 +44,11 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     evaluation path.
     """
     cfg = _cfg(config)
+    capability = validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
+    finalizer_revision = (source_revision_sha256()
+        if capability['physical_finalizer']['effective'] == 'hard_linf_budget_aware' else None)
+    if (cfg.get('detector') or {}).get('name') == 'mahalanobis_multilayer_val_calibrated':
+        validate_config(cfg['detector'])
     device_info = configure_process_device(gpu)
     attack_seed = role_seed(cfg, 'attack', seed)
     target_seed = role_seed(cfg, 'target', seed)
@@ -72,6 +86,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     store.validate_template(target_cfg.get('checkpoint'), target_ckpt, target_seed, role='model')
     store.require('model', target_ckpt, seed=target_seed)
     target_meta = _load_checkpoint_metadata(target_ckpt)
+    if finalizer_revision is not None and target_meta.get('source_revision_sha256') != finalizer_revision:
+        raise ConfigurationError('Hard-Linf finalization requires target artifacts from the current source revision; retrain')
     if target_meta.get('experiment_id') != store.read()['experiment_id']:
         raise ConfigurationError('Target checkpoint belongs to another experiment version')
     target_split_seed = int((target_meta.get('seed_roles') or {}).get('split', target_seed))
@@ -140,7 +156,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # -------------------- target model --------------------
     if progress is not None:
         progress('load_target_checkpoint')
-    target_norm = _normalization_from_checkpoint(target_meta, feature_names, role="target model")
+    strict_projection_stats = cfg['attack']['name'] == 'fgsm'
+    target_norm = _normalization_from_checkpoint(target_meta, feature_names, role="target model",
+        require_unfloored_positive_std=strict_projection_stats)
     x_target = target_norm.normalize(x_raw)
     # The target-normalized copy is now the evaluation input.
     # Drop the dataset plugin's canonical/raw cache before loading
@@ -226,20 +244,25 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             scoring_batch_size = detector.score_batch_size
         if detector_name == 'mahalanobis_multilayer_val_calibrated':
             state = detector_payload['state_dict']
+            if state.get('version') != 3:
+                raise ConfigurationError('Incompatible Lee detector schema; v3 required; recalibrate in a fresh experiment')
             if (state.get('calibration_coef') is None
                     or detector_payload.get('validation_membership_sha256') != state.get('calibration_membership_sha256')
                     or state.get('covariance_ridge') != detector.covariance_ridge
                     or state.get('preprocessing_magnitude') != detector.preprocessing_magnitude):
                 raise ConfigurationError('Lee detector calibration/fit parameters differ from registered state')
             scoring_batch_size = detector.score_batch_size
-        detector.load_state_dict(detector_payload["state_dict"])
+        if detector_name == 'mahalanobis_multilayer_val_calibrated':
+            detector = load_registered_lee_detector(store, target_ckpt, cfg, seed)
+        else:
+            detector.load_state_dict(detector_payload["state_dict"])
         if detector_name == 'mahalanobis_multilayer_val_calibrated':
             detector.score_batch_size = scoring_batch_size
             if detector.preprocessing_magnitude:
                 # Virtual defense-side Lee gradient scores use the same
                 # directional/immutable/padded masks as authorized packet
                 # edits. This callback is never exposed to attack generation.
-                from workflow.calibrate_detector import _editable_mask
+
                 immutable_for_detector = tuple(cfg['dataset'].get('immutable_features', ('DIR','FLG')))
                 detector.scoring_mask_builder = lambda data, valid: _editable_mask(
                     np.asarray(data), target_norm, feature_names, np.asarray(valid),
@@ -285,6 +308,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         if surrogate_ckpt.resolve() == target_ckpt.resolve():
             raise ConfigurationError('Surrogate and evaluation target resolve to the same checkpoint path')
         surrogate_meta = _load_checkpoint_metadata(surrogate_ckpt)
+        if finalizer_revision is not None and surrogate_meta.get('source_revision_sha256') != finalizer_revision:
+            raise ConfigurationError('Hard-Linf finalization requires surrogate artifacts from the current source revision; retrain')
         if surrogate_meta.get('experiment_id') != store.read()['experiment_id']:
             raise ConfigurationError('Surrogate checkpoint belongs to another experiment version')
         if budget_profile == 'research' and surrogate_meta.get('training_budget_profile') != 'research':
@@ -302,7 +327,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         surrogate_manifest_path = surrogate_ckpt.parent / "split_manifest.json"
         if not surrogate_manifest_path.is_file():
             raise ConfigurationError("Surrogate split manifest missing; retrain surrogate")
-        import json
         surrogate_manifest = json.loads(surrogate_manifest_path.read_text(encoding="utf-8"))
         if manifest_hash(surrogate_manifest) != surrogate_meta.get("split_manifest_sha256"):
             raise ConfigurationError("Surrogate checkpoint/split provenance mismatch")
@@ -323,6 +347,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             surrogate_meta,
             feature_names,
             role="surrogate model",
+            require_unfloored_positive_std=strict_projection_stats,
         )
         # Surrogates may use an equivalent (T,F) layout for a flattened
         # target. A validated shape-only adapter runs in bounded batches.
@@ -566,10 +591,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             if output.attack_result.queries is not None else
             np.full(len(y_np), -1, dtype=np.int64)
         ),
+        **({f'normalized_perturbation_{key}': value
+            for key, value in output.normalized_perturbations.items()}
+           if output.normalized_perturbations is not None else {}),
     )
-    from core.provenance import _digest_strings
-    import hashlib
-    import json
     selected_ids = [str(dataset.sample_ids[i]) for i in sample_indices]
     # A SHA256 of the exact held-out ordered IDs is required for pairing.
     # Individual IDs are retained in the NPZ for per-record paired analyses.
@@ -648,6 +673,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 "source_revision_sha256": source_revision_sha256(),
                 "experiment_id": store.read()['experiment_id'],
                 "attack_name": str(cfg['attack']['name']),
+                "budget_contract": (attack_receipt(attack) if isinstance(attack, FeatureSpaceAttack)
+                                    else validate_configuration(cfg['attack'])),
+                "budget_mode_requested": cfg['attack'].get('budget_mode', 'native'),
+                "budget_mode_effective": validate_configuration(cfg['attack'])['budget_mode_effective'],
                 "target_defense_mode": str(target_cfg.get('training', {}).get('defense_mode', 'none')),
                 "target_architecture_params_sha256": hashlib.sha256(
                     json.dumps(target_meta['model_params'], sort_keys=True, default=str).encode('utf-8')
@@ -694,6 +723,12 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             },
             "metrics": metrics,
             "class_support_by_population": class_support,
+            "physical_finalizer": output.attack_result.metadata.get('physical_finalizer'),
+            "budget_stage_diagnostics": output.attack_result.metadata.get('budget_stage_diagnostics'),
+            **({'normalized_perturbation_summary': output.attack_result.metadata['normalized_perturbation_summary']}
+               if 'normalized_perturbation_summary' in output.attack_result.metadata else {}),
+            **({'physical_projection': output.attack_result.metadata['physical_projection']}
+               if 'physical_projection' in output.attack_result.metadata else {}),
         },
     )
     return metrics

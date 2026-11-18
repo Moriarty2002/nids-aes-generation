@@ -6,6 +6,45 @@ from typing import Iterable
 import numpy as np
 from sklearn.metrics import confusion_matrix, f1_score, matthews_corrcoef, roc_auc_score
 
+from core.dual_representation import encode_normalized32
+
+
+def normalized_perturbations(final, clean, names, mean, std):
+    """Actual final physical64 forward geometry, including rejected attempts.
+
+    Full ordered coordinates are measured; protected/padded values are not
+    hidden from this descriptive record. This function never decides admission.
+    """
+    final32 = encode_normalized32(final, names, mean, std).reshape(len(final), -1)
+    clean32 = encode_normalized32(clean, names, mean, std).reshape(len(clean), -1)
+    delta = final32.astype(np.float64) - clean32.astype(np.float64)
+    if not np.isfinite(delta).all():
+        raise ValueError('Final source-normalized distortion must be finite')
+    absolute = np.abs(delta)
+    return dict(l0=np.count_nonzero(delta, axis=1), l1=absolute.sum(axis=1),
+                l2=np.sqrt(np.einsum('ij,ij->i', delta, delta)), linf=absolute.max(axis=1),
+                physical_noop=np.all(np.ascontiguousarray(final).view('u8').reshape(len(final), -1)
+                                     == np.ascontiguousarray(clean).view('u8').reshape(len(clean), -1), axis=1),
+                source_encoded_noop=np.all(final32.view('u4') == clean32.view('u4'), axis=1))
+
+
+def perturbation_summary(records, accepted):
+    populations = dict(attempted=np.ones(len(accepted), bool), accepted=accepted,
+        rejected=~accepted, physical_noop=records['physical_noop'],
+        source_encoded_noop=records['source_encoded_noop'])
+    summary = {}
+    for population, mask in populations.items():
+        norms = {}
+        for norm in ('l0', 'l1', 'l2', 'linf'):
+            values = records[norm][mask]
+            norms[norm] = (dict(min=float(values.min()), mean=float(values.mean()),
+                median=float(np.median(values)), p95=float(np.quantile(values, .95)), max=float(values.max()))
+                if len(values) else None)
+        summary[population] = dict(count=int(mask.sum()), norms=norms)
+    return dict(domain='authorized_source_forward_float32_subtracted_float64',
+        coordinate_population='all_ordered_coordinates_including_protected_and_padding',
+        noop_populations_overlap_acceptance=True, populations=summary)
+
 
 def _class_metric_key(
     prefix: str,

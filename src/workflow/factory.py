@@ -8,6 +8,7 @@ from torch import nn
 from omegaconf import OmegaConf
 
 from attacks.base import BaseAttack, FeatureSpaceAttack
+from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.registry import ATTACKS, DATASETS, NIDS
 from models.wrapper import ModelWrapper, PyTorchModelWrapper, SklearnModelWrapper
@@ -178,10 +179,15 @@ def _instantiate_attack(
 ) -> tuple[type[BaseAttack], dict[str, Any]]:
     """Instantiate an attack from the global evaluation config or a local block."""
     attack_cfg = dict(attack_cfg_override if attack_cfg_override is not None else cfg["attack"])
+    capability = validate_configuration(attack_cfg)
     attack_name = str(attack_cfg["name"])
     attack_cls = ATTACKS.get(attack_name)
     params = {key: value for key, value in attack_cfg.items() if key not in {"name", "params", "variant", "training"}}
     params.update(dict(attack_cfg.get("params", {})))
+    if capability['support_status'] not in {'implemented', 'natively_no_hard_norm'}:
+        # Native unsupported-role constructors need no new option; unbounded
+        # requests have already failed explicitly, never through **kwargs.
+        params.pop('budget_mode', None)
     if issubclass(attack_cls, FeatureSpaceAttack):
         params.setdefault("feature_names", feature_names)
         # An optional appended occupancy channel is structural, not an

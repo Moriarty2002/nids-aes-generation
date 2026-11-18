@@ -18,6 +18,7 @@ from core.exceptions import ConfigurationError
 from core.dual_representation import encode_normalized32
 from core.provenance import create_split_manifest, validate_research_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
 from core.registry import ATTACKS, DETECTORS, PREPROCESSORS
+from attacks.budget_mode import validate_configuration
 from defenses.empirical_at import _make_endpoint_perturbation_mask_fn, _run_empirical_at, _validated_packet_mask
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
 from orchestrator.device import configure_process_device
@@ -488,6 +489,8 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         progress('generator_preflight')
     cfg = _cfg(config)
     attack_name = str(cfg["attack"]["name"])
+
+    validate_configuration(cfg['attack'], action='train_attack')
     attack_cls = ATTACKS.get(attack_name)
     train_method = getattr(attack_cls, "train", None)
     if logger:

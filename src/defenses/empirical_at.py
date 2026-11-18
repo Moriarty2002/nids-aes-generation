@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from attacks.base import FeatureSpaceAttack
+from attacks.budget_mode import finalizer_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings, _file_sha256, manifest_hash, frozen_model_state_sha256
@@ -381,13 +382,13 @@ def _run_empirical_at(
         immutable_features = {
             str(name).upper() for name in getattr(attack, "immutable_features", ())
         }
-        if not bool(getattr(attack, "discrete_projection", False)) and not discrete_fields.issubset(
+        if finalizer_receipt(attack)['effective'] == 'continuous' and not discrete_fields.issubset(
             immutable_features
         ):
             mutable_discrete = sorted(discrete_fields - immutable_features)
             raise ConfigurationError(
                 "Empirical AT cannot attack discrete protocol features without lattice projection; "
-                f"enable discrete_projection or mark these features immutable: {mutable_discrete}"
+                f"select lattice physical_finalizer or mark these features immutable: {mutable_discrete}"
             )
 
     gatekeeper = UniversalConstraintGatekeeper(

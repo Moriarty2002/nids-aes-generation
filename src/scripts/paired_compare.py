@@ -183,6 +183,9 @@ def compare_run_dirs(
         left_report = json.loads(left_reports[seed].read_text(encoding='utf-8'))
         right_report = json.loads(right_reports[seed].read_text(encoding='utf-8'))
         a, b = left_report['protocol'], right_report['protocol']
+        for key in ('budget_mode_requested', 'budget_mode_effective'):
+            if (key in a or key in b) and (key not in a or key not in b or a[key] != b[key]):
+                raise ValueError(f'Cannot pair seed {seed}: {key} differs or is missing (different threat models)')
         common_keys = (_COMMON_PROTOCOL_KEYS if mode == 'attack' else
                        tuple(key for key in _COMMON_PROTOCOL_KEYS
                              if key != 'target_checkpoint_sha256'))

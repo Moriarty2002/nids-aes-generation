@@ -30,5 +30,5 @@ empirical_at:
     epsilon: 0.04
     alpha: 0.01
     steps: 10
-    discrete_projection: true
+    physical_finalizer: lattice
     immutable_features: [DIR, FLG]

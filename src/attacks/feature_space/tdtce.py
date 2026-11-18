@@ -28,8 +28,12 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.budget_mode import require_finite
 from core.dual_representation import encode_normalized32
-from core.provenance import authorized_attack_training_indices
+from core.provenance import (
+    authorized_attack_training_indices, trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
 from core.registry import DATASETS, NIDS, register_attack
 from models.wrapper import PyTorchModelWrapper
 from orchestrator.device import configure_process_device
@@ -755,7 +759,6 @@ class TDTCEAttack(FeatureSpaceAttack):
     weight_mahal: float = 0.1
     targeted: bool = True
     target_label: int = 0
-    discrete_projection: bool = False
     immutable_features: tuple[str, ...] = ()
     checkpoint: str | None = None
     mahalanobis_full_cov_max_dim: int = 512
@@ -1174,7 +1177,6 @@ class TDTCEAttack(FeatureSpaceAttack):
         )
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
-        from core.provenance import trained_generator_provenance
         payload: dict[str, Any] = {
             "artifact_provenance": trained_generator_provenance(
                 dataset, labels, config, seed, source_role='surrogate_model',
@@ -1286,7 +1288,6 @@ class TDTCEAttack(FeatureSpaceAttack):
         if (int(checkpoint.get('format_version', -1)) != 3
                 or checkpoint.get('source_recipe_status') != self.source_recipe_status):
             raise ValueError('TDTCE checkpoint predates the versioned GI packet algorithm or has different recipe identity; retrain')
-        from core.provenance import verify_generator_artifact_provenance
         verify_generator_artifact_provenance(checkpoint, getattr(self, 'expected_provenance', None))
         input_shape = tuple(int(value) for value in checkpoint.get("input_shape", ()))
         model_cfg = dict(checkpoint.get("model_config", {}))
@@ -1497,12 +1498,17 @@ class TDTCEAttack(FeatureSpaceAttack):
                     latent, output_ndim=x_batch_generator.ndim
                 )
                 # epsilon bounds the per-feature perturbation in normalized feature space.
-                decoded_generator = torch.maximum(
-                    torch.minimum(
-                        decoded_generator, x_batch_generator + self.epsilon
-                    ),
-                    x_batch_generator - self.epsilon,
-                )
+                if self.budget_mode == 'native':
+                    decoded_generator = torch.maximum(
+                        torch.minimum(
+                            decoded_generator, x_batch_generator + self.epsilon
+                        ),
+                        x_batch_generator - self.epsilon,
+                    )
+                else:
+                    # Inference-only NIDS ablation; VAE/diffusion TRAIN losses,
+                    # conditioning and checkpoint weights are unchanged.
+                    require_finite(decoded_generator)
                 allowed = self.victim_packet_perturbation_mask(
                     x_batch_generator, self.feature_names,
                     normalization_mean=kwargs.get('normalization_mean'),

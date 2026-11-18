@@ -15,16 +15,20 @@ No deployed traffic-blocking threshold or original-equivalence claim.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any, Sequence
+import warnings
 
 import numpy as np
 import torch
 from sklearn.linear_model import LogisticRegression
+from sklearn.exceptions import ConvergenceWarning
 
 from core.registry import register_detector
 from core.provenance import frozen_model_state_sha256, _digest_strings
 from models.wrapper import PyTorchModelWrapper
 from .base import BaseDetector
+from .lee_contract import batch_content, digest, validate_receipt
 
 
 @register_detector('mahalanobis_multilayer_val_calibrated')
@@ -37,7 +41,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
     """
 
     REGISTRY_NAME = 'mahalanobis_multilayer_val_calibrated'
-    STATE_VERSION = 2
+    STATE_VERSION = 3
 
     def __init__(self, covariance_ridge: float = 1e-5, score_batch_size: int = 1024,
                  preprocessing_magnitude: float = 0.0) -> None:
@@ -69,6 +73,8 @@ class LeeMultilayerMahalanobis(BaseDetector):
         self.train_membership_sha256: str | None = None
         self._registered_train_ids: tuple[str,...] = ()
         self.calibration_attack_source: str | None = None
+        self.calibration_receipt: dict[str, Any] | None = None
+        self._train_content: list[dict[str, Any]] = []
 
     @staticmethod
     def _validate_wrapper(wrapper: Any) -> PyTorchModelWrapper:
@@ -115,6 +121,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
         if expected_ids is not None and (not expected_ids or len(expected_ids) != len(set(expected_ids))):
             raise ValueError('Registered training IDs must be nonempty and unique')
         observed_ids: list[str] = []
+        observed_content = []
         sums: dict[str, dict[int, np.ndarray]] = {}
         counts: dict[int, int] = {}
         n = 0
@@ -122,6 +129,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
             for batch in dataloader:
                 if expected_ids is not None:
                     observed_ids.extend(self._batch_ids(batch, 'train'))
+                    observed_content.extend(batch_content(batch))
                 feat, y = self._batch(batch, wrapper)
                 if not feat or not len(y):
                     continue
@@ -152,9 +160,11 @@ class LeeMultilayerMahalanobis(BaseDetector):
                           for name, mu in means.items()}
             second_counts = {int(c): 0 for c in classes}
             second_ids: list[str] = []
+            second_content = []
             for batch in dataloader:
                 if expected_ids is not None:
                     second_ids.extend(self._batch_ids(batch, 'train'))
+                    second_content.extend(batch_content(batch))
                 feat, y = self._batch(batch, wrapper)
                 if tuple(feat) != tuple(means):
                     raise ValueError('Hidden layer order changed between fit passes')
@@ -170,6 +180,8 @@ class LeeMultilayerMahalanobis(BaseDetector):
                         covariance[name] += residual.T @ residual
         if second_counts != counts or (expected_ids is not None and tuple(second_ids) != expected_ids):
             raise ValueError('Training membership changed between Gaussian passes')
+        if observed_content != second_content:
+            raise ValueError('Training input/label/mask content changed between Gaussian passes')
         precisions: dict[str, np.ndarray] = {}
         for name, matrix in covariance.items():
             matrix /= n
@@ -192,6 +204,8 @@ class LeeMultilayerMahalanobis(BaseDetector):
         self.train_membership_sha256 = None if expected_ids is None else _digest_strings(expected_ids)
         self.split_manifest_sha256 = registered_split_manifest_sha256
         self.calibration_attack_source = None
+        self.calibration_receipt = None
+        self._train_content = observed_content
         return self
 
     def raw_layer_scores(self, x: Any, wrapper: PyTorchModelWrapper, valid_mask: Any = None,
@@ -316,7 +330,8 @@ class LeeMultilayerMahalanobis(BaseDetector):
                   wrapper: PyTorchModelWrapper, *, partition: str,
                   membership_sha256: str, registered_validation_ids: Sequence[str] | None = None,
                   registered_split_manifest_sha256: str | None = None,
-                  attack_source: str | None = None) -> 'LeeMultilayerMahalanobis':
+                  attack_source: str | None = None,
+                  calibration_receipt: Mapping[str, Any] | None = None) -> 'LeeMultilayerMahalanobis':
         """Calibrate on independent validation-only clean/attacked score pairs.
 
         It is explicitly forbidden to use test membership, or to estimate
@@ -325,6 +340,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
         """
         if partition != 'validation':
             raise ValueError('Detector calibration must use validation partition only')
+        receipt = validate_receipt(calibration_receipt)
         if not self._sha_valid(membership_sha256):
             raise ValueError('Calibration requires a canonical SHA256 of validation membership')
         if (self.split_manifest_sha256 is None or registered_split_manifest_sha256 != self.split_manifest_sha256
@@ -337,33 +353,71 @@ class LeeMultilayerMahalanobis(BaseDetector):
             raise ValueError('Registered validation membership is missing, overlapping train, or mismatched')
         if not self._source_valid(attack_source):
             raise ValueError('Calibration requires a registered independent-surrogate attack source receipt')
+        if (list(expected) != receipt['validation_ids']
+                or list(self._registered_train_ids) != receipt['train_ids']
+                or self._train_content != receipt['train_content']
+                or receipt['context']['split_manifest_sha256'] != self.split_manifest_sha256
+                or receipt['context']['target']['model_state_sha256'] != self.target_model_state_sha256
+                or receipt['context']['fit_critical'] != dict(covariance_ridge=self.covariance_ridge,
+                        preprocessing_magnitude=self.preprocessing_magnitude)
+                or self.class_labels_.tolist() != sorted(receipt['context']['class_mapping'].values())):
+            raise ValueError('Matched Lee receipt differs from observed TRAIN/target/split/fit provenance')
+        expected_source = ('registered_independent_surrogate:nids.pt:'
+                           + receipt['context']['source']['checkpoint_sha256'] + ':targeted_fgsm_eps0.01')
+        if attack_source != expected_source:
+            raise ValueError('Matched Lee producer source receipt differs from registered checkpoint')
         self._validate_wrapper(wrapper)
         self._check_target(wrapper)
         groups = []
-        for loader in (clean_validation_loader, adversarial_validation_loader):
+        inputs = []
+        accepted_rows = [r for r in receipt['attempts'] if r['id'] in set(receipt['accepted_validation_ids'])]
+        for role, loader in zip(('clean', 'candidate'), (clean_validation_loader, adversarial_validation_loader)):
             observed, observed_ids = [], []
+            values = []
+            offset = 0
             for batch in loader:
                 if not isinstance(batch, (tuple, list)) or not len(batch):
                     raise ValueError('Validation loader must provide input batches')
                 observed_ids.extend(self._batch_ids(batch, 'validation'))
+                actual = batch_content(batch)
+                for row, wanted in zip(actual, accepted_rows[offset:offset+len(actual)]):
+                    expected_content = dict(id=wanted['id'], label=wanted['label'],
+                        encoded_sha256=wanted[f'{role}_target_sha256'],
+                        mask_sha256=wanted['mask_sha256'], allowed_sha256=wanted['allowed_sha256'])
+                    if row != expected_content:
+                        raise ValueError('Observed validation input/label/mask content differs from matched receipt')
+                if offset+len(actual) > len(accepted_rows):
+                    raise ValueError('Observed validation loader contains extra rows')
+                offset += len(actual)
+                values.append(np.asarray(batch[0].detach().cpu() if isinstance(batch[0], torch.Tensor) else batch[0]))
                 observed.append(self.raw_layer_scores(batch[0], wrapper,
                                 batch[2] if len(batch) > 2 else None,
                                 score_perturbation_mask=batch[4] if len(batch) > 4 else None))
-            if tuple(observed_ids) != expected:
-                raise ValueError('Observed validation loader IDs do not match registered validation membership')
+            if observed_ids != receipt['accepted_validation_ids']:
+                raise ValueError('Observed validation loader IDs do not match ordered accepted membership')
             if not observed:
                 raise ValueError('Both calibration populations must contain examples')
             groups.append(np.concatenate(observed, axis=0))
+            inputs.append(np.concatenate(values, axis=0))
+        if np.any(np.all(inputs[0] == inputs[1], axis=tuple(range(1, inputs[0].ndim)))):
+            raise ValueError('Matched adversarial positives contain target-encoded no-op/fallback rows')
         x = np.concatenate(groups, axis=0)
         y = np.concatenate([np.zeros(len(groups[0])), np.ones(len(groups[1]))]).astype(int)
         if not np.isfinite(x).all():
             raise ValueError('Nonfinite calibration scores')
+        if np.all(x == x[:1]):
+            raise ValueError('Uninformative constant calibration score population')
         model = LogisticRegression(solver='lbfgs', max_iter=500, random_state=0)
-        model.fit(x, y)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ConvergenceWarning)
+            model.fit(x, y)
+        if not np.isfinite(model.coef_).all() or not np.isfinite(model.intercept_).all():
+            raise ValueError('Nonfinite fitted logistic calibration parameters')
         self.calibration_coef_ = model.coef_[0].astype(np.float64, copy=True)
         self.calibration_intercept_ = float(model.intercept_[0])
         self.calibration_membership_sha256 = membership_sha256
         self.calibration_attack_source = attack_source
+        self.calibration_receipt = deepcopy(dict(receipt))
         return self
 
     def score(self, x: Any, wrapper: PyTorchModelWrapper, valid_mask: Any = None,
@@ -399,6 +453,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
     def state_dict(self) -> dict[str, Any]:
         if not self.layers_:
             raise RuntimeError('Cannot serialize an unfitted detector')
+        validate_receipt(self.calibration_receipt)
         return {
             'version': self.STATE_VERSION, 'covariance_ridge': self.covariance_ridge,
             'score_batch_size': self.score_batch_size,
@@ -415,12 +470,39 @@ class LeeMultilayerMahalanobis(BaseDetector):
             'train_membership_sha256': self.train_membership_sha256,
             'split_manifest_sha256': self.split_manifest_sha256,
             'calibration_attack_source': self.calibration_attack_source,
+            'calibration_receipt': deepcopy(self.calibration_receipt),
+            'calibration_receipt_sha256': digest(self.calibration_receipt),
         }
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        if int(state.get('version', -1)) != self.STATE_VERSION:
-            raise ValueError('Unsupported Lee multilayer detector state version')
+    def load_state_dict(self, state: Mapping[str, Any], *, expected_context: Mapping[str, Any] | None = None,
+                        expected_receipt_sha256: str | None = None) -> None:
+        if type(state.get('version')) is not int or state['version'] != self.STATE_VERSION:
+            raise ValueError('Unsupported Lee detector state version; old artifacts are invalid after source revision; recalibrate in a fresh experiment')
+        required = {'layers','means','precisions','class_labels','n_fit_samples',
+                    'covariance_ridge','score_batch_size','preprocessing_magnitude'}
+        if not required <= set(state) or type(state['n_fit_samples']) is not int:
+            raise ValueError('Incomplete canonical Lee numerical state; recalibrate')
+        receipt = validate_receipt(state.get('calibration_receipt'))
+        if (expected_context is None or dict(expected_context) != receipt['context']
+                or expected_receipt_sha256 != digest(receipt)
+                or state.get('calibration_receipt_sha256') != expected_receipt_sha256):
+            raise ValueError('Lee reload requires matching independently verified registered context/receipt; recalibrate')
+        if (state.get('calibration_coef') is None
+                or state.get('calibration_membership_sha256') != receipt['calibration_membership_sha256']
+                or state.get('train_membership_sha256') != _digest_strings(receipt['train_ids'])
+                or state.get('split_manifest_sha256') != receipt['context']['split_manifest_sha256']
+                or state.get('target_model_state_sha256') != receipt['context']['target']['model_state_sha256']
+                or receipt['context']['fit_critical'] != dict(covariance_ridge=state.get('covariance_ridge'),
+                            preprocessing_magnitude=state.get('preprocessing_magnitude'))
+                or state.get('n_fit_samples') != len(receipt['train_ids'])
+                or list(state.get('class_labels', ())) != sorted(receipt['context']['class_mapping'].values())
+                or state.get('calibration_attack_source') != ('registered_independent_surrogate:nids.pt:'
+                    + receipt['context']['source']['checkpoint_sha256'] + ':targeted_fgsm_eps0.01')):
+            raise ValueError('Lee v3 state differs from complete registered matched-pair provenance')
         names = list(state['layers'])
+        if (any(not isinstance(k,str) or not k for k in names)
+                or set(state['means']) != set(names) or set(state['precisions']) != set(names)):
+            raise ValueError('Invalid Lee layer identities/statistics')
         means = {k: np.asarray(state['means'][k], dtype=np.float64).copy() for k in names}
         precisions = {k: np.asarray(state['precisions'][k], dtype=np.float64).copy() for k in names}
         raw_classes = np.asarray(state['class_labels'])
@@ -434,7 +516,7 @@ class LeeMultilayerMahalanobis(BaseDetector):
             raise ValueError('Invalid hidden-layer identities in calibration state')
         for name in names:
             mu, p = means[name], precisions[name]
-            if mu.ndim != 2 or mu.shape[0] != len(classes) or p.shape != (mu.shape[1], mu.shape[1]):
+            if mu.ndim != 2 or mu.shape[0] != len(classes) or mu.shape[1] < 1 or p.shape != (mu.shape[1], mu.shape[1]):
                 raise ValueError('Invalid fitted Gaussian layer shape')
             if not np.isfinite(mu).all() or not np.isfinite(p).all():
                 raise ValueError('Nonfinite fitted Gaussian statistics')
@@ -481,4 +563,6 @@ class LeeMultilayerMahalanobis(BaseDetector):
         self.split_manifest_sha256 = state.get('split_manifest_sha256')
         self.calibration_attack_source = state.get('calibration_attack_source')
         self._registered_train_ids = ()  # reload uses persisted hashed provenance
+        self.calibration_receipt = deepcopy(dict(receipt))
+        self._train_content = deepcopy(receipt['train_content'])
 

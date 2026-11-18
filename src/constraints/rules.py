@@ -131,12 +131,14 @@ class TcpFlagStateRule(ConstraintRule):
 
 @dataclass(frozen=True)
 class DirectionalImmutabilityRule(ConstraintRule):
-    """Reject DIR changes and edits to packets sent by the victim endpoint.
+    """Reject DIR/FLG changes and edits to packets sent by the victim endpoint.
 
     A non-MitM attacker can generate or modify its own outbound packets, but
     cannot alter the victim's responses while they traverse the network. This
     differential rule compares adversarial and clean feature rows and marks a
     sample invalid when any feature changes on a physical ``DIR == 1`` row.
+    The NIDS contract also freezes occupied FLG on attacker-owned packets;
+    legal flag values alone do not authorize a protocol-state change.
     """
 
     direction_feature: str = "DIR"
@@ -168,15 +170,19 @@ class DirectionalImmutabilityRule(ConstraintRule):
             x[:, feature_index[self.direction_feature]].view(np.uint64)
             != direction.view(np.uint64)
         )
+        flags_changed = np.zeros(len(x), dtype=bool)
+        if "FLG" in feature_index:
+            column = feature_index["FLG"]
+            flags_changed = x[:, column].view(np.uint64) != original[:, column].view(np.uint64)
         packet_changed = np.any(
             x.view(np.uint64) != original.view(np.uint64), axis=1
         )
-        bad = np.flatnonzero(direction_changed | (victim & packet_changed))
+        bad = np.flatnonzero(direction_changed | flags_changed | (victim & packet_changed))
         return (
             RuleViolation(
                 self.name,
                 bad,
-                "DIR must remain unchanged and all victim-direction packet features must remain unchanged",
+                "DIR and FLG must remain bit-identical and all victim-direction packet features must remain unchanged",
             )
             if len(bad)
             else None

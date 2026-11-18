@@ -328,6 +328,8 @@ def _load_run(label: str, directory: Path, root: Path, registry: dict,
               seeds: tuple[int, ...]) -> dict:
     execution_id, _ = _registered_run(root, registry, directory, seeds)
     config = _read_json(directory / 'resolved_config.json')
+    if config.get('attack', {}).get('budget_mode', 'native') != 'native':
+        raise ValueError('Unbounded experimental treatments cannot enter the native-recipe report')
     if (config.get('budget', {}).get('name') != 'research'
             or config.get('evaluation', {}).get('strict_constraints') is not True
             or config.get('evaluation', {}).get('max_samples') is not None

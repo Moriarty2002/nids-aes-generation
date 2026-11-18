@@ -1,5 +1,5 @@
 # Lee et al., NeurIPS 2018: fit clean train Gaussians, then validate
-# layer-score combination on independent surrogate-generated validation only.
+# layer-score combination on genuine matched independent-surrogate VAL pairs.
 # Run action=calibrate_detector after registered target and surrogate training.
 enabled: true
 name: mahalanobis_multilayer_val_calibrated
@@ -9,4 +9,7 @@ params:
   preprocessing_magnitude: 0.0
 # This is the declared validation attack budget, not paper-optimal on CICIoMT.
 calibration_epsilon: 0.01
+calibration_population_policy: accepted_pairs_v2
+calibration_projection_policy: hard_linf_budget_aware_v1
+calibration_support_policy: all_registered_classes_descriptive_v1
 checkpoint: null

@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: cw
 # C&W is targeted by default in this case, the workflow injects Benign (0).
 targeted: true
@@ -16,3 +17,4 @@ immutable_features: ${dataset.immutable_features}
 # normalizer. No image [0,1] box or float32-to-physical inversion is assumed.
 clip_ranges: ${dataset.clip_ranges}
 variant: "steps${attack.max_steps}_bs${attack.binary_search_steps}_c${attack.initial_const}"
+physical_finalizer: auto

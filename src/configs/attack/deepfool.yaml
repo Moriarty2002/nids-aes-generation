@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: deepfool
 # The workflow injects evaluation.benign_label as target_label for targeted evasion.
 target_label: null
@@ -8,3 +9,4 @@ clip_min: null
 clip_max: null
 immutable_features: ${dataset.immutable_features}
 variant: "steps${attack.max_steps}_over${attack.overshoot}"
+physical_finalizer: auto

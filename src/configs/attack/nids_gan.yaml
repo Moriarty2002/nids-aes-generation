@@ -1,3 +1,4 @@
+budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # configs/attack/nids_gan.yaml
 # The generator checkpoint path is shared by train_attack and evaluate_attack.
 # Keep the stable checkpoint path independent of per-run log output_dir.
@@ -36,6 +37,6 @@ params:
   surrogate_requires_flatten: null
 
   # Physical rules are solely owned by FeatureSpaceAttack and the gatekeeper.
-discrete_projection: true
+physical_finalizer: lattice
 clip_ranges: ${dataset.clip_ranges}
 immutable_features: ${dataset.immutable_features}

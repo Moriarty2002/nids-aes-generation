@@ -134,7 +134,7 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                 return None
             if not np.isfinite(candidate_value):
                 return None
-            if abs(candidate_value - original_flat[i,j]) > bound_flat[i,j] + 1e-12 * max(1.,bound_flat[i,j]):
+            if self.budget_mode == 'native' and abs(candidate_value - original_flat[i,j]) > bound_flat[i,j] + 1e-12 * max(1.,bound_flat[i,j]):
                 return None
             new[j] = candidate_value
             if new[j] == base[j]:
@@ -193,6 +193,11 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                     key = str(coords_type[j])
                     low = float(original_flat[i,j] - bound_flat[i,j])
                     high = float(original_flat[i,j] + bound_flat[i,j])
+                    if self.budget_mode == 'unbounded':
+                        # Same continuous uniform/rounding law on full declared
+                        # legal packet support; this is a NIDS radius ablation.
+                        low, high = map(float, ranges[key])
+                        high = min(high, {'PL':1500., 'WIN':65535., 'TTL':255., 'IAT':np.inf}[key])
                     if key in ranges:
                         low = max(low, float(ranges[key][0]))
                         high = min(high, float(ranges[key][1]))
@@ -259,7 +264,8 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             metadata={
                 'method': 'constrained_random_init_plus_pointwise',
                 'initialization_cap': int(self.init_queries),
-                'initialization_distribution': 'uniform_physical_and_native_epsilon_intersection',
+                'initialization_distribution': ('uniform_physical_and_native_epsilon_intersection'
+                    if self.budget_mode == 'native' else 'uniform_declared_legal_physical_support_then_round'),
                 'total_query_budget': int(self.max_queries),
                 'targeted': True,
                 'target_label': int(self.target_label),

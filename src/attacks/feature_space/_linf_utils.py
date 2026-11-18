@@ -12,6 +12,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from attacks.budget_mode import require_finite
+
 
 def immutable_feature_mask(
     x: Tensor,
@@ -125,6 +127,29 @@ def project_linf_delta(
     projected = (candidate - x0) * mask
     # Explicitly retain both properties after projection, including at each BIM step.
     return projected.clamp(min=-float(epsilon), max=float(epsilon)) * mask
+
+
+def project_box_delta(
+    x0: Tensor, delta: Tensor, mask: Tensor, *,
+    clip_min: float | Sequence[float] | np.ndarray | Tensor | None,
+    clip_max: float | Sequence[float] | np.ndarray | Tensor | None,
+    feature_names: Sequence[str],
+) -> Tensor:
+    """Radius-free NIDS ablation: keep the declared box and edit mask only.
+
+    The bounded projector above is intentionally unchanged for native attacks.
+    """
+    require_finite(x0, delta)
+    lower = _bound_tensor(clip_min, x0, feature_names, default=-float('inf'))
+    upper = _bound_tensor(clip_max, x0, feature_names, default=float('inf'))
+    lo = torch.as_tensor(lower, device=x0.device, dtype=x0.dtype)
+    hi = torch.as_tensor(upper, device=x0.device, dtype=x0.dtype)
+    if (torch.isnan(lo).any() or torch.isnan(hi).any() or torch.isposinf(lo).any()
+            or torch.isneginf(hi).any() or torch.any(lo > hi)):
+        raise ValueError('Invalid normalized box: clip_min must be <= clip_max without NaN')
+    result = (torch.clamp(x0 + delta * mask, min=lo, max=hi) - x0) * mask
+    require_finite(result)
+    return result
 
 
 def classification_loss(logits: Tensor, labels: Tensor) -> Tensor:
