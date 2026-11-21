@@ -22,7 +22,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32, layout, stats_views
 from core.registry import register_attack
 from constraints.rules import RuleSet

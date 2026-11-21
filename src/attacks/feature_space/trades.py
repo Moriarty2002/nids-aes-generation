@@ -4,11 +4,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks._linf_utils import immutable_feature_mask
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
 from ._optimization_utils import class_scores, restore_module_modes, restore_saved_modes
-from ._linf_utils import immutable_feature_mask
 
 
 @register_attack("trades")

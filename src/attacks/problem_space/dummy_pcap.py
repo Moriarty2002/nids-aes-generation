@@ -13,7 +13,8 @@ import numpy as np
 
 from core.registry import register_attack
 from core.ownership import verify_mapping_v1_victim_packets
-from attacks.base import AttackResult, ProblemSpaceAttack
+from attacks.base import ProblemSpaceAttack
+from attacks.result import AttackResult
 
 
 @dataclass

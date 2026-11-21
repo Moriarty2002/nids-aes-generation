@@ -2,57 +2,53 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import nullcontext
-import inspect
 from dataclasses import dataclass
-import warnings
+import inspect
 import logging
+import warnings
 from time import perf_counter
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
 
-from attacks.base import AttackResult, BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
-from attacks.budget_mode import (validate_attack, attack_receipt, finalizer_receipt,
-                                budget_stage_counts, normalization_identity)
-from attacks.feature_space._physical_linf_finalizer import prepare
+from attacks._physical_linf_finalizer import prepare
+from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
+from attacks.budget_mode import (
+    attack_receipt,
+    budget_stage_counts,
+    finalizer_receipt,
+    normalization_identity,
+    validate_attack,
+)
+from attacks.result import AttackResult
 from constraints.budget import check_final_budget
 from constraints.gatekeeper import UniversalConstraintGatekeeper
-from defenses.base import BaseDetector
-from models.wrapper import ModelWrapper, PyTorchModelWrapper
-from orchestrator.progress import ProgressCallback
-from preprocessing.base import BasePreprocessor
-from core.ownership import verify_mapping_v1_victim_packets, mapping_v1_packet_edit_opcodes
-from core.query_meter import ModelQueryCounts, ModelQueryMeter
-from core.provenance import frozen_model_state_sha256
 from core.dual_representation import (
     _as_physical_shape,
     _restore_target_physical_protected_inplace,
-    decode_physical64,
     encode_normalized32,
     layout,
 )
-from .metrics import detection_auroc, evaluate_predictions, classification_metrics, classification_support, PhysicalDistanceAccumulator
-from .metrics import normalized_perturbations, perturbation_summary
+from core.normalization import FeatureNormalization
+from core.ownership import mapping_v1_packet_edit_opcodes, verify_mapping_v1_victim_packets
+from core.progress import ProgressCallback
+from core.provenance import frozen_model_state_sha256
+from core.query_meter import ModelQueryCounts, ModelQueryMeter
+from defenses.base import BaseDetector
+from models.base import ModelWrapper
+from models.wrapper import PyTorchModelWrapper
+from preprocessing.base import BasePreprocessor
 
-
-@dataclass(frozen=True)
-class FeatureNormalization:
-    mean: np.ndarray
-    std: np.ndarray
-    feature_names: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "mean", np.asarray(self.mean, dtype=np.float32))
-        object.__setattr__(self, "std", np.clip(np.asarray(self.std, dtype=np.float32), 1e-12, None))
-
-    def denormalize(self, x: np.ndarray) -> np.ndarray:
-        """Decode for convenience only, not recovery of pre-float32 truth."""
-        return decode_physical64(x, self.feature_names, self.mean, self.std)
-
-    def normalize(self, x: np.ndarray) -> np.ndarray:
-        """Canonical physical float64 -> model float32 encoding."""
-        return encode_normalized32(x, self.feature_names, self.mean, self.std)
+from .metrics import (
+    PhysicalDistanceAccumulator,
+    classification_metrics,
+    classification_support,
+    detection_auroc,
+    evaluate_predictions,
+    normalized_perturbations,
+    perturbation_summary,
+)
 
 
 @dataclass(frozen=True)

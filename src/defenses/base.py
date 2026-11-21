@@ -6,7 +6,7 @@ from typing import Any, Mapping
 import numpy as np
 from torch.utils.data import DataLoader
 
-from models.wrapper import PyTorchModelWrapper
+from models.base import ModelWrapper
 
 
 class BaseDetector(ABC):
@@ -22,13 +22,13 @@ class BaseDetector(ABC):
     def fit(
         self,
         dataloader: DataLoader,
-        wrapper: PyTorchModelWrapper,
+        wrapper: ModelWrapper,
     ) -> "BaseDetector":
         """Fit detector statistics from the supplied training examples."""
         raise NotImplementedError
 
     @abstractmethod
-    def score(self, x: Any, wrapper: PyTorchModelWrapper) -> np.ndarray:
+    def score(self, x: Any, wrapper: ModelWrapper) -> np.ndarray:
         """Return one anomaly score per sample, where higher means more anomalous."""
         raise NotImplementedError
 

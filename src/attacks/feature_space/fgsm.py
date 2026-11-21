@@ -7,12 +7,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from attacks.base import AttackResult, FeatureSpaceAttack
-from attacks.budget_mode import require_finite
-from core.exceptions import IncompatibleThreatModelError
-from core.registry import register_attack
-from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
-from ._linf_utils import (
+from attacks._linf_utils import (
     classification_loss,
     immutable_feature_mask,
     predicted_labels,
@@ -20,6 +15,12 @@ from ._linf_utils import (
     resolve_target,
     validate_target_label,
 )
+from attacks.base import FeatureSpaceAttack
+from attacks.budget_mode import require_finite
+from attacks.result import AttackResult
+from core.exceptions import IncompatibleThreatModelError
+from core.registry import register_attack
+from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
 
 
 @dataclass

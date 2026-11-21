@@ -11,28 +11,37 @@ import numpy as np
 import torch
 
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
-from attacks.budget_mode import validate_configuration, attack_receipt
+from attacks.budget_mode import attack_receipt, validate_configuration
+from attacks.provenance import generator_artifact_provenance
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.exceptions import ConfigurationError
+from core.progress import ProgressCallback
 from core.provenance import (
-    _digest_strings, _file_sha256, frozen_model_state_sha256,
-    generator_artifact_provenance, load_split_manifest, manifest_hash,
-    source_revision_sha256, split_indices, validate_research_split_manifest,
+    _digest_strings,
+    _file_sha256,
+    frozen_model_state_sha256,
+    load_split_manifest,
+    manifest_hash,
+    source_revision_sha256,
+    split_indices,
+    validate_research_split_manifest,
 )
 from core.registry import DETECTORS, PREPROCESSORS
+from core.seed_roles import role_seed
 from defenses.lee_contract import validate_config
 from evaluator.engine import EvaluationEngine
 from evaluator.logger import ExperimentReporter
 from evaluator.metrics import classification_metrics, classification_support, CLASSIFICATION_METRIC_POLICY_VERSION
-from models.wrapper import ModelWrapper, PyTorchModelWrapper
+from models.base import ModelWrapper
+from models.wrapper import PyTorchModelWrapper
 from orchestrator.device import configure_process_device
 from orchestrator.runner import seed_everything
-from orchestrator.progress import ProgressCallback
-from .seeds import role_seed
-from .experiment import ExperimentStore
-from .factory import _build_model, _cfg, _inject_dynamic_dataset_shape, _instantiate_attack, _instantiate_dataset
-from .io import _load_checkpoint, _load_checkpoint_metadata, _normalization_from_checkpoint, _save_json
-from .calibrate_detector import _editable_mask, load_registered_lee_detector
+from runtime.checkpoints import _load_checkpoint, _load_checkpoint_metadata, _normalization_from_checkpoint, _save_json
+from runtime.experiment import ExperimentStore
+from runtime.factory import _build_model, _cfg, _inject_dynamic_dataset_shape, _instantiate_attack, _instantiate_dataset
+
+from .calibrate_detector import _editable_mask
+from .lee_registration import load_registered_lee_detector
 
 def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                          logger: logging.Logger | None = None,
@@ -689,11 +698,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 "threat_model_id": "mapping_v1_problem_space" if issubclass(attack_cls, ProblemSpaceAttack) else "feature_space",
                 "class_mapping_sha256": hashlib.sha256(json.dumps(target_meta["class_mapping"],sort_keys=True).encode()).hexdigest(),
                 "physical_transformation_sha256": hashlib.sha256(json.dumps(manifest["identity"].get("transformation"),sort_keys=True).encode()).hexdigest(),
-                "target_checkpoint_sha256": __import__("core.provenance", fromlist=["_file_sha256"])._file_sha256(target_ckpt),
+                "target_checkpoint_sha256": _file_sha256(target_ckpt),
                 "detector_artifact": detector_artifact,
                 "surrogate_checkpoint_sha256": (
-                    __import__("core.provenance", fromlist=["_file_sha256"])._file_sha256(surrogate_ckpt)
-                    if surrogate_meta is not None else None
+                    _file_sha256(surrogate_ckpt) if surrogate_meta is not None else None
                 ),
                 "manifest_sha256": manifest_hash(manifest),
                 "selected_test_ids_sha256": selected_test_ids_digest,

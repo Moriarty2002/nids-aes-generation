@@ -1,92 +1,24 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
-import logging
-import inspect
 from contextlib import contextmanager
+import inspect
+import logging
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 from sklearn.exceptions import NotFittedError
 from sklearn.metrics import accuracy_score, f1_score, log_loss
-import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader, SequentialSampler, TensorDataset
 
 from core.exceptions import IncompatibleThreatModelError
 
+from .architectures import BiLSTMNIDS, CNN1DNIDS, TransformerNIDS
+from .base import ModelCapabilities, ModelWrapper
+from .trainer import _write_sklearn_training_curve, train_classifier
 
-@dataclass(frozen=True)
-class ModelCapabilities:
-    differentiable: bool
-    gradient_input: bool
-    probabilistic_output: bool
-    model_family: str
-
-
-class ModelWrapper(ABC):
-    """Unified target/surrogate contract across differentiable and tree-based models.
-
-    ``extract_features`` is deliberately polymorphic: neural wrappers return a
-    penultimate hidden representation, linear estimators return decision margins,
-    and tree ensembles return bounded-dimensional aggregated tree margins.
-    Inference detectors can therefore operate without knowing model internals.
-    """
-
-    capabilities: ModelCapabilities
-
-    @abstractmethod
-    def fit(
-        self,
-        train_loader: DataLoader[Any],
-        val_loader: DataLoader[Any],
-        config: Mapping[str, Any],
-        *,
-        logger: logging.Logger | None = None,
-        output_dir: Any = None,
-        seed: int | None = None,
-        perturbation_mask_fn: Any = None,
-    ) -> Mapping[str, Any]:
-        """Fit the wrapped model and return standardized training metrics."""
-        raise NotImplementedError
-
-    def extract_features(self, x: Any) -> torch.Tensor:
-        """Return a batch-first CPU tensor representing model features.
-
-        The default raises rather than fabricating a feature representation for a
-        plugin that does not implement one. Existing model wrappers remain
-        instantiable because this method is not abstract.
-        """
-        raise IncompatibleThreatModelError(
-            f"{type(self).__name__} does not implement extract_features(x)"
-        )
-
-    @abstractmethod
-    def predict(self, x: Any) -> np.ndarray:
-        raise NotImplementedError
-
-    @abstractmethod
-    def predict_proba(self, x: Any) -> np.ndarray:
-        raise NotImplementedError
-
-    @abstractmethod
-    def get_gradients(self, x: torch.Tensor, y: torch.Tensor | None = None) -> torch.Tensor:
-        raise NotImplementedError
-
-    @abstractmethod
-    def to(self, device: torch.device) -> "ModelWrapper":
-        raise NotImplementedError
-
-
-
-def forward_model(model: nn.Module, x: torch.Tensor, valid_mask: Any = None) -> torch.Tensor:
-    """Forward with optional real-packet occupancy (never infer from sentinel values)."""
-    if "valid_mask" in inspect.signature(model.forward).parameters:
-        if valid_mask is None:
-            raise ValueError("Sequence-model training/inference requires a valid_mask")
-        return model(x, valid_mask=torch.as_tensor(valid_mask, dtype=torch.bool, device=x.device))
-    return model(x)
 
 class PyTorchModelWrapper(ModelWrapper):
     def __init__(self, model: nn.Module, device: torch.device | str = "cpu") -> None:
@@ -115,8 +47,6 @@ class PyTorchModelWrapper(ModelWrapper):
         perturbation_mask_fn: Any = None,
         progress: Any = None,
     ) -> Mapping[str, Any]:
-        from models.trainer import train_classifier
-
         configured_alpha = config.get("pgd_alpha")
         epsilon = float(config.get("pgd_epsilon", 0.04))
         summary = train_classifier(
@@ -268,11 +198,6 @@ class PyTorchModelWrapper(ModelWrapper):
         All temporal pooling excludes padded tokens, including zero-length flows.
         This is never an attack-side evaluation-target oracle.
         """
-        from models.architectures.cnn import CNN1DNIDS
-        from models.architectures.transformer import TransformerNIDS
-        from models.architectures.lstm import BiLSTMNIDS
-        from torch.nn import functional as F
-
         tensor = self._tensor(x)
         model = self.model
         valid = None if valid_mask is None else torch.as_tensor(
@@ -438,7 +363,6 @@ class SklearnModelWrapper(ModelWrapper):
         perturbation_mask_fn: Any = None,
     ) -> Mapping[str, Any]:
         del seed, perturbation_mask_fn
-        from workflow.io import _write_sklearn_training_curve
 
         def collect(loader: DataLoader[Any]) -> tuple[np.ndarray, np.ndarray]:
             # sklearn fits the entire ordered matrix, not shuffled minibatches.

@@ -39,9 +39,10 @@ from sklearn.metrics import (
 from torch import nn
 from torch.nn import functional as F
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.registry import DATASETS, register_attack
-from core.provenance import authorized_attack_training_indices, trained_generator_provenance, verify_generator_artifact_provenance
+from attacks.provenance import authorized_attack_training_indices, trained_generator_provenance, verify_generator_artifact_provenance
 from orchestrator.device import configure_process_device
 
 

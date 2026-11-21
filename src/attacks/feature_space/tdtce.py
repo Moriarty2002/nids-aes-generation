@@ -27,11 +27,13 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
 from attacks.budget_mode import require_finite
+from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32
-from core.provenance import (
-    authorized_attack_training_indices, trained_generator_provenance,
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
     verify_generator_artifact_provenance,
 )
 from core.registry import DATASETS, NIDS, register_attack

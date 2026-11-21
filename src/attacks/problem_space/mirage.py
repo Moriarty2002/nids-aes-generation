@@ -32,10 +32,24 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from attacks.base import AttackResult, ProblemSpaceAttack
+from attacks.base import ProblemSpaceAttack
+from attacks.result import AttackResult
+from core.dual_representation import encode_normalized32
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
+from core.provenance import frozen_model_state_sha256
+from core.query_meter import ModelQueryMeter
 from core.registry import DATASETS, register_attack
-from core.provenance import (authorized_attack_training_indices, trained_generator_provenance,
-                             verify_generator_artifact_provenance)
+from models.wrapper import PyTorchModelWrapper
+from runtime import checkpoints as io
+from runtime import factory
+from core.seed_roles import role_seed
+
+from . import deepred
+from .deepred import CaptureRecord, PcapFlow, _checksum, _format
 
 _FORMAT_VERSION = 2
 _FORBIDDEN_PACKET_KEYS = frozenset({"wire_bytes", "raw", "checksum", "ip_checksum", "tcp_checksum",
@@ -52,7 +66,6 @@ def _pcap_tcp_packets(capture: Any) -> tuple[list[dict[str, Any]], list[tuple[in
     missing payload bytes, unsupported link types and mixed 5-tuples. These
     are *supported offline capture* boundaries, not claims about all PCAPs.
     """
-    from attacks.problem_space.deepred import PcapFlow, _format, _checksum
     if not isinstance(capture, PcapFlow):
         raise TypeError('Expected an immutable classic-PCAP capture')
     fmt = _format(capture.global_header)
@@ -117,7 +130,6 @@ def _pcap_from_mapping(original: Any, before: Sequence[Mapping[str, Any]],
     ACK boundaries, flags, IP endpoints and ordered time are independently
     checked by the source `_topology_verified` and by redecoding this PCAP.
     """
-    from attacks.problem_space.deepred import PcapFlow, CaptureRecord, _checksum
     blocks = _parse_blocks(before, 1, 65535)
     if blocks is None or not _topology_verified(before, changed, blocks, 1, 65535):
         raise ValueError('Mirage proposed an invalid ACK-block or byte stream')
@@ -593,26 +605,18 @@ def _dqn_update(online: _BiLSTMQ, target: _BiLSTMQ, optimizer: torch.optim.Optim
 
 def _surrogate_labels(dataset: Any, physical: np.ndarray, indices: Sequence[int],
                       config: Mapping[str, Any], seed: int) -> tuple[np.ndarray, np.ndarray]:
-    from workflow.factory import _build_model
-    from workflow.io import _load_checkpoint, _load_checkpoint_metadata, _normalization_from_checkpoint
-    from workflow.seeds import role_seed
-    from core.dual_representation import encode_normalized32
-    from core.provenance import frozen_model_state_sha256
-    from core.query_meter import ModelQueryMeter
-    from models.wrapper import PyTorchModelWrapper
-
     source = dict(config.get("surrogate_model") or {})
     if not source.get("enabled", True) or not source.get("checkpoint"):
         raise ValueError("Mirage requires an independently pretrained surrogate")
     source_seed = role_seed(config, "surrogate", seed)
     path = Path(str(source["checkpoint"]).format(seed=source_seed))
-    meta = _load_checkpoint_metadata(path)
+    meta = io._load_checkpoint_metadata(path)
     if tuple(meta["input_shape"]) != tuple(physical.shape[1:]) or physical.dtype != np.float64:
         raise ValueError("Mirage surrogate physical topology/dtype mismatch")
-    norm = _normalization_from_checkpoint(meta, tuple(dataset.feature_names), role="Mirage surrogate")
-    wrapper = _build_model(source, physical.shape, device=torch.device("cpu"),
-                           num_classes=int(meta["num_classes"]), seed=source_seed)
-    _load_checkpoint(wrapper, path, checkpoint_data=meta)
+    norm = io._normalization_from_checkpoint(meta, tuple(dataset.feature_names), role="Mirage surrogate")
+    wrapper = factory._build_model(source, physical.shape, device=torch.device("cpu"),
+                                   num_classes=int(meta["num_classes"]), seed=source_seed)
+    io._load_checkpoint(wrapper, path, checkpoint_data=meta)
     if frozen_model_state_sha256(wrapper) != meta["model_state_sha256"]:
         raise ValueError("Mirage surrogate learned state mismatch")
     valid = np.asarray(dataset.valid_mask)[list(indices)]
@@ -728,8 +732,7 @@ class MirageProblemSpaceAttack(ProblemSpaceAttack):
         labels = np.asarray(y).reshape(-1)
         if not isinstance(traffic, (list, tuple, np.ndarray)) or len(traffic) != len(labels):
             raise ValueError("MIRAGE requires a batch of raw flows aligned with y")
-        from attacks.problem_space.deepred import PcapFlow, _read_pcap
-        capture_inputs = [isinstance(flow, (PcapFlow, str, os.PathLike)) for flow in traffic]
+        capture_inputs = [isinstance(flow, (deepred.PcapFlow, str, os.PathLike)) for flow in traffic]
         if any(capture_inputs) and not all(capture_inputs):
             raise ValueError('Mirage cannot mix raw-PCAP and mapping-v1 inputs in a batch')
         converted = []
@@ -737,7 +740,7 @@ class MirageProblemSpaceAttack(ProblemSpaceAttack):
         raw_offsets = []
         if all(capture_inputs):
             for flow in traffic:
-                capture = flow if isinstance(flow, PcapFlow) else _read_pcap(flow)
+                capture = flow if isinstance(flow, deepred.PcapFlow) else deepred._read_pcap(flow)
                 mapping, offsets, fmt = _pcap_tcp_packets(capture)
                 converted.append(mapping)
                 raw_origins.append((capture,fmt))
@@ -808,12 +811,11 @@ class MirageProblemSpaceAttack(ProblemSpaceAttack):
                           if k in {"checkpoint", "target_label", "seed", "device", "min_payload",
                                    "max_payload", "max_history", "time_scale",
                                    "length_actions", "time_factors"}})
-        from workflow.factory import _inject_dynamic_dataset_shape
         # Source-checkpoint topology defines this authorized training view;
         # the raw PCAP action itself never consumes normalized model arrays.
         source_config = dict(config)
         source_config['model'] = dict(config['surrogate_model'])
-        _inject_dynamic_dataset_shape(source_config)
+        factory._inject_dynamic_dataset_shape(source_config)
         dataset_cfg = source_config["dataset"]
         dataset = DATASETS.get(str(dataset_cfg["name"]))(**dict(dataset_cfg.get("params", {})))
         raw_features, raw_labels = dataset.raw_arrays()
@@ -841,11 +843,10 @@ class MirageProblemSpaceAttack(ProblemSpaceAttack):
         accepted_flows: list[Any] = []
         accepted_indices: list[int] = []
         stats: list[np.ndarray] = []
-        from attacks.problem_space.deepred import PcapFlow, _read_pcap
         for idx in indices:
             flow = raw_flows[int(idx)]
-            if isinstance(flow, (PcapFlow, str, os.PathLike)):
-                capture = flow if isinstance(flow, PcapFlow) else _read_pcap(flow)
+            if isinstance(flow, (deepred.PcapFlow, str, os.PathLike)):
+                capture = flow if isinstance(flow, deepred.PcapFlow) else deepred._read_pcap(flow)
                 flow, _, _ = _pcap_tcp_packets(capture)
             if _parse_blocks(flow, defaults.min_payload, defaults.max_payload) is None:
                 continue

@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ._linf_utils import validate_target_label
+from attacks._linf_utils import validate_target_label
 
 Bound = float | Sequence[float] | np.ndarray | Tensor | None
 

@@ -8,21 +8,23 @@ Only coordinate-separable fixed-20 CICIoMT fields are supported. No model access
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 
-from attacks.base import AttackResult
-from attacks.budget_mode import FINALIZER_VERSION
 from constraints.budget import check_final_budget
 from constraints.rules import RuleSet
 from core.dual_representation import decode_physical64, encode_normalized32, layout, stats_views
+from core.exceptions import UnknownComponentError
 from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
+from core.registry import ATTACKS
+
 from ._linf_utils import _bound_tensor, immutable_feature_mask
-from .fgsm import FGSMAttack
+from .budget_mode import FINALIZER_VERSION
+from .result import AttackResult
 
 POLICY = FINALIZER_VERSION
 _WIRE_MAX = {'PL': 1500, 'TTL': 255, 'WIN': 65535}
@@ -53,7 +55,11 @@ def physical_ranges(attack: Any) -> dict[str, tuple[float, float]]:
 
 def validate_config(attack: Any) -> None:
     if attack.attack_name == 'fgsm':
-        if type(attack) is not FGSMAttack:
+        try:
+            fgsm_class = ATTACKS.get('fgsm')
+        except UnknownComponentError as exc:
+            raise ValueError('Budget-aware physical finalization is FGSM-only') from exc
+        if type(attack) is not fgsm_class:
             raise ValueError('Budget-aware physical finalization is FGSM-only')
     if attack.hard_budget_norm != 'linf':
         raise ValueError('Budget-aware physical projection requires a registered Linf budget')

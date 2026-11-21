@@ -7,6 +7,7 @@ supply an independently auditable ownership verifier in their own adapters.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from difflib import SequenceMatcher
 import struct
 from itertools import chain, zip_longest
 from typing import Any
@@ -86,7 +87,6 @@ def mapping_v1_packet_edit_opcodes(clean_flows: Any, generated_flows: Any) -> np
     Run independent victim-ownership verification separately before presenting
     these figures as feasible edits.
     """
-    from difflib import SequenceMatcher
     if not isinstance(clean_flows, (list, tuple)) or not isinstance(generated_flows, (list, tuple)):
         return None
     if len(clean_flows) != len(generated_flows):

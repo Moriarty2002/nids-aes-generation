@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -28,9 +29,21 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
+from core.dual_representation import encode_normalized32
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
 from core.registry import DATASETS, register_attack
 from models.wrapper import PyTorchModelWrapper
+from orchestrator.device import configure_process_device
+from orchestrator.runner import seed_everything
+from runtime import checkpoints, factory
+from runtime.experiment import ExperimentStore
+from core.seed_roles import role_seed
 
 
 class _Generator(nn.Module):
@@ -325,24 +338,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
         Dataset physical truth is read once, canonically normalized to float32
         with surrogate checkpoint statistics, then dropped before optimization.
         """
-        # Local imports avoid an import cycle with workflow's plugin registry.
-        from workflow.factory import (
-            _build_model,
-            _cfg,
-            _inject_dynamic_dataset_shape,
-            _model_requires_flatten,
-        )
-        from workflow.io import (
-            _load_checkpoint,
-            _load_checkpoint_metadata,
-            _normalization_from_checkpoint,
-        )
-        from orchestrator.device import configure_process_device
-        from orchestrator.runner import seed_everything
-        from workflow.experiment import ExperimentStore
-        from workflow.seeds import role_seed
-
-        cfg = _cfg(config)
+        cfg = factory._cfg(config)
         surrogate_cfg = dict(cfg.get("surrogate_model") or {})
         if not surrogate_cfg or not bool(surrogate_cfg.get("enabled", True)):
             raise ValueError("train_attack nids_gan requires an enabled surrogate_model")
@@ -354,7 +350,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
         # not the frozen evaluation target's. The engine later reshapes the
         # same ordered coordinates when target and surrogate layouts differ.
         cfg["model"] = dict(surrogate_cfg)
-        _inject_dynamic_dataset_shape(cfg)
+        factory._inject_dynamic_dataset_shape(cfg)
         dataset_cfg = dict(cfg["dataset"])
         dataset = DATASETS.get(str(dataset_cfg["name"]))(
             **dict(dataset_cfg.get("params", {}))
@@ -370,18 +366,16 @@ class NIDSGANAttack(FeatureSpaceAttack):
             role="surrogate_model",
         )
         store.require("model", surrogate_path, seed=source_seed)
-        surrogate_metadata = _load_checkpoint_metadata(surrogate_path)
-        normalization = _normalization_from_checkpoint(
+        surrogate_metadata = checkpoints._load_checkpoint_metadata(surrogate_path)
+        normalization = checkpoints._normalization_from_checkpoint(
             surrogate_metadata, feature_names, role="surrogate model",
         )
         x_physical, labels = dataset.raw_arrays()
         labels = np.asarray(labels, dtype=np.int64)
-        from core.provenance import authorized_attack_training_indices
         permitted_indices = authorized_attack_training_indices(dataset, labels, cfg, seed, role='surrogate_model')
         malicious_indices = permitted_indices[labels[permitted_indices] != int(cls._configured_parameters(cfg).get('target_label', 0))]
         if not len(malicious_indices):
             raise ValueError("NIDSGAN training requires non-benign flows")
-        from core.dual_representation import encode_normalized32
         if np.asarray(x_physical).dtype != np.float64:
             raise TypeError('NIDSGAN requires original pre-normalization float64 features')
         # Encode only permitted training records, never test/validation data.
@@ -400,7 +394,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
             training_samples = TensorDataset(x_tensor, torch.from_numpy(training_labels), torch.arange(len(x_tensor)))
         attack_params = cls._configured_parameters(cfg)
         attack_params["feature_names"] = feature_names
-        attack_params["surrogate_requires_flatten"] = _model_requires_flatten(surrogate_cfg)
+        attack_params["surrogate_requires_flatten"] = factory._model_requires_flatten(surrogate_cfg)
         attack = cls(**attack_params)
         packet_truth = x_physical.reshape(len(x_physical), -1, len(feature_names))
         if valid_tensor is None:
@@ -437,7 +431,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
         surrogate_input_shape = tuple(int(d) for d in surrogate_metadata["input_shape"])
         if int(np.prod(surrogate_input_shape)) != int(np.prod(input_shape)):
             raise ValueError("Surrogate input width and normalized dataset disagree")
-        wrapper = _build_model(
+        wrapper = factory._build_model(
             surrogate_cfg,
             (len(x_tensor), *surrogate_input_shape),
             device=device,
@@ -446,14 +440,13 @@ class NIDSGANAttack(FeatureSpaceAttack):
         )
         if not isinstance(wrapper, PyTorchModelWrapper):
             raise TypeError("NIDSGAN surrogate_model must be a PyTorch model")
-        _load_checkpoint(wrapper, surrogate_path, checkpoint_data=surrogate_metadata)
+        checkpoints._load_checkpoint(wrapper, surrogate_path, checkpoint_data=surrogate_metadata)
         attack.bind_model(wrapper)
         wrapper.model.eval()
         wrapper.model.requires_grad_(False)
         # Capture verified, compact training provenance *before* releasing source
         # arrays and dataset references. The actual generator checkpoint seed
         # may differ from the authorized surrogate's model-training seed.
-        from core.provenance import trained_generator_provenance
         artifact_provenance = trained_generator_provenance(
             dataset, labels, cfg, seed, source_role="surrogate_model",
             input_shape=surrogate_input_shape, feature_names=feature_names,
@@ -571,7 +564,6 @@ class NIDSGANAttack(FeatureSpaceAttack):
             "target_label": attack.target_label,
             "surrogate_requires_flatten": attack.surrogate_requires_flatten,
         }
-        from uuid import uuid4
         temporary = checkpoint.with_name(checkpoint.name + f".tmp-{uuid4().hex}")
         try:
             torch.save(payload, temporary)
@@ -601,7 +593,6 @@ class NIDSGANAttack(FeatureSpaceAttack):
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
         if payload.get("format_version") != 2 or payload.get("attack_name") != self.attack_name or int(payload.get("seed", -1)) != seed:
             raise ValueError("NIDSGAN checkpoint attack or seed mismatch")
-        from core.provenance import verify_generator_artifact_provenance
         verify_generator_artifact_provenance(payload, getattr(self, 'expected_provenance', None))
         if tuple(payload["feature_names"]) != tuple(self.feature_names):
             raise ValueError("NIDSGAN checkpoint feature schema mismatch")

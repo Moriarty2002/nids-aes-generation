@@ -26,7 +26,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from attacks.base import AttackResult, ProblemSpaceAttack
+from attacks.base import ProblemSpaceAttack
+from attacks.result import AttackResult
 from core.registry import DATASETS, register_attack
 
 _FORMAT_VERSION = 1

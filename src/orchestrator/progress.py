@@ -12,18 +12,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol, TextIO
+from typing import Any, TextIO
 
 from tqdm import tqdm
-
-
-class ProgressCallback(Protocol):
-    """Optional stage/completed-unit notification, with no model access."""
-
-    def __call__(self, phase: str, *, completed: int | None = None,
-                 total: int | None = None, unit: str | None = None,
-                 status: str = 'running', **details: Any) -> None: ...
-
 
 class ProgressPublisher:
     """Write real completed work units, or an unmetered phase without a percent.

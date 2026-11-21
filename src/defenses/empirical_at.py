@@ -19,7 +19,7 @@ from core.provenance import _digest_strings, _file_sha256, manifest_hash, frozen
 from core.query_meter import ModelQueryMeter, ModelQueryCounts
 from models.trainer import train_classifier
 from models.wrapper import PyTorchModelWrapper
-from workflow.factory import _build_model, _instantiate_attack, _model_requires_flatten
+from runtime.factory import _build_model, _instantiate_attack, _model_requires_flatten
 
 def _as_numpy(value: Any) -> np.ndarray:
     """Convert a tensor/array attack output into a detached CPU NumPy array."""

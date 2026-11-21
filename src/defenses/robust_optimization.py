@@ -9,7 +9,8 @@ from typing import Callable, Literal
 import torch
 from torch import nn
 
-from models.wrapper import PyTorchModelWrapper, forward_model
+from models.base import TorchTrainingModel
+from models.forward import forward_model
 
 DefenseMode = Literal["none", "pgd", "trades"]
 PerturbationMaskFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -122,7 +123,7 @@ def _pgd_delta(
 
 
 def _trades_loss_and_logits(
-    wrapper: PyTorchModelWrapper,
+    wrapper: TorchTrainingModel,
     x: torch.Tensor,
     y: torch.Tensor,
     *,
@@ -178,7 +179,7 @@ def _trades_loss_and_logits(
 
 
 def trades_loss(
-    wrapper: PyTorchModelWrapper,
+    wrapper: TorchTrainingModel,
     x: torch.Tensor,
     y: torch.Tensor,
     epsilon: float = 0.04,
@@ -212,7 +213,7 @@ def resolve_defense_mode(defense_mode: str | None, adversarial_training: bool) -
 def make_step_fn(
     mode: DefenseMode,
     *,
-    wrapper: PyTorchModelWrapper,
+    wrapper: TorchTrainingModel,
     epsilon: float,
     alpha: float,
     steps: int,

@@ -11,7 +11,8 @@ from attacks.base import BaseAttack, FeatureSpaceAttack
 from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.registry import ATTACKS, DATASETS, NIDS
-from models.wrapper import ModelWrapper, PyTorchModelWrapper, SklearnModelWrapper
+from models.base import ModelWrapper
+from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
 
 _FLATTENING_MODEL_NAMES = frozenset({
     "mlp", "ffn", "dnn", "linear", "logistic_regression",

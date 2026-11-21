@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from attacks.budget_mode import require_finite
+from .budget_mode import require_finite
 
 
 def immutable_feature_mask(

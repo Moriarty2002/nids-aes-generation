@@ -24,7 +24,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from core.provenance import _digest_strings
-from workflow.io import _strict_json_values
+from runtime.checkpoints import _strict_json_values
 
 # These properties must be identical for an attack-recipe comparison of a
 # common frozen target. Attack-specific normalization/budget/queries differ.

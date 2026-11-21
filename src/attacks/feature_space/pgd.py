@@ -6,13 +6,19 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks._linf_utils import (
+    classification_loss,
+    immutable_feature_mask,
+    project_box_delta,
+    project_linf_delta,
+    validate_target_label,
+)
+from attacks.base import FeatureSpaceAttack
 from attacks.budget_mode import require_finite
+from attacks.result import AttackResult
 from core.exceptions import IncompatibleThreatModelError
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
-from ._linf_utils import (classification_loss, immutable_feature_mask,
-                         project_linf_delta, project_box_delta, validate_target_label)
 
 
 @dataclass

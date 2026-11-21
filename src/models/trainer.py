@@ -14,6 +14,7 @@ import torch
 from sklearn.metrics import accuracy_score, f1_score, matthews_corrcoef
 from torch.utils.data import DataLoader
 
+from core.progress import ProgressCallback
 from defenses.robust_optimization import (
     PerturbationMaskFn,
     _classification_loss,
@@ -21,8 +22,10 @@ from defenses.robust_optimization import (
     make_step_fn,
     resolve_defense_mode,
 )
-from models.wrapper import forward_model, PyTorchModelWrapper
-from orchestrator.progress import ProgressCallback
+
+from .base import TorchTrainingModel
+from .forward import forward_model
+
 TrainingBatch = (
     tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -113,6 +116,48 @@ def _write_training_curve_atomic(output_dir: Path | None, history: list[dict[str
     tmp_path.replace(destination)
 
 
+def _write_sklearn_training_curve(
+    output_dir: Path,
+    *,
+    train_loss: float,
+    validation_loss: float,
+    train_accuracy: float,
+    validation_accuracy: float,
+    train_f1: float,
+    validation_f1: float,
+    defense_mode: str,
+) -> None:
+    """Write a one-row training curve for estimators trained in a single fit call.
+
+    The column names match the neural training curve so cross-seed plotting
+    does not fail when a Random Forest seed has no neural-network epoch loop.
+    The file is atomically replaced to avoid partial reads by monitoring jobs.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    destination = output_dir / "training_curve.csv"
+    temporary = output_dir / f"training_curve.{os.getpid()}.tmp"
+    fields = (
+        "epoch", "trn_loss", "trn_acc", "trn_f1", "val_loss", "val_acc",
+        "val_f1", "learning_rate", "defense_mode",
+    )
+    row = {
+        "epoch": 1,
+        "trn_loss": train_loss,
+        "trn_acc": train_accuracy,
+        "trn_f1": train_f1,
+        "val_loss": validation_loss,
+        "val_acc": validation_accuracy,
+        "val_f1": validation_f1,
+        "learning_rate": 0.0,
+        "defense_mode": defense_mode,
+    }
+    with temporary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerow(row)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(destination)
 
 
 def _resolve_early_stopping_monitor(monitor: str) -> tuple[str, bool]:
@@ -161,7 +206,7 @@ def _resolve_early_stopping_monitor(monitor: str) -> tuple[str, bool]:
 
 
 def train_classifier(
-    wrapper: PyTorchModelWrapper,
+    wrapper: TorchTrainingModel,
     train_loader: DataLoader[TrainingBatch],
     validation_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | None = None,
     *,

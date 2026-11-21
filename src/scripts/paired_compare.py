@@ -25,7 +25,7 @@ from evaluator.statistical import (
     IndependentAcquisitionDesign, aggregate_by_seed, paired_record_delta,
     paired_wilcoxon, corrected_repeated_holdout_t,
 )
-from workflow.io import _strict_json_values
+from runtime.checkpoints import _strict_json_values
 
 _COMMON_PROTOCOL_KEYS = (
     'source_revision_sha256', 'dataset_source_sha256', 'target_checkpoint_sha256',

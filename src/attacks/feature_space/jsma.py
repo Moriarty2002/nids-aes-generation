@@ -27,11 +27,12 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks._linf_utils import immutable_feature_mask, resolve_target, validate_target_label
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.exceptions import IncompatibleThreatModelError
 from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
-from ._linf_utils import immutable_feature_mask, resolve_target, validate_target_label
 from ._optimization_utils import (
     input_predictions,
     resolve_bounds,

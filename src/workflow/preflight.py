@@ -1,0 +1,114 @@
+"""Check action and seed artifact bindings before dispatching workers."""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from attacks.budget_mode import validate_configuration
+from core.exceptions import ConfigurationError
+from core.seed_roles import role_seed
+from defenses.lee_contract import validate_config
+from runtime.experiment import ExperimentStore
+
+from .lee_registration import _registered_lee_context, load_registered_lee_detector
+
+
+def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
+                     action: str, seeds: list[int]) -> None:
+    """Validate all seed-to-artifact mappings before costly worker dispatch.
+
+    This is an early failure check, not a replacement for the worker's full
+    split, physical-source, model-state and generator-provenance validation.
+    """
+    model = config['model']
+    attack = config.get('attack') or {}
+    if action in {'evaluate_attack', 'train_attack', 'evaluate_distribution_stress'}:
+        validate_configuration(attack, action=action)
+    surrogate = config.get('surrogate_model') or {}
+    enabled_detector = bool((config.get('detector') or {}).get('enabled', False))
+    lee = enabled_detector and config['detector'].get('name') == 'mahalanobis_multilayer_val_calibrated'
+    if lee:
+        validate_config(config['detector'])
+    for seed in seeds:
+        if action == 'train_nids':
+            path = store.model_path(model['name'],
+                                    model.get('training', {}).get('defense_mode', 'none'), seed,
+                                    role=model.get('artifact_role'))
+            store.validate_template(model.get('checkpoint'), path, seed, role='model')
+            store.preflight_new('model', path)
+        elif action == 'evaluate_attack':
+            target_seed = role_seed(config, 'target', seed)
+            path = store.model_path(model['name'],
+                                    model.get('training', {}).get('defense_mode', 'none'),
+                                    target_seed, role=model.get('artifact_role'))
+            store.validate_template(model.get('checkpoint'), path, target_seed, role='model')
+            store.require('model', path, seed=target_seed)
+            if enabled_detector:
+                detector_seed = role_seed(config, 'detector', target_seed)
+                if detector_seed != target_seed:
+                    raise ConfigurationError('Detector seed must identify this frozen target')
+                store.require('detector', store.detector_path(path), seed=target_seed)
+                if lee:
+                    load_registered_lee_detector(store, path, config, seed)
+            if str((config.get('evaluation') or {}).get('attack_access', 'transfer')) == 'transfer':
+                if not surrogate or not surrogate.get('enabled', True):
+                    raise ConfigurationError('Transfer evaluation requires an authorized independent surrogate')
+                source_seed = role_seed(config, 'surrogate', seed)
+                src_path = store.model_path(surrogate['name'], 'none', source_seed, role='surrogates')
+                store.validate_template(surrogate.get('checkpoint'), src_path,
+                                        source_seed, role='surrogate_model')
+                store.require('model', src_path, seed=source_seed)
+            if str(attack.get('name')) in {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm', 'mirage', 'deepred'}:
+                attack_seed = role_seed(config, 'attack', seed)
+                generator = store.generator_path(attack['name'], attack.get('variant', 'default'), attack_seed)
+                configured = attack.get('checkpoint', (attack.get('params') or {}).get('checkpoint'))
+                store.validate_template(configured, generator, attack_seed, role='attack')
+                store.require('generator', generator, seed=attack_seed, configuration=attack)
+        elif action == 'evaluate_distribution_stress':
+            if str(attack.get('name')) != 'amd_gan':
+                raise ConfigurationError('AMD distribution stress cannot use a per-record attack profile')
+            target_seed = role_seed(config, 'target', seed)
+            path = store.model_path(model['name'], model.get('training', {}).get('defense_mode', 'none'), target_seed)
+            store.validate_template(model.get('checkpoint'), path, target_seed, role='model')
+            store.require('model', path, seed=target_seed)
+            source_seed = role_seed(config, 'surrogate', seed)
+            if not surrogate or not surrogate.get('enabled', True):
+                raise ConfigurationError('Registered AMD study requires an independently trained surrogate')
+            source_path = store.model_path(surrogate['name'], 'none', source_seed, role='surrogates')
+            store.validate_template(surrogate.get('checkpoint'), source_path, source_seed, role='surrogate_model')
+            store.require('model', source_path, seed=source_seed)
+            attack_seed = role_seed(config, 'attack', seed)
+            generator = store.generator_path('amd_gan', attack.get('variant', 'default'), attack_seed)
+            store.validate_template(attack.get('checkpoint'), generator, attack_seed, role='attack')
+            store.require('generator', generator, seed=attack_seed, configuration=attack)
+        elif action == 'calibrate_detector':
+            if not enabled_detector or (config['detector'].get('name') != 'mahalanobis_multilayer_val_calibrated'):
+                raise ConfigurationError('Detector calibration requires the selected Lee multilayer profile')
+            target_seed = role_seed(config, 'target', seed)
+            if role_seed(config, 'detector', target_seed) != target_seed:
+                raise ConfigurationError('Detector must use this exact frozen target seed')
+            path = store.model_path(model['name'], model.get('training', {}).get('defense_mode', 'none'), target_seed)
+            store.validate_template(model.get('checkpoint'), path, target_seed, role='model')
+            store.require('model', path, seed=target_seed)
+            source_seed = role_seed(config, 'surrogate', seed)
+            if not surrogate or not surrogate.get('enabled', True):
+                raise ConfigurationError('Lee validation attack requires independent registered surrogate')
+            source_path = store.model_path(surrogate['name'], 'none', source_seed, role='surrogates')
+            store.validate_template(surrogate.get('checkpoint'), source_path, source_seed, role='surrogate_model')
+            store.require('model', source_path, seed=source_seed)
+            if path == source_path:
+                raise ConfigurationError('Lee calibration source cannot be its target checkpoint')
+            _registered_lee_context(store, path, config, seed)
+            store.preflight_new('detector', store.detector_path(path))
+        elif action == 'train_attack':
+            if not surrogate or not surrogate.get('enabled', True):
+                raise ConfigurationError('Offline training requires an independent authorized surrogate')
+            source_seed = role_seed(config, 'surrogate', seed)
+            src_path = store.model_path(surrogate['name'], 'none', source_seed, role='surrogates')
+            store.validate_template(surrogate.get('checkpoint'), src_path,
+                                    source_seed, role='surrogate_model')
+            store.require('model', src_path, seed=source_seed)
+            generator = store.generator_path(attack['name'], attack.get('variant', 'default'), seed)
+            configured = attack.get('checkpoint', (attack.get('params') or {}).get('checkpoint'))
+            store.validate_template(configured, generator, seed, role='attack')
+            store.preflight_new('generator', generator)

@@ -16,12 +16,17 @@ from typing import Any, ClassVar, Mapping, Sequence
 import numpy as np
 import torch
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
-from core.provenance import (authorized_attack_training_indices, trained_generator_provenance,
-                             verify_generator_artifact_provenance)
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
 from core.registry import DATASETS, register_attack
+from core.seed_roles import role_seed
 
 _FORMAT_VERSION = 5
 
@@ -227,7 +232,6 @@ class A2PMAttack(FeatureSpaceAttack):
         source = config.get('surrogate_model')
         if not isinstance(source, Mapping) or source.get('enabled', True) is False:
             raise ConfigurationError('A2PM requires an independently trained surrogate_model')
-        from workflow.seeds import role_seed
         shape,mean,std,names=_read_classifier_schema(config,role_seed(config,'surrogate',seed))
         dataset_cfg=config['dataset']
         constructor=DATASETS.get(dataset_cfg['name'])

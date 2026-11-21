@@ -4,7 +4,6 @@ import torch
 from torch import nn
 
 from core.registry import register_nids
-from models.wrapper import PyTorchModelWrapper
 
 
 @register_nids("mlp")

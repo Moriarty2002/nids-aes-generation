@@ -22,16 +22,17 @@ if _source_root not in sys.path:
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+from core.provenance import source_revision_sha256
 from core.registry import discover_all
+from core.seed_roles import role_seed, validated_worker_seeds
 from evaluator.logger import ExperimentReporter, install_crash_handler, setup_logger
 from evaluator.statistical import aggregate_by_seed, compare_against_baseline
-from core.provenance import source_revision_sha256
 from orchestrator.device import resolve_device
 from orchestrator.runner import run_seed_jobs
+from runtime.checkpoints import _save_json
+from runtime.experiment import ExperimentStore, create_experiment_dir
 from workflow.budget import apply_budget
-from workflow.io import _save_json
-from workflow.seeds import role_seed, validated_worker_seeds
-from workflow.experiment import ExperimentStore, create_experiment_dir, preflight_action
+from workflow.preflight import preflight_action
 
 
 def _normalize_cli(argv: list[str]) -> list[str]:

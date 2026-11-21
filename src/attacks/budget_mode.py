@@ -13,8 +13,8 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 
-from src.constraints.budget import check_final_budget
-from src.core.dual_representation import decode_physical64, encode_normalized32, stats_views
+from constraints.budget import check_final_budget
+from core.dual_representation import decode_physical64, encode_normalized32, stats_views
 
 
 class BudgetMode(str, Enum):

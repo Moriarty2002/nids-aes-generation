@@ -7,7 +7,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from core.registry import register_detector
-from models.wrapper import ModelWrapper, PyTorchModelWrapper
+from models.base import ModelWrapper
+from models.wrapper import PyTorchModelWrapper
 from .base import BaseDetector
 
 

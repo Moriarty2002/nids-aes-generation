@@ -30,10 +30,21 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from attacks.base import AttackResult, ProblemSpaceAttack
-from core.registry import register_attack
-from core.provenance import (authorized_attack_training_indices, trained_generator_provenance,
-                             verify_generator_artifact_provenance)
+from attacks.base import ProblemSpaceAttack
+from attacks.result import AttackResult
+from core.dual_representation import encode_normalized32
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
+    verify_generator_artifact_provenance,
+)
+from core.provenance import frozen_model_state_sha256
+from core.query_meter import ModelQueryMeter
+from core.registry import DATASETS, register_attack
+from models.wrapper import PyTorchModelWrapper
+from runtime import checkpoints as io
+from runtime import factory
+from core.seed_roles import role_seed
 
 
 _NAMES = ("src2dst_bytes", "src2dst_max_ps")
@@ -647,19 +658,12 @@ class DeepRed(ProblemSpaceAttack):
                              'use the registered raw-PCAP dataset and independent surrogate')
         if settings.attacker_ip is None:
             raise ValueError('DeepRed fitting requires an explicitly declared attacker IPv4 address')
-        from workflow.factory import _build_model, _inject_dynamic_dataset_shape
-        from workflow.io import (_load_checkpoint, _load_checkpoint_metadata,
-                                 _normalization_from_checkpoint)
-        from workflow.seeds import role_seed
-        from core.provenance import frozen_model_state_sha256
-        from core.query_meter import ModelQueryMeter
-        from core.registry import DATASETS
         source_cfg = dict(config.get('surrogate_model') or {})
         if not source_cfg or not source_cfg.get('enabled', True):
             raise ValueError('DeepRed generator requires independently registered surrogate source')
         source_config = dict(config)
         source_config['model'] = source_cfg
-        _inject_dynamic_dataset_shape(source_config)
+        factory._inject_dynamic_dataset_shape(source_config)
         dataset_cfg = source_config['dataset']
         dataset = DATASETS.get(str(dataset_cfg['name']))(**dict(dataset_cfg.get('params', {})))
         raw, all_labels = dataset.raw_arrays()
@@ -682,17 +686,17 @@ class DeepRed(ProblemSpaceAttack):
         labels = all_labels[indices]
         source_seed = role_seed(config, 'surrogate', seed)
         source_path = Path(str(source_cfg['checkpoint']).format(seed=source_seed))
-        source_meta = _load_checkpoint_metadata(source_path)
+        source_meta = io._load_checkpoint_metadata(source_path)
         if tuple(source_meta['input_shape']) != tuple(raw.shape[1:]):
             raise ValueError('Registered surrogate topology differs from DeepRed training source')
-        norm = _normalization_from_checkpoint(source_meta, tuple(dataset.feature_names), role='DeepRed surrogate')
-        source_wrapper = _build_model(source_cfg, (len(raw), *source_meta['input_shape']),
-                                      device=settings.device, num_classes=int(source_meta['num_classes']),seed=source_seed)
-        _load_checkpoint(source_wrapper, source_path, checkpoint_data=source_meta)
+        norm = io._normalization_from_checkpoint(source_meta, tuple(dataset.feature_names), role='DeepRed surrogate')
+        source_wrapper = factory._build_model(
+            source_cfg, (len(raw), *source_meta['input_shape']), device=settings.device,
+            num_classes=int(source_meta['num_classes']), seed=source_seed,
+        )
+        io._load_checkpoint(source_wrapper, source_path, checkpoint_data=source_meta)
         if frozen_model_state_sha256(source_wrapper) != source_meta['model_state_sha256']:
             raise ValueError('DeepRed independent surrogate learned state mismatch')
-        from core.dual_representation import encode_normalized32
-        from models.wrapper import PyTorchModelWrapper
         if raw.dtype != np.float64:
             raise TypeError("DeepRed requires authoritative physical float64")
         model_input = encode_normalized32(raw[indices], tuple(dataset.feature_names), norm.mean, norm.std)

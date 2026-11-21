@@ -28,10 +28,12 @@ import numpy as np
 import torch
 from torch import nn
 
-from attacks.base import AttackResult, FeatureSpaceAttack
+from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from core.registry import DATASETS, register_attack
-from core.provenance import (
-    authorized_attack_training_indices, trained_generator_provenance,
+from attacks.provenance import (
+    authorized_attack_training_indices,
+    trained_generator_provenance,
     verify_generator_artifact_provenance,
 )
 from orchestrator.device import configure_process_device
