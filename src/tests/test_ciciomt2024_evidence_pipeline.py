@@ -1,6 +1,6 @@
-"""Independent P6 controls: fabricated captures only; no model/native execution.
+"""Independent evidence pipeline controls: fabricated captures only; no model/native execution.
 
-Build reference receipts with the immutable B4 source, not P6's promoted copy.
+Build reference receipts with the immutable historical B4 source, not the maintained copy.
 Expected failures and membership are asserted independently of its verdicts.
 """
 from dataclasses import replace
@@ -8,8 +8,6 @@ import copy
 import hashlib
 import importlib
 import json
-from pathlib import Path
-import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,13 +17,14 @@ from attacks.result import AttackResult
 from ciciomt_evidence import pipeline
 from ciciomt_evidence.pipeline import AttemptPlan, IndependentEvidence, ObservedResult
 from ciciomt_evidence.barrier import require_scoring_release, require_action_release
-from constraints.ciciomt2024_numerical import qualify_numerical_contract, STATISTICS_SHA256
 from core.exceptions import ConfigurationError
 from evaluator.engine import EvaluationEngine
 
 from fixtures.ciciomt2024 import fixtures as f, capture as c, binding as b, interfaces as api
 
-STATS = (Path(__file__).resolve().parent / 'fixtures/ciciomt2024/historical_statistics.json').read_bytes()
+# Fabricated test-only statistics, independent of any previous model checkpoint.
+STATS = b'{"mean":[64,2500,0.25,5000,5,64],"std":[128,5000,0.5,16000,8,12]}'
+STATS_PIN = hashlib.sha256(STATS).hexdigest()
 
 
 def canonical(obj):
@@ -55,7 +54,7 @@ def envelope(context):
 
 def make_fixture(method='DeepRed', rows=None, changed=None, *, pairs=None, editable=(),
                  retime=False, insert=False, first=0, label='one', native_override=None,
-                 native_failed=False, root_override=None, relation_override=None):
+                 native_failed=False, root_override=None, relation_override=None, endpoint=(f.A, 1234)):
     rows = rows if rows is not None else (f.ack_flow() if method == 'Mirage' else [(0, f.udp()), (1, f.udp()), (2, f.udp(src=f.C, dst=f.D))])
     changed = rows if changed is None else changed
     aid = 'fixture:attempt-' + label
@@ -74,7 +73,6 @@ def make_fixture(method='DeepRed', rows=None, changed=None, *, pairs=None, edita
     target_slots = [j for i,j in pairs if i in policy['F'] and 0 <= j < len(changed)]
     target_slots += [i for i in range(len(changed)) if i not in {j for _,j in pairs}]
     native_candidate = f.pcap([changed[i] for i in target_slots])
-    endpoint = (f.A, 1234)
     receipt = api.qualify_capture_pair(source, candidate, source_namespace=namespace,
                  attempt_namespace=aid, root=policy, root_pin=c.pin(policy), relation=relation,
                  relation_pin=c.pin(relation), method=method, endpoint=endpoint,
@@ -99,8 +97,8 @@ def make_fixture(method='DeepRed', rows=None, changed=None, *, pairs=None, edita
 
 def run(fixture, stats=STATS):
     plan, result, ind = fixture
-    answer = EvaluationEngine.review_ciciomt_attempts([plan], [(plan.attempt_id,result)],
-        {} if ind is None else {plan.attempt_id: ind}, statistics_bytes=stats)
+    answer = pipeline.review_attempts([plan], [(plan.attempt_id,result)],
+        {} if ind is None else {plan.attempt_id: ind}, fixture_statistics=(stats, STATS_PIN))
     assert answer['attempted'] == 1 and sum(answer['outcomes'].values()) == 1
     assert answer['actual_eligible'] == answer['scored'] == 0
     assert answer['gates']['real_admission'] == 'REAL_ADMISSION_HOLD'
@@ -263,15 +261,15 @@ def test_attempt_ledger_and_replay():
     a=make_fixture(label='a'); z=make_fixture(label='z',native_failed=True); m=make_fixture(label='m')
     planned=[a[0],z[0],m[0]]; results=[(a[0].attempt_id,a[1]),(z[0].attempt_id,z[1])]
     registry={p.attempt_id:i for p,_,i in (a,z,m)}
-    ledger=EvaluationEngine.review_ciciomt_attempts(planned,results,registry,statistics_bytes=STATS)
+    ledger=pipeline.review_attempts(planned,results,registry,fixture_statistics=(STATS, STATS_PIN))
     assert ledger['attempted']==3 and ledger['outcomes']['NO_OP']==1 and ledger['outcomes']['NATIVE_FAILED']==1 and ledger['outcomes']['EVIDENCE_HOLD']==1
     assert ledger['rows'][2]['reasons']==['MISSING_ATTEMPT_RESULT']
     with pytest.raises(ValueError,match='DUPLICATE_RESULT'):
-        EvaluationEngine.review_ciciomt_attempts(planned,results+results[:1],registry,statistics_bytes=STATS)
+        pipeline.review_attempts(planned,results+results[:1],registry,fixture_statistics=(STATS, STATS_PIN))
     with pytest.raises(ValueError,match='DUPLICATE_FIXTURE_PLAN'):
-        EvaluationEngine.review_ciciomt_attempts(planned+planned[:1],results,registry,statistics_bytes=STATS)
+        pipeline.review_attempts(planned+planned[:1],results,registry,fixture_statistics=(STATS, STATS_PIN))
     with pytest.raises(ValueError,match='UNEXPECTED_OR_DUPLICATE_RESULT'):
-        EvaluationEngine.review_ciciomt_attempts(planned,results+[('fixture:unexpected',a[1])],registry,statistics_bytes=STATS)
+        pipeline.review_attempts(planned,results+[('fixture:unexpected',a[1])],registry,fixture_statistics=(STATS, STATS_PIN))
 
 
 def test_evaluator_hold_before_any_access():
@@ -336,7 +334,7 @@ def test_independent_byte_oracle_detects_rehashed_ledger(monkeypatch):
 
 def test_missing_result_does_not_shrink_denominator():
     p,r,i=make_fixture()
-    a=EvaluationEngine.review_ciciomt_attempts([p],[],{p.attempt_id:i},statistics_bytes=STATS)
+    a=pipeline.review_attempts([p],[],{p.attempt_id:i},fixture_statistics=(STATS, STATS_PIN))
     assert a['attempted']==1 and a['outcomes']['EVIDENCE_HOLD']==1
     assert a['rows'][0]['source_audit']['occurrences']==3
 

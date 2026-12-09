@@ -21,7 +21,6 @@ from core.dual_representation import encode_normalized32
 from core.packet_schema import CICIOMT2024_FIELDS as FIELDS, CICIOMT2024_PAD_VALUES
 
 VERSION = 'ciciomt2024_np01_np06_bounded_v2'
-STATISTICS_SHA256 = '4b302e00ad8961888e06ae94993611398ab81b313442f7056212cfc319398d55'
 PAD = np.array([CICIOMT2024_PAD_VALUES[n] for n in FIELDS], dtype=np.float64)
 
 
@@ -246,7 +245,7 @@ def _delegation(receipt: Mapping | None, independent: bytes | None, ledger: Mapp
 
 def qualify_numerical_contract(
     physical: np.ndarray, normalized: np.ndarray, occupied: np.ndarray, *,
-    statistics_bytes: bytes, evidence: Mapping | None = None, independent_evidence: bytes | None = None,
+    statistics_bytes: bytes, statistics_pin: str, evidence: Mapping | None = None, independent_evidence: bytes | None = None,
     applicability: np.ndarray | None = None, flow_index: int = 0,
     delegation: Mapping | None = None, independent_delegation: bytes | None = None,
 ) -> dict:
@@ -276,10 +275,11 @@ def qualify_numerical_contract(
     if shape_ok and mask_ok and np.any(physical[~occupied].view(np.uint64) != PAD.view(np.uint64)):
         invalid_reason('NONCANONICAL_PADDING')
     statistics = None
-    if type(statistics_bytes) is not bytes or hashlib.sha256(statistics_bytes).hexdigest() != STATISTICS_SHA256:
+    if type(statistics_bytes) is not bytes or hashlib.sha256(statistics_bytes).hexdigest() != statistics_pin:
         held('STATISTICS_IDENTITY_MISMATCH')
     else:
         statistics = json.loads(statistics_bytes)
+        statistics = {name: np.asarray(statistics[name], dtype=np.float32) for name in ('mean', 'std')}
     if not isinstance(normalized, np.ndarray) or normalized.dtype != np.float32 or normalized.shape != (20, 6) or not np.isfinite(normalized).all():
         invalid_reason('NORMALIZED32_LAYOUT')
     elif shape_ok and statistics and np.isfinite(physical).all():

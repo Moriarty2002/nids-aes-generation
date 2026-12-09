@@ -6,7 +6,7 @@ native generation. The original source identities travel with each occurrence.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -17,6 +17,7 @@ import numpy as np
 import sklearn
 
 from ciciomt_evidence.frozen import frozen
+from ciciomt_evidence.clean_input import selected_capture, prepare_clean_representation
 from ciciomt_evidence.source_view import CanonicalWindow
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
@@ -246,6 +247,27 @@ class RegisteredData:
         object.__setattr__(stats, 'std', np.frombuffer(stats.std.tobytes(), dtype=np.float32))
         return stats
 
+    def normalization_binding(self, dataset):
+        """Resolve prospective statistics and exact training membership from pins."""
+        require(dataset.registration is self, 'registered dataset identity')
+        layout = 'flat' if dataset.flatten else 'sequence'
+        manifest = dataset.committed_split_manifest()
+        pins = self.pins['splits'][layout][str(self.seed)]
+        train_digest = ordered_ids_digest(manifest['train_ids'])
+        require(train_digest == pins['training_ids_sha256'] and
+                manifest_hash(manifest) == pins['manifest_hash'], 'registered training membership')
+        stats = self._statistics(layout, pins)
+        current = dataset.registered_normalization()
+        require(stats.mean.tobytes() == current.mean.tobytes() and
+                stats.std.tobytes() == current.std.tobytes(), 'registered normalization substitution')
+        raw = self.normalization_path(layout).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == pins['normalization_sha256'],
+                'registered normalization bytes')
+        return raw, dict(dataset_manifest_sha256=self.pins['dataset_manifest_sha256'],
+                         seed=self.seed, layout=layout, split_manifest_hash=pins['manifest_hash'],
+                         training_ids_sha256=train_digest, normalization_sha256=pins['normalization_sha256'],
+                         additional_seed_receipt_sha256=self.receipt_sha256)
+
     def open_collection(self):
         return Collection(self.root, self.pins['collection_sha256'], self.pins['index_receipt_sha256'])
 
@@ -282,10 +304,10 @@ class CuratedSource:
         require(isinstance(sid, str) and sid in self.by_id, 'stable ID not present')
         return self.by_id[sid]
 
-    def flow(self, row):
+    def flow(self, row, reference_digest=None):
         require(not self.closed, 'curated source closed')
         require(type(row) is int and 0 <= row < len(self.sample_ids), 'raw source row range')
-        return SelectedFlow(self, row, self.sample_ids[row], self.group_ids[row])
+        return SelectedFlow(self, row, self.sample_ids[row], self.group_ids[row], reference_digest)
 
 
 @dataclass(frozen=True)
@@ -295,6 +317,7 @@ class SelectedFlow:
     row: int
     sample_id: str
     group_id: str
+    reference_digest: str | None = None
 
     def _metadata(self):
         collection = self.source.open()
@@ -343,18 +366,47 @@ class SelectedFlow:
     def canonical_window(self) -> CanonicalWindow:
         """Compare a complete streamed clean flow to its registered feature row."""
         dataset = self.source.dataset()
-        require(dataset is not None and dataset._canonical is not None, 'clean feature row unavailable')
+        require(dataset is not None and dataset.registration is self.source.registration and
+                dataset.sample_ids[self.row] == self.sample_id and
+                dataset.group_ids[self.row] == self.group_id, 'clean feature identity unavailable')
+        expected = self.reference_digest
+        if dataset._canonical is not None:
+            live = clean_reference_digest(dataset._canonical[self.row], dataset.valid_mask[self.row])
+            require(expected is None or expected == live, 'bound clean reference changed')
+            expected = live
+        require(expected is not None, 'clean feature row unavailable')
         rows = frozen.flow_rows(self._decoded())
         row = next(rows, None)
         require(row is not None and next(rows, None) is None, 'natural flow membership')
         window = frozen.to_model_window(row, pad_values=CICIOMT2024_PAD_VALUES)
-        require(window.physical.tobytes() == dataset._canonical[self.row].tobytes() and
-                np.array_equal(window.occupied, dataset.valid_mask[self.row]), 'clean physical64/occupancy parity')
+        require(clean_reference_digest(window.physical, window.occupied) == expected and
+                np.array_equal(window.occupied, dataset.valid_mask[self.row]),
+                'clean physical64/occupancy parity')
         stats = dataset.registered_normalization()
         normalized = encode_normalized32(window.physical[None], CICIOMT2024_FIELDS, stats.mean, stats.std)[0]
         for array in (window.physical, normalized, window.occupied, window.applicable):
             array.setflags(write=False)
         return CanonicalWindow(window.physical, normalized, window.occupied, window.applicable)
+
+    def normalization_binding(self):
+        dataset = self.source.dataset()
+        require(not self.source.closed and dataset is not None and
+                dataset.sample_ids[self.row] == self.sample_id and
+                dataset.group_ids[self.row] == self.group_id, 'registered source identity')
+        raw, binding = self.source.registration.normalization_binding(dataset)
+        manifest = dataset.committed_split_manifest()
+        partitions = [part for part in PARTITIONS if self.sample_id in manifest[part + '_ids']]
+        require(len(partitions) == 1, 'registered partition membership')
+        return raw, dict(binding, sample_id=self.sample_id, group_id=self.group_id,
+                         partition=partitions[0])
+
+    def clean_input(self, method, *, endpoint):
+        """Prepare a bounded clean representation for inspection, not generation."""
+        window = self.canonical_window()
+        _, binding = self.normalization_binding()
+        prepared = prepare_clean_representation(selected_capture(self), method, endpoint)
+        return replace(prepared, evidence=dict(prepared.evidence, registered_source=binding,
+                                               clean_window=window.receipt()))
 
     def native_input(self, method):
         """No production native representation is authorized by source parity."""
@@ -367,23 +419,66 @@ class SelectedFlow:
         raise ConfigurationError(f'REAL_ADMISSION_HOLD: {reason}')
 
 
+def clean_reference_digest(physical, occupied):
+    """Commit exact float64 row and Boolean occupancy; no inverse normalization."""
+    require(physical.dtype == np.float64 and physical.shape == (20, 6) and
+            occupied.dtype == np.bool_ and occupied.shape == (20,), 'clean reference layout')
+    return hashlib.sha256(physical.tobytes() + occupied.tobytes()).hexdigest()
+
+
 class RawSourceView:
     """Row-aligned, lazy batch/selection view, not a list of native attack inputs."""
 
-    def __init__(self, source, rows=None):
+    def __init__(self, source, rows=None, reference_digests=None):
         self.source = source
         self.rows = range(len(source.sample_ids)) if rows is None else rows
+        self.reference_digests = reference_digests
+        require(reference_digests is None or len(reference_digests) == len(self.rows),
+                'clean reference count')
+
+    def bind_reference(self, physical, occupied, sample_ids):
+        """Verify the selected rows before releasing the full feature cache.
+
+        Only per-row commitments are retained; the caller owns the selected
+        physical reference already needed by evaluation. Selection and slicing
+        preserve commitment order. A released, unbound view cannot be rebound.
+        """
+        dataset = self.source.dataset()
+        require(not self.source.closed and dataset is not None and
+                dataset._canonical is not None and dataset.registration is self.source.registration,
+                'clean feature row unavailable')
+        dataset.committed_split_manifest()
+        dataset.registered_normalization()
+        physical, occupied = np.asarray(physical), np.asarray(occupied)
+        n = len(self)
+        shape = (n, 120) if dataset.flatten else (n, 20, 6)
+        require(physical.shape == shape and physical.dtype == np.float64 and
+                occupied.shape == (n, 20) and occupied.dtype == np.bool_, 'clean reference batch layout')
+        require(tuple(sample_ids) == tuple(self.source.sample_ids[i] for i in self.rows),
+                'clean reference ordered IDs')
+        values = physical.reshape(n, 20, 6)
+        digests = []
+        for i, row in enumerate(self.rows):
+            require(dataset.sample_ids[row] == self.source.sample_ids[row] and
+                    dataset.group_ids[row] == self.source.group_ids[row], 'clean reference row identity')
+            digest = clean_reference_digest(values[i], occupied[i])
+            require(digest == clean_reference_digest(dataset._canonical[row], dataset.valid_mask[row]),
+                    'clean reference physical64/occupancy mismatch')
+            digests.append(digest)
+        return RawSourceView(self.source, self.rows, tuple(digests))
 
     def __len__(self):
         return len(self.rows)
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return RawSourceView(self.source, self.rows[index])
+            return RawSourceView(self.source, self.rows[index],
+                                 None if self.reference_digests is None else self.reference_digests[index])
         if isinstance(index, (int, np.integer)) and not isinstance(index, (bool, np.bool_)):
             if not 0 <= int(index) < len(self):
                 raise IndexError('raw source index range')
-            return self.source.flow(int(self.rows[int(index)]))
+            return self.source.flow(int(self.rows[int(index)]),
+                                    None if self.reference_digests is None else self.reference_digests[int(index)])
         raise TypeError('Use select() for ordered, noncontiguous raw source subsets')
 
     def select(self, indices):
@@ -391,12 +486,13 @@ class RawSourceView:
         require(values.ndim == 1 and (values.size == 0 or values.dtype.kind in 'iu') and
                 np.all(values >= 0) and np.all(values < len(self)) and
                 len(np.unique(values)) == len(values), 'raw source selection indices')
-        return RawSourceView(self.source, tuple(int(self.rows[int(i)]) for i in values))
+        return RawSourceView(self.source, tuple(int(self.rows[int(i)]) for i in values),
+                             None if self.reference_digests is None else tuple(self.reference_digests[int(i)] for i in values))
 
     def by_id(self, sid):
         row = self.source.row_for_id(sid)
         require(row in self.rows, 'stable ID outside selected membership')
-        return self.source.flow(row)
+        return self[self.rows.index(row)]
 
     def close(self):
         self.source.close()

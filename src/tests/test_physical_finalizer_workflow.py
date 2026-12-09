@@ -16,7 +16,8 @@ from runtime.experiment import ExperimentStore
 from workflow.preflight import preflight_action
 from workflow.train import train_attack_seed, train_nids_seed
 from workflow.evaluate import evaluate_attack_seed
-from test_stage_f2_workflow import native_pair, native_attack
+from test_learned_feature_method_workflow import native_pair, native_attack
+from test_packet_optimization_workflow import native
 from test_post_audit import trained_active_pair
 
 
@@ -113,7 +114,6 @@ def test_registered_finalizer_ablation_preserves_optimizer_and_costs(native_pair
 def test_shared_finalizer_refuses_stale_registered_artifacts_before_inference(trained_active_pair,monkeypatch,role):
     import workflow.evaluate as workflow
     from core.exceptions import ConfigurationError
-    from test_stage_f1_workflow import native
     cfg,_,directory=trained_active_pair
     cfg=copy.deepcopy(cfg);cfg['attack']=native('fgsm');cfg['output_dir']=str(directory/'stale')
     load=workflow._load_checkpoint_metadata

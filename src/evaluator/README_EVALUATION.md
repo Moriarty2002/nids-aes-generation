@@ -558,7 +558,9 @@ complete occurrence lineage and chronological target selection. The accepted
 NP01–NP06 checker verifies both source representation and selected candidate;
 legacy benchmark compatibility remains a separate decision.
 
+Both static entry points require a `registered_sources` mapping from planned attempt IDs to selected flow descriptors. The registered flow resolves the committed training-only statistics, verifies the full selected slice and clean window, and binds original occurrences to independently designated fixture context. A registered configuration validation failure holds only that attempt and retains its reason; all planned records remain in the ledger. Registered clean/no-op verification is bounded; changed prospective candidates remain held. Low-level fabricated capture controls use explicit test-only statistics pins, not previous checkpoint statistics.
+
 These static entry points never invoke native generators or models. A positive
 `ELIGIBLE_BUT_UNSCORED` decision refers only to a controlled fixture. The ordinary
 CICIoMT2024 workflows remain fail closed, with `REAL_ADMISSION_HOLD` and
-`CNN_SCORING_NOT_AUTHORIZED`; there is no scoring-release token. Registered clean-data views do not authorize any model operation, native input preparation or real admission.
+`CNN_SCORING_NOT_AUTHORIZED`; there is no scoring-release token. Registered clean-data views do not authorize any model operation, production native execution or real admission. The bounded clean-format preparation API is separate from the operational evaluator.

@@ -1,4 +1,4 @@
-"""Independent source contracts for the F2 packet adaptations (no user data)."""
+"""Independent source contracts for the learned feature-space packet adaptations (no user data)."""
 from pathlib import Path
 import inspect
 

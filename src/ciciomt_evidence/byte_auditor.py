@@ -1,4 +1,4 @@
-"""P5-B3 reviewer: independently verify byte/flow evidence using only stdlib.
+"""Independent byte/flow evidence verification using only stdlib.
 
 Contract: frozen classic Ethernet measurements and chronological first sender;
 this verifies observations, never ownership, attack feasibility or admission.

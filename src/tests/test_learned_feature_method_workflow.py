@@ -1,4 +1,4 @@
-"""Native F2 recipes through existing registries, independent fits and held-out scoring."""
+"""Learned feature-space native recipes through existing registries, independent fits and held-out scoring."""
 import copy
 import json
 from pathlib import Path

@@ -1,4 +1,4 @@
-"""Model-free orchestration of accepted P5 evidence contracts.
+"""Model-free orchestration of independently bound occurrence evidence.
 
 Only bounded fixtures can reach the final positive *engineering* outcome. The
 independent registry must be populated outside the candidate-producing boundary;
@@ -12,13 +12,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from attacks.result import AttackResult
-from constraints.ciciomt2024_numerical import (
-    STATISTICS_SHA256, canonical, qualify_numerical_contract,
-)
+from constraints.ciciomt2024_numerical import canonical, qualify_numerical_contract
+from core.exceptions import ConfigurationError
 from . import capture, interfaces, byte_auditor
 from .authority_contract import assess_evidence_authority
 from .barrier import REAL_ADMISSION, CNN_SCORING
 from .source_view import build_source_view, canonical_window
+from .clean_input import selected_capture
+from data.ciciomt2024_source import SelectedFlow
 
 METHODS = frozenset(('DeepRed', 'Mirage', 'TANTRA', 'DummyPCAPMutator'))
 OUTCOMES = ('NATIVE_FAILED', 'UNAUTHORIZED', 'NUMERICAL_INVALID', 'EVIDENCE_HOLD',
@@ -119,7 +120,7 @@ def _receipt(plan):
 
 
 def _clock_check(cap):
-    # B4 uses canonical microsecond quantization. Hold unresolved raw clock
+    # The frozen decoder uses canonical microsecond quantization. Hold unresolved raw clock
     # precision rather than silently changing frozen grouping at a boundary.
     capture.require(all(r.ticks * 10**6 % r.resolution == 0 for r in cap.records),
                     'SUBMICROSECOND_RAW_CLOCK_HOLD')
@@ -128,9 +129,31 @@ def _clock_check(cap):
                     'RAW_CANONICAL_ORDER_CONTRADICTION')
 
 
-def _review(plan, observed, independent, statistics_bytes, consumed):
+def _review(plan, observed, independent, fixture_statistics, consumed, registered_flow):
     row = _receipt(plan)
     try:
+        if registered_flow is not None:
+            try:
+                statistics_bytes, registration = registered_flow.normalization_binding()
+                statistics_pin = registration['normalization_sha256']
+                selected = selected_capture(registered_flow)
+                reference = registered_flow.canonical_window()
+            except ConfigurationError as exc:
+                row['reasons'].append(str(exc) or type(exc).__name__)
+                return row
+            row['registered_source'] = dict(registration, selected_capture_sha256=selected.observed.artifact,
+                                             original_occurrences=selected.occurrences,
+                                             context_authority='HOLD')
+            if independent is not None:
+                capture.require(independent.native_source == selected.raw,
+                                'REGISTERED_SOURCE_SLICE_MISMATCH')
+                expected = independent.expected_context
+                capture.require(expected.get('scope') == 'fixture:registered-source:' + registered_flow.sample_id and
+                                expected.get('split_sha256') == registration['split_manifest_hash'] and
+                                expected.get('normalization_sha256') == statistics_pin,
+                                'REGISTERED_EXPERIMENT_BINDING_MISMATCH')
+        else:
+            statistics_bytes, statistics_pin = fixture_statistics
         if independent is not None:
             capture.require(digest(independent.source) == plan.source_sha256, 'SOURCE_IDENTITY_MISMATCH')
             source = capture.parse(independent.source, plan.source_namespace, 'source')
@@ -188,8 +211,21 @@ def _review(plan, observed, independent, statistics_bytes, consumed):
             return row
         source_view = build_source_view(source, row['source'], policy,
                                         independent.policy_sha256, independent.native_source,
-                                        statistics_bytes)
+                                        statistics_bytes, statistics_pin)
         row['source_view'] = source_view.receipt()
+        if registered_flow is not None:
+            capture.require(source_view.window.receipt() == reference.receipt(),
+                            'REGISTERED_SOURCE_NUMERICAL_MISMATCH')
+            links = source_view.provenance['native_slice']['slots']
+            capture.require(len(links) == len(selected.occurrences), 'REGISTERED_SOURCE_OCCURRENCE_COUNT')
+            row['registered_source']['source_slot_links'] = [
+                dict(original=occurrence, full=link['full'], native=link['native'])
+                for occurrence, link in zip(selected.occurrences, links)]
+            # This route qualifies clean/no-op controls only. Independent production
+            # context authority is not established by matching a selected slice.
+            if not row['no_op']:
+                row['reasons'].append('PROSPECTIVE_CHANGED_CANDIDATE_HOLD')
+                return row
         raw = result.raw_adversarial
         capture.require(isinstance(raw, (list, tuple, np.ndarray)) and len(raw) == 1,
                         'NATIVE_RESULT_SLOT_MISSING')
@@ -211,12 +247,12 @@ def _review(plan, observed, independent, statistics_bytes, consumed):
         row['authorization'] = qualification
         capture.require(canonical(qualification) == independent.independent_receipt,
                         'CONTRADICTORY_OR_MISSING_INDEPENDENT_RECEIPT')
-        # B8 is strictly a metadata-fixture contract. Bind its digest context to
+        # Metadata authority is strictly fixture-scoped. Bind its digest context to
         # the actual independent evidence bytes; code/config/schema/split commitments are
         # separately supplied by the caller and remain production custody HOLD.
         expected = dict(independent.expected_context)
         required = dict(attempt_id=plan.attempt_id, source_sha256=source.artifact,
-                        artifact_sha256=candidate.artifact, normalization_sha256=STATISTICS_SHA256,
+                        artifact_sha256=candidate.artifact, normalization_sha256=statistics_pin,
                         provenance_sha256=digest(independent.independent_receipt),
                         occurrence_relation_sha256=independent.relation_sha256,
                         protection_policy_sha256=independent.policy_sha256)
@@ -239,12 +275,12 @@ def _review(plan, observed, independent, statistics_bytes, consumed):
         source_window = source_view.window
         row['source_numerical'] = qualify_numerical_contract(
             source_window.physical, source_window.normalized, source_window.occupied,
-            statistics_bytes=statistics_bytes, evidence=row['source'],
+            statistics_bytes=statistics_bytes, statistics_pin=statistics_pin, evidence=row['source'],
             independent_evidence=canonical(independent_observation['source']),
             applicability=source_window.applicable, flow_index=source_view.flow_index)
-        window = canonical_window(row['candidate']['flows'][flow_index], statistics_bytes)
+        window = canonical_window(row['candidate']['flows'][flow_index], statistics_bytes, statistics_pin)
         numerical = qualify_numerical_contract(window.physical, window.normalized, window.occupied,
-            statistics_bytes=statistics_bytes, evidence=row['candidate'],
+            statistics_bytes=statistics_bytes, statistics_pin=statistics_pin, evidence=row['candidate'],
             independent_evidence=canonical(independent_observation['candidate']),
             applicability=window.applicable, flow_index=flow_index, delegation=qualification,
             independent_delegation=independent.independent_receipt)
@@ -270,18 +306,25 @@ def _review(plan, observed, independent, statistics_bytes, consumed):
         return row
 
 
-def review_attempts(planned, results, independent_registry, *, statistics_bytes):
+def review_attempts(planned, results, independent_registry, *, registered_sources=None, fixture_statistics=None):
     """Review planned attempts exactly once; no inference, metrics, or native runs.
 
     `results` is a sequence of (attempt ID, ObservedResult) pairs, not a dict,
     so duplicate submissions cannot silently overwrite earlier attempts.
     A malformed batch is rejected before any review. Missing results remain rows.
+    Current evaluator calls require registered sources. Explicit independently
+    pinned fabricated statistics are only for low-level bounded fixture controls.
     """
     planned = list(planned)
     ids = [p.attempt_id for p in planned]
     if (any(type(i) is not str or not i.startswith('fixture:') for i in ids) or
             len(set(ids)) != len(ids) or any(p.method not in METHODS for p in planned)):
         raise ValueError('INVALID_OR_DUPLICATE_FIXTURE_PLAN')
+    if (fixture_statistics is None) == (registered_sources is None):
+        raise ValueError('EXACTLY_ONE_STATISTICS_AUTHORITY_REQUIRED')
+    if registered_sources is not None and (set(registered_sources) != set(ids) or
+            any(not isinstance(flow, SelectedFlow) for flow in registered_sources.values())):
+        raise ValueError('REGISTERED_ATTEMPT_SOURCE_ALIGNMENT')
     by_id = {}
     for key, result in results:
         if key not in ids or key in by_id:
@@ -291,7 +334,8 @@ def review_attempts(planned, results, independent_registry, *, statistics_bytes)
         raise ValueError('UNEXPECTED_REGISTRY_ENTRY')
     consumed = []  # Bounded, in-process only; no durable replay assurance.
     rows = [_review(p, by_id.get(p.attempt_id), independent_registry.get(p.attempt_id),
-                    statistics_bytes, consumed) for p in planned]
+                    fixture_statistics, consumed, None if registered_sources is None else registered_sources[p.attempt_id])
+            for p in planned]
     counts = {key: sum(r['outcome'] == key for r in rows) for key in OUTCOMES}
     assert sum(counts.values()) == len(planned)
     return dict(attempted=len(planned), outcomes=counts,

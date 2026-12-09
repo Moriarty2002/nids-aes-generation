@@ -1,4 +1,4 @@
-"""F1 source equations and failure-first packet-domain acceptance.
+"""Packet optimization source equations and failure-first packet-domain acceptance.
 
 Primary contracts: Goodfellow §4; Kurakin §2.2; Madry §2/Fig1;
 Carlini-Wagner VI-A and author l2_attack.py compare/attack_batch;

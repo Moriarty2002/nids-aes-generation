@@ -1,4 +1,4 @@
-"""Independent F4 equations and negative controls, not research-data efficacy."""
+"""Independent defense equations and negative controls, not research-data efficacy."""
 from __future__ import annotations
 
 import copy

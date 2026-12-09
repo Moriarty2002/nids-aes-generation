@@ -305,18 +305,18 @@ class EvaluationEngine:
         self.logger = logger
 
     @staticmethod
-    def review_ciciomt_attempts(planned, results, independent_registry, *, statistics_bytes):
+    def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources):
         """Model-free evidence route; deliberately not an alternative scoring entry."""
         return review_attempts(planned, results, independent_registry,
-                               statistics_bytes=statistics_bytes)
+                               registered_sources=registered_sources)
 
     @staticmethod
     def review_ciciomt_result_batch(planned, attempt_ids, result, metadata_bundles,
-                                   independent_registry, *, statistics_bytes):
+                                   independent_registry, *, registered_sources):
         """Review an already-observed native batch; never execute its producer."""
         observations = observe_result_batch(attempt_ids, result, metadata_bundles)
         return review_attempts(planned, observations, independent_registry,
-                               statistics_bytes=statistics_bytes)
+                               registered_sources=registered_sources)
 
     def run(
         self,

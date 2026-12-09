@@ -13,8 +13,12 @@ from attacks.result import AttackResult
 from ciciomt_evidence import capture, pipeline
 from ciciomt_evidence.source_view import build_source_view
 from core.registry import ATTACKS
-from evaluator.engine import EvaluationEngine
-from test_ciciomt2024_evidence_pipeline import STATS, f, make_fixture, run, sha
+from test_ciciomt2024_evidence_pipeline import STATS, STATS_PIN, f, make_fixture, run, sha
+
+
+def review_fixture_batch(planned, ids, result, envelopes, registry, *, fixture_statistics):
+    return pipeline.review_attempts(planned, pipeline.observe_result_batch(ids, result, envelopes),
+                                    registry, fixture_statistics=fixture_statistics)
 
 
 def source_view(case, *, source_slice=None, policy=None, policy_pin=None, stats=STATS):
@@ -24,7 +28,7 @@ def source_view(case, *, source_slice=None, policy=None, policy_pin=None, stats=
     return build_source_view(
         source, ledger, json.loads(independent.policy_bytes) if policy is None else policy,
         independent.policy_sha256 if policy_pin is None else policy_pin,
-        independent.native_source if source_slice is None else source_slice, stats)
+        independent.native_source if source_slice is None else source_slice, stats, STATS_PIN)
 
 
 def accepted_changed_fixture(label='accepted-b4-insert'):
@@ -51,9 +55,9 @@ def test_accepted_changed_fixture_through_native_batch():
     plan, observed, independent = accepted_changed_fixture()
     result = AttackResult(adversarial=None, raw_adversarial=[native_object(independent.native_candidate)],
                           intrinsic_feasible_mask=np.array([True]), success_mask=np.array([False]))
-    ledger = EvaluationEngine.review_ciciomt_result_batch(
+    ledger = review_fixture_batch(
         [plan], [plan.attempt_id], result, {plan.attempt_id: observed.metadata_bundle},
-        {plan.attempt_id: independent}, statistics_bytes=STATS)
+        {plan.attempt_id: independent}, fixture_statistics=(STATS, STATS_PIN))
     row = ledger['rows'][0]
     assert ledger['attempted'] == 1 and ledger['actual_eligible'] == ledger['scored'] == 0
     assert row['outcome'] == 'ELIGIBLE_BUT_UNSCORED', row['reasons']
@@ -150,10 +154,10 @@ def test_native_batch_order_and_missing_planned_result(container):
     result = AttackResult(adversarial=None, raw_adversarial=raw,
                           intrinsic_feasible_mask=np.array([False, True]),
                           success_mask=np.array([True, False]), metadata={'attack_admitted': True})
-    ledger = EvaluationEngine.review_ciciomt_result_batch(
+    ledger = review_fixture_batch(
         [a[0], b[0], absent[0]], [b[0].attempt_id, a[0].attempt_id], result,
         {p.attempt_id: observed.metadata_bundle for p, observed, _ in (a, b)},
-        {p.attempt_id: evidence for p, _, evidence in (a, b, absent)}, statistics_bytes=STATS)
+        {p.attempt_id: evidence for p, _, evidence in (a, b, absent)}, fixture_statistics=(STATS, STATS_PIN))
     assert [row['attempt_id'] for row in ledger['rows']] == [a[0].attempt_id, b[0].attempt_id, absent[0].attempt_id]
     assert [row['outcome'] for row in ledger['rows']] == ['ELIGIBLE_BUT_UNSCORED', 'NATIVE_FAILED', 'EVIDENCE_HOLD']
     assert ledger['attempted'] == 3 and ledger['scored'] == ledger['actual_eligible'] == 0
@@ -191,8 +195,8 @@ def test_missing_envelope_and_wrong_native_slot_stay_held():
         ([native_object(independent.native_source)], {plan.attempt_id: observed.metadata_bundle}, 'NATIVE_OBSERVATION_MISMATCH'),
     ]:
         result.raw_adversarial = raw
-        ledger = EvaluationEngine.review_ciciomt_result_batch(
-            [plan], [plan.attempt_id], result, envelopes, {plan.attempt_id: independent}, statistics_bytes=STATS)
+        ledger = review_fixture_batch(
+            [plan], [plan.attempt_id], result, envelopes, {plan.attempt_id: independent}, fixture_statistics=(STATS, STATS_PIN))
         assert ledger['rows'][0]['outcome'] == 'EVIDENCE_HOLD'
         assert reason in ledger['rows'][0]['reasons']
         assert ledger['actual_eligible'] == ledger['scored'] == 0

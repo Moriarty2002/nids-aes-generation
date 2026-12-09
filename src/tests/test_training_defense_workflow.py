@@ -1,4 +1,4 @@
-"""Registered synthetic F4 lifecycles; no genuine corpus or raw bridge claims."""
+"""Registered synthetic defense lifecycles; no genuine corpus or raw bridge claims."""
 from __future__ import annotations
 
 import copy

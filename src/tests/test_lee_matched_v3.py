@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from test_training_defense_fidelity import lee_fixture, calibrate_lee
 
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings, _file_sha256
@@ -182,7 +183,6 @@ def test_canonical_state_has_no_v2_execution():
 
 @pytest.mark.parametrize('changed', [0, 1])
 def test_untrusted_fallback_population_cannot_reach_logistic_fit(changed):
-    from test_stage_f4_fidelity import lee_fixture
     from core.provenance import _digest_strings
     from torch.utils.data import DataLoader, TensorDataset
     import torch
@@ -423,7 +423,6 @@ def test_canonical_hydra_profile_is_complete():
 @pytest.mark.parametrize('field',['full_v','accepted_order','test_overlap','train_content','mask',
     'cost','policy','producer','normalizer','source_state','target_state','class_schema','v2','numerics'])
 def test_core_reload_rejects_tampered_or_self_consistent_claims(field):
-    from test_stage_f4_fidelity import lee_fixture,calibrate_lee
     from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
     det,target,clean,adv=lee_fixture();calibrate_lee(det,target,clean,adv)
     original=det.state_dict();state=copy.deepcopy(original);r=state['calibration_receipt']
@@ -512,7 +511,6 @@ def test_lee_revision_guard_does_not_depend_on_owner_bypass(registered_pairs):
 
 
 def test_core_observed_loader_content_cannot_be_replaced():
-    from test_stage_f4_fidelity import lee_fixture
     from lee_test_contract import equation_receipt
     det,target,clean,adv=lee_fixture()
     receipt=equation_receipt(det,clean,adv)

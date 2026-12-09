@@ -28,7 +28,7 @@ from core.provenance import (
     split_indices,
     validate_research_split_manifest,
 )
-from core.registry import DETECTORS, PREPROCESSORS
+from core.registry import ATTACKS, DETECTORS, PREPROCESSORS
 from core.seed_roles import role_seed
 from defenses.lee_contract import validate_config
 from evaluator.engine import EvaluationEngine
@@ -179,6 +179,12 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # Drop the dataset plugin's canonical/raw cache before loading
     # the surrogate or starting the attack. Sequence datasets implement this
     # release hook; other dataset plugins may simply be garbage-collected here.
+    selected_raw = None
+    dataset_raw = getattr(dataset, "raw_traffic", None)
+    if isinstance(dataset_raw, RawSourceView) and issubclass(ATTACKS.get(cfg['attack']['name']), ProblemSpaceAttack):
+        selected_raw = dataset_raw.select(sample_indices).bind_reference(
+            clean_physical, dataset.valid_mask[sample_indices],
+            tuple(dataset.sample_ids[i] for i in sample_indices))
     release_raw_features = getattr(dataset, "release_raw_features", None)
     if callable(release_raw_features):
         release_raw_features()
@@ -480,6 +486,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 "Problem-space evaluation requires dataset.raw_traffic (PCAP/packet objects) "
                 "to be provided by the dataset plugin"
             )
+        if isinstance(raw_traffic, RawSourceView):
+            raise ConfigurationError('REAL_ADMISSION_HOLD: curated source requires independent evidence review; '
+                                     'legacy preprocessing cannot authorize physical candidates')
         preprocessing_cfg = dict(cfg.get("preprocessing", {}))
         processor_name = str(preprocessing_cfg.get("name", ""))
         if not processor_name:
@@ -548,7 +557,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             valid_mask = np.asarray(valid_mask)[sample_indices]
         if raw_traffic is not None:
             if isinstance(raw_traffic, RawSourceView):
-                raw_traffic = raw_traffic.select(sample_indices)
+                if selected_raw is None:
+                    raise ConfigurationError('Curated evaluation clean reference was not bound before release')
+                raw_traffic = selected_raw
             elif isinstance(raw_traffic, np.ndarray):
                 raw_traffic = raw_traffic[sample_indices]
             else:

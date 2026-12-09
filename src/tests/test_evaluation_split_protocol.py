@@ -1,7 +1,7 @@
-"""E2 split/protocol engineering only: metadata and physically compliant synthetic rows.
+"""Evaluation split/protocol engineering only: metadata and physically compliant synthetic rows.
 
 No genuine-data fitting, official partition claim, or acquisition independence.
-Temporary checkpoints below exercise the accepted registered workflow, not G2 efficacy.
+Temporary checkpoints below exercise the accepted registered workflow, not genuine-data efficacy.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 from defenses.lee_contract import POLICIES
 import torch
+from test_learned_feature_method_workflow import native_attack
 
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
@@ -623,7 +624,6 @@ def test_e3_one_source_generator_reused_across_target_layouts(registered, name):
     rather than assuming equally sized tensors have interchangeable identities.
     """
     from core.provenance import _file_sha256
-    from test_stage_f2_workflow import native_attack
     from workflow.train import train_attack_seed
     from workflow.evaluate import evaluate_attack_seed
 

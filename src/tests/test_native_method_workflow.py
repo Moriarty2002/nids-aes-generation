@@ -16,7 +16,7 @@ from data.ciciomt2024 import SequenceParquetDataset
 from models.wrapper import PyTorchModelWrapper
 from runtime.experiment import ExperimentStore
 from workflow.train import train_nids_seed, train_attack_seed
-from test_stage_f3_fidelity import block
+from test_native_method_fidelity import block
 
 NAMES=('PL','IAT','DIR','WIN','FLG','TTL')
 

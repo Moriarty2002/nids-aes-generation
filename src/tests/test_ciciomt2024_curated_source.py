@@ -23,7 +23,7 @@ from runtime.factory import _instantiate_dataset
 from data import ciciomt2024_source as source
 from data.ciciomt2024 import SequenceParquetDataset
 from data.pcap_collection import CROSS, locator, sha
-from fixtures.ciciomt2024.fixtures import pcap, udp
+from fixtures.ciciomt2024.fixtures import pcap, udp, tcp, A, B
 
 
 def write_json(path, value):
@@ -38,7 +38,10 @@ def identity(value):
 
 @pytest.fixture(scope='module', params=['parquet'] if importlib.util.find_spec('pyarrow') else ['frame_control'])
 def miniature(tmp_path_factory, request):
-    root = tmp_path_factory.mktemp('curated')
+    yield from make_miniature(tmp_path_factory.mktemp('curated'), request.param)
+
+
+def make_miniature(root, mode, tcp_control=False):
     ids, groups, rows, occurrences, metadata = [], [], [], [[], [], []], []
     originals = [identity('source-' + str(i)) for i in range(3)]
     for row in range(100):
@@ -46,6 +49,15 @@ def miniature(tmp_path_factory, request):
         n = 105 if row == 0 else 3
         records = [(i * 1_000_000 + (59_000_000 if i == 104 else 0),
                     udp(payload=b'abc' + b'x' * (i % 3), sport=1000 + row)) for i in range(n)]
+        if tcp_control and row == 0:
+            records = []
+            for i in range(n):
+                block, position = divmod(i, 3)
+                seq = 100 + 4 * block
+                frame = (tcp(b'ab' if position == 0 else b'cd', sport=1000, seq=seq + 2 * position)
+                         if position < 2 else tcp(b'', src=B, dst=A, sport=80, dport=1000,
+                                                 seq=0, ack=seq+4, flags=16))
+                records.append((i * 1_000_000, frame))
         packets = [frozen.decode_frame(frozen.Frame(t, i, raw)) for i, (t, raw) in enumerate(records)]
         group = source.conversation_group_id(packets[0].bidirectional_key)
         flow, = frozen.flow_rows(iter(packets))
@@ -63,7 +75,7 @@ def miniature(tmp_path_factory, request):
     parquet = root / 'flows.parquet'
     frame = pd.DataFrame(rows)
     with pytest.MonkeyPatch.context() as mp:
-        if request.param == 'parquet':
+        if mode == 'parquet':
             frame.to_parquet(parquet, index=False)
         else:
             parquet.write_bytes(b'fabricated dataframe control; parquet dependency unavailable')

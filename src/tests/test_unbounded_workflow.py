@@ -19,8 +19,8 @@ from workflow.train import train_attack_seed
 from runtime.experiment import ExperimentStore
 from workflow.preflight import preflight_action
 from test_post_audit import trained_active_pair
-from test_stage_f1_workflow import native
-from test_stage_f2_workflow import native_pair, native_attack
+from test_packet_optimization_workflow import native
+from test_learned_feature_method_workflow import native_pair, native_attack
 from test_fgsm_physical_projection import NAMES, RANGES
 from test_lee_matched_v3 import registered_pairs, run_calibration
 

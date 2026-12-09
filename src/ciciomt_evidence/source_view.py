@@ -1,8 +1,8 @@
 """Canonical model-free input view for one independently designated source flow.
 
-This bounded evidence view retains its historical statistics and independent
-context policy. The registered clean-data adapter is separate from candidate
-authority; neither path infers packet ownership or creates generator inputs.
+This bounded evidence view uses independently committed statistics and context.
+The registered clean-data adapter does not infer packet ownership or authorize
+candidate generation.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from constraints.ciciomt2024_numerical import FIELDS, PAD, STATISTICS_SHA256
+from constraints.ciciomt2024_numerical import FIELDS, PAD
 from core.dual_representation import encode_normalized32
 from . import capture
 from .binding import scope
@@ -32,12 +32,14 @@ class CanonicalWindow:
                     occupied=self.occupied.tolist(), applicable=self.applicable.tolist())
 
 
-def canonical_window(flow: Mapping[str, Any], statistics_bytes: bytes) -> CanonicalWindow:
-    """Encode the frozen first20 view; never inverse-normalize or refit."""
+def canonical_window(flow: Mapping[str, Any], statistics_bytes: bytes,
+                     statistics_pin: str) -> CanonicalWindow:
+    """Encode the first20 view with separately verified statistics."""
     capture.require(type(statistics_bytes) is bytes and
-                    capture.digest(statistics_bytes) == STATISTICS_SHA256,
+                    capture.digest(statistics_bytes) == statistics_pin,
                     'STATISTICS_IDENTITY_MISMATCH')
     stats = json.loads(statistics_bytes)
+    stats = {name: np.asarray(stats[name], dtype=np.float32) for name in ('mean', 'std')}
     physical = np.array(flow['physical'][:20] + [PAD.tolist()] * (20 - flow['visible']),
                         dtype=np.float64)
     occupied = np.array(flow['occupied'], dtype=np.bool_)
@@ -62,7 +64,7 @@ class CanonicalSource:
 
 def build_source_view(source: capture.Capture, ledger: Mapping[str, Any],
                       policy: Mapping[str, Any], policy_sha256: str, native_source: bytes,
-                      statistics_bytes: bytes) -> CanonicalSource:
+                      statistics_bytes: bytes, statistics_pin: str) -> CanonicalSource:
     """Require the exact independently scoped target slice, including its suffix.
 
     The caller supplies separately pinned source and policy evidence and has
@@ -83,7 +85,7 @@ def build_source_view(source: capture.Capture, ledger: Mapping[str, Any],
     native = capture.parse(native_source, source.namespace + '/native', 'source')
     proof = slice_proof(source, native, flow['members'])
     provenance = dict(flow_id=flow['id'], source_sha256=source.artifact,
-                      normalization_sha256=STATISTICS_SHA256,
+                      normalization_sha256=statistics_pin,
                       policy_sha256=policy_sha256, method=policy['method'], native_slice=proof,
                       members=[source.identity(i) for i in flow['members']],
                       editable=[source.identity(i) for i in policy['E']],
@@ -91,5 +93,5 @@ def build_source_view(source: capture.Capture, ledger: Mapping[str, Any],
                       context=[source.identity(i) for i in policy['K']],
                       visible_members=flow['visible_members'], stored_only=flow['stored_only'],
                       overflow=flow['overflow'], label_verified=False, role_verified=False)
-    return CanonicalSource(flow_index, canonical_window(flow, statistics_bytes),
+    return CanonicalSource(flow_index, canonical_window(flow, statistics_bytes, statistics_pin),
                            native_source, provenance)

@@ -1,4 +1,4 @@
-"""F1 native configuration -> registered synthetic held-out workflow acceptance."""
+"""Packet optimization native configuration -> registered synthetic held-out workflow acceptance."""
 from __future__ import annotations
 
 import copy
