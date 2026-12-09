@@ -2,6 +2,10 @@
 
 A modular, extensible PyTorch benchmarking framework for evaluating published adversarial attacks and NIDS adaptations against machine learning and deep learning-based Network Intrusion Detection Systems (NIDS).
 
+## Registered CICIoMT2024 clean-data access (model-free only)
+
+The prospective curated dataset is external to this repository. Select the `ciciomt2024_provenance` dataset group, set `CICIOMT2024_ROOT` to the absolute intact production tree and choose a split seed (1–5 are the independently qualified defaults; additional seeds require a committed external receipt). See [dataset contracts](src/data/README_DATASETS.md). The single dataset adapter exposes physical features, pinned split/statistics, and lazy complete selected-flow membership; the frozen canonical decoder and independent evidence checks are repository-local. Historical feature-only input remains separate. All CICIoMT2024 training, model loading/queries, native preparation/execution, actual generation, scoring and real admission are held. The general CLI examples below do not authorize these actions.
+
 ---
 
 ## Table of Contents
@@ -73,6 +77,11 @@ The framework employs a two-tier execution lifecycle (parent orchestrator $\righ
 ---
 
 ## 2. System Architecture
+
+Python callers import model interfaces from `models.base` and concrete wrappers from `models.wrapper`.
+Shared services live in `runtime`, with `ExperimentStore` in `runtime.experiment`.
+Import `FeatureNormalization` from `core.normalization` and the Lee detector loader from `workflow.lee_registration`.
+Workflow entry points live in their training, calibration, or evaluation modules.
 
 ### 2.1 End-to-End Pipeline Flow
 

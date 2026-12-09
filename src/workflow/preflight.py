@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from ciciomt_evidence.barrier import require_action_release
 from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.seed_roles import role_seed
@@ -20,6 +21,8 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
     This is an early failure check, not a replacement for the worker's full
     split, physical-source, model-state and generator-provenance validation.
     """
+    dataset = config.get('dataset') or {}
+    require_action_release(dataset.get('name'), action, (dataset.get('params') or {}).get('fields') or ())
     model = config['model']
     attack = config.get('attack') or {}
     if action in {'evaluate_attack', 'train_attack', 'evaluate_distribution_stress'}:

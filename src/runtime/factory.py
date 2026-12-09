@@ -11,6 +11,7 @@ from attacks.base import BaseAttack, FeatureSpaceAttack
 from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.registry import ATTACKS, DATASETS, NIDS
+from core.seed_roles import role_seed
 from models.base import ModelWrapper
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
 
@@ -88,11 +89,22 @@ def _inject_dynamic_dataset_shape(cfg: dict[str, Any]) -> None:
     cfg["dataset"] = dataset_cfg
 
 
-def _instantiate_dataset(cfg: Mapping[str, Any]):
+def _instantiate_dataset(cfg: Mapping[str, Any], worker_seed: int | None = None):
     """Create the registered dataset plugin from its Hydra configuration."""
     dataset_cfg = dict(cfg["dataset"])
     cls = DATASETS.get(str(dataset_cfg["name"]))
-    return cls(**dict(dataset_cfg.get("params", {})))
+    params = dict(dataset_cfg.get("params", {}))
+    if params.get('collection_root') is not None and 'split_seed' in params:
+        if worker_seed is not None:
+            resolved = role_seed(cfg, 'split', worker_seed)
+            if params['split_seed'] is not None and params['split_seed'] != resolved:
+                raise ConfigurationError('Dataset split seed differs from worker split role')
+            params['split_seed'] = resolved
+        if params.get('prepare_split'):
+            raise ConfigurationError('Prepare additional split artifacts explicitly outside workflows')
+        if params.get('split_receipts'):
+            params['split_receipts'] = {str(k): v for k, v in params['split_receipts'].items()}
+    return cls(**params)
 
 
 def _model_input_dim(

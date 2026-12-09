@@ -74,6 +74,7 @@ def dataset_identity(dataset: Any, labels: np.ndarray) -> dict[str, Any]:
             'strict_feat_pad', 'feat_pad_column', 'label_column',
             'benign_string', 'task_mode', 'label_mode', 'classes',
             'class_mapping', 'id_column', 'clean_physical_validation_policy',
+            'require_explicit_normalization',
         )
         transformation = {k: state[k] for k in stable_keys if k in state}
     return {
@@ -151,6 +152,17 @@ def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
     groups = None if groups_raw is None else np.asarray(groups_raw, dtype=str)
     if groups is not None and groups.shape != (len(values),):
         raise ConfigurationError('group_ids must have shape (N,)')
+    if getattr(dataset, 'require_explicit_normalization', False):
+        if not research or groups is None or (test_fraction, validation_fraction) != (.2, .2):
+            raise ConfigurationError('Provenance dataset requires research group splitting with 0.2/0.2 fractions')
+    registered = getattr(dataset, 'registered_split', None)
+    if registered is not None:
+        registered = dataset.committed_split_manifest()
+        if (registered['seed'] != seed or not research or
+                (test_fraction, validation_fraction) != (.2, .2)):
+            raise ConfigurationError('Requested split differs from committed curated membership')
+        validate_research_split_manifest(registered, values, dataset)
+        return json.loads(json.dumps(registered))
     rows = np.arange(len(values), dtype=np.int64)
     train_validation, test, test_algorithm = _split_rows(
         rows, values, test_fraction, seed, groups, research=research,
@@ -260,6 +272,16 @@ def validate_research_split_manifest(
     for name in ('test', 'validation'):
         if policy.get(f'{name}_split_algorithm') != expected_algorithm:
             raise ConfigurationError('Research split does not use its declared splitting algorithm')
+    if getattr(dataset, 'require_explicit_normalization', False):
+        if not policy.get('grouped') or (policy.get('test_fraction'), policy.get('validation_fraction')) != (.2, .2):
+            raise ConfigurationError('Provenance dataset requires the approved group split policy')
+        all_indices = np.concatenate(list(actual.values()))
+        if len(all_indices) != len(values) or len(np.unique(all_indices)) != len(values):
+            raise ConfigurationError('Provenance split must partition every source identity exactly once')
+        for part, nominal in (('train', .64), ('validation', .16), ('test', .20)):
+            idx = actual[part]
+            if abs(len(idx) / len(values) - nominal) > .05 or len(set(groups[idx].tolist())) < 2:
+                raise ConfigurationError(f'Provenance split {part} lacks approved size/group support')
 
 
 def manifest_hash(manifest: Mapping[str, Any]) -> str:
@@ -287,6 +309,9 @@ def load_split_manifest(path: Path, dataset: Any, labels: np.ndarray, seed: int,
         raise ConfigurationError('Dataset bytes, sample IDs, labels, or feature schema changed since target training')
     if expected_hash is not None and manifest_hash(manifest) != expected_hash:
         raise ConfigurationError('Target checkpoint / split manifest hash mismatch')
+    registered = getattr(dataset, 'registered_split', None)
+    if registered is not None and manifest_hash(manifest) != manifest_hash(dataset.committed_split_manifest()):
+        raise ConfigurationError('Checkpoint split differs from committed curated membership')
     ids = _ids(dataset, len(labels))
     selected = list(manifest['train_ids']) + list(manifest['validation_ids']) + list(manifest['test_ids'])
     if len(selected) != len(ids) or set(selected) != set(ids) or len(set(selected)) != len(ids):

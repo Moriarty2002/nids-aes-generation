@@ -32,6 +32,7 @@ from orchestrator.runner import run_seed_jobs
 from runtime.checkpoints import _save_json
 from runtime.experiment import ExperimentStore, create_experiment_dir
 from workflow.budget import apply_budget
+from ciciomt_evidence.barrier import require_action_release
 from workflow.preflight import preflight_action
 
 
@@ -97,6 +98,7 @@ def _write_summary(output_dir: Path, seed_rows: list[dict[str, Any]], baseline_r
 
 
 def _action(cfg: DictConfig) -> None:
+    require_action_release(cfg.dataset.get("name"), str(cfg.action))
     discover_all()
     apply_budget(cfg)
     action = str(cfg.action)

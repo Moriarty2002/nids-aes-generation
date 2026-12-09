@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core.exceptions import ConfigurationError
+from ciciomt_evidence.barrier import require_scoring_release
 from core.provenance import (
     _digest_strings,
     _file_sha256,
@@ -32,6 +33,8 @@ def authorized_attack_training_indices(dataset: Any, labels: np.ndarray,
     In particular, a generator MUST NOT independently split a full dataset;
     this is the enforcement boundary for standalone train_attack workers.
     """
+    require_scoring_release(dataset_name=(config.get('dataset') or {}).get('name'),
+                            feature_names=getattr(dataset, 'feature_names', ()))
     config_block = config.get(role)
     if not isinstance(config_block, Mapping) or not config_block.get('checkpoint'):
         raise ConfigurationError(f'{role}.checkpoint is required for train_attack provenance')

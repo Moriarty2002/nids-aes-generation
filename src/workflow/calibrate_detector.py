@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from ciciomt_evidence.barrier import require_config_release, require_scoring_release
 from attacks.feature_space.fgsm import FGSMAttack
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.dual_representation import encode_normalized32, _restore_target_physical_protected_inplace
@@ -196,6 +197,7 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     classifier checkpoint. This is a detector-only experiment action.
     """
     cfg = _cfg(config)
+    require_config_release(cfg)
     detector_cfg = dict(cfg.get('detector') or {})
     if not detector_cfg.get('enabled') or detector_cfg.get('name') != LeeMultilayerMahalanobis.REGISTRY_NAME:
         raise ConfigurationError('calibrate_detector requires enabled Lee multilayer detector')
@@ -209,7 +211,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     source_seed = role_seed(cfg, 'surrogate', seed)
     seed_everything(role_seed(cfg, 'detector', target_seed))
     _inject_dynamic_dataset_shape(cfg)
-    dataset = _instantiate_dataset(cfg)
+    dataset = _instantiate_dataset(cfg, seed)
+    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, labels = dataset.raw_arrays()
     if not isinstance(x_raw, np.ndarray):
         raise ConfigurationError('Lee requires an authoritative physical64 NumPy array')
@@ -268,6 +271,10 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             or store._canonical_split(source_manifest) != store._canonical_split(manifest)):
         raise ConfigurationError('Surrogate and target memberships/schema must share this registered split')
     validate_registered_split_protocol(source_manifest, cfg, seed)
+    if getattr(dataset, 'registration', None) is not None:
+        for metadata, split in ((saved_target, manifest), (saved_source, source_manifest)):
+            layout = 'flat' if split['identity']['transformation']['flatten'] else 'sequence'
+            dataset.registration.verify_checkpoint_binding(metadata, layout)
     target_norm = _normalization_from_checkpoint(saved_target, names, role='Lee target', require_unfloored_positive_std=True)
     source_norm = _normalization_from_checkpoint(saved_source, names, role='Lee surrogate', require_unfloored_positive_std=True)
     target = _build_model(model_cfg, (len(labels), *saved_target['input_shape']),

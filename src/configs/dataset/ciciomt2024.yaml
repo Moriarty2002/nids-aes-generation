@@ -6,7 +6,7 @@ clip_ranges:
   PL: [0.0, 1500.0]
   IAT: [0.0, 1.0e6]
 params:
-  path: ${hydra:runtime.cwd}/data/ciciomt2024.parquet
+  path: ${hydra:runtime.cwd}/src/data/ciciomt2024.parquet
   id_column: Index
   fields: [PL, IAT, DIR, WIN, FLG, TTL]
   label_column: LABEL

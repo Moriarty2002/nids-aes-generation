@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 from importlib.util import resolve_name
 import json
 import os
@@ -84,11 +85,17 @@ def _production_dependency_report(src: Path) -> dict:
     nested, noncanonical, dynamic = [], [], []
     for name, path in modules.items():
         package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        # The canonical decoder is an independently frozen byte-exact dependency.
+        frozen_decoder = name == "ciciomt_evidence.canonical_decoder"
+        if frozen_decoder:
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+                "8287b084a9fefbecaecbbc44c019dc07310a1b0311c7e234a7f7347c57e2575f")
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node, in_scope in _import_statements(tree):
             location = f"{path.relative_to(src)}:{node.lineno}"
             if in_scope:
-                nested.append(location)
+                if not frozen_decoder:
+                    nested.append(location)
                 continue
             for target in _import_targets(node, package):
                 if target.startswith("src."):

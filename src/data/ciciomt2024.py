@@ -12,11 +12,14 @@ import torch
 from sklearn.preprocessing import LabelEncoder
 
 from core.registry import register_dataset
-from constraints.rules import validate_clean_packet_source
+from core.dual_representation import encode_normalized32
+from core.exceptions import ConfigurationError
 from .base import BaseDataset, NormalizationStats
+from .ciciomt2024_source import CuratedSource, RawSourceView, RegisteredData
 
 
 from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
+from core.provenance import manifest_hash
 
 _DEFAULT_FIELDS: tuple[str, ...] = CICIOMT2024_FIELDS
 _DEFAULT_PAD_VALUES: dict[str, float] = dict(CICIOMT2024_PAD_VALUES)
@@ -41,7 +44,7 @@ class SequenceParquetDataset(BaseDataset):
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | None = None,
         *,
         fields: Sequence[str] = _DEFAULT_FIELDS,
         label_column: str = "LABEL-bin",
@@ -58,9 +61,27 @@ class SequenceParquetDataset(BaseDataset):
         normalization_path: str | Path | None = None,
         id_column: str | None = "Index",
         group_column: str | None = None,
+        require_explicit_normalization: bool = False,
+        collection_root: str | Path | None = None,
+        split_seed: int | None = None,
+        split_artifact_root: str | Path | None = None,
+        split_receipts: Mapping[str, str] | None = None,
+        prepare_split: bool = False,
     ) -> None:
         """Load/canonicalize flows and lazily materialize derived feature arrays."""
         super().__init__(None)
+        self.registration = None
+        self.raw_traffic = None
+        self._registered_stats = None
+        if collection_root is not None:
+            self.registration = RegisteredData(collection_root, split_seed, split_artifact_root, split_receipts, prepare_split)
+            if path is not None and Path(path).resolve() != self.registration.parquet:
+                raise ConfigurationError('Parquet path differs from the registered collection')
+            path = self.registration.parquet
+        elif split_seed is not None or split_artifact_root is not None or split_receipts or prepare_split:
+            raise ConfigurationError('A registered split seed requires collection_root')
+        if path is None:
+            raise ConfigurationError('A dataset path or registered collection_root is required')
         self.path = Path(path)
         self.fields = tuple(str(field) for field in fields)
         self.label_column = str(label_column)
@@ -82,6 +103,24 @@ class SequenceParquetDataset(BaseDataset):
         self.normalization_path = Path(normalization_path) if normalization_path else None
         self.id_column = id_column
         self.group_column = group_column
+        self.require_explicit_normalization = bool(require_explicit_normalization)
+        if self.require_explicit_normalization and (not self.group_column or not self.id_column):
+            raise ValueError("Explicit research normalization requires a group column")
+        if self.registration is not None:
+            if (not self.require_explicit_normalization or self.fields != _DEFAULT_FIELDS
+                    or self.pad_values != _DEFAULT_PAD_VALUES or self.id_column != 'Index'
+                    or self.group_column != 'Group_ID' or self.label_column != 'LABEL'
+                    or self.benign_string != 'benign' or self.task_mode != 'multiclass'
+                    or self.feat_pad_column != 'FEAT_PAD' or not self.strict_feat_pad
+                    or self.include_padding_indicator):
+                raise ConfigurationError('Configuration differs from the registered curated dataset schema')
+            if prepare_split and self.normalization_path is not None:
+                raise ConfigurationError('Preparation cannot use caller normalization')
+            if not prepare_split:
+                expected = self.registration.normalization_path('flat' if self.flatten else 'sequence')
+                if self.normalization_path is not None and self.normalization_path.resolve() != expected:
+                    raise ConfigurationError('Explicit normalization differs from registered split statistics')
+                self.normalization_path = expected
         self.class_mapping: dict[str, int] = {}
         self.classes: tuple[str, ...] = ()
         self.label_mode: str = ""
@@ -96,7 +135,13 @@ class SequenceParquetDataset(BaseDataset):
         if not self.fields:
             raise ValueError("fields must contain at least one sequence feature")
 
-        frame = pd.read_parquet(self.path)
+        if self.require_explicit_normalization:
+            # This opt-in schema requires explicit IDs/groups and padding metadata.
+            columns = list(dict.fromkeys((*self.fields, self.label_column, self.id_column,
+                                          self.group_column, self.feat_pad_column)))
+            frame = pd.read_parquet(self.path, columns=columns)
+        else:
+            frame = pd.read_parquet(self.path)
         missing = [field for field in self.fields if field not in frame.columns]
         if missing:
             raise ValueError(f"Missing required sequence feature columns: {missing}")
@@ -117,20 +162,47 @@ class SequenceParquetDataset(BaseDataset):
         self.discarded_packet_positions = 0
         self.original_real_packet_counts_summary: dict[str, int] = {}
         self._canonical, self.valid_mask = self._pad_sequences(frame)
-        # Check the original, pre-normalization float64 measurements before
-        # either target or surrogate can fit. Never silently filter flows.
-        validate_clean_packet_source(
-            self._canonical, self.fields, self.valid_mask,
-            {field: float(self.pad_values.get(field, 0.0)) for field in self.fields},
-            self.sample_ids,
-        )
+        # Registered clean parity is verified against the curated source when requested.
+        # Do not silently filter or repair the accepted physical rows.
         # Keep shape metadata separately so _canonical can be released after the
         # workflow creates its one retained normalized evaluation matrix.
         self._canonical_shape = tuple(int(value) for value in self._canonical.shape)
         self._labels = self._load_labels(frame[self.label_column])
-        self.normalization = self._load_normalization(self.normalization_path) if self.normalization_path else None
         self._raw_cache: np.ndarray | None = None
         self._normalized_cache: np.ndarray | None = None
+        if self.registration is not None:
+            if prepare_split:
+                self.registration.prepare_artifacts(self, self._labels)
+                self.normalization_path = self.registration.normalization_path('flat' if self.flatten else 'sequence')
+            self.registered_split, self._registered_stats, self.partition_indices = self.registration.bind(self, self._labels)
+            self.normalization = self._registered_stats
+            self.train_indices = self.partition_indices['train']
+            self.raw_traffic = RawSourceView(CuratedSource(self, self.registration))
+        else:
+            self.normalization = self._load_normalization(self.normalization_path) if self.normalization_path else None
+
+    def committed_split_manifest(self):
+        """Reject in-memory membership substitution before any provenance consumer."""
+        layout = 'flat' if self.flatten else 'sequence'
+        if manifest_hash(self.registered_split) != self.registration.manifest_digest(layout):
+            raise ConfigurationError('Registered split identity mismatch')
+        return self.registered_split
+
+    def registered_normalization(self) -> NormalizationStats:
+        """Reject caller substitution of the registered training-only statistics."""
+        if self._registered_stats is None or self.normalization is not self._registered_stats:
+            raise ConfigurationError('Registered normalization identity mismatch')
+        return self._registered_stats
+
+    def close(self) -> None:
+        if self.raw_traffic is not None:
+            self.raw_traffic.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     @property
     def feature_names(self) -> tuple[str, ...]:
@@ -184,6 +256,13 @@ class SequenceParquetDataset(BaseDataset):
         valid_mask: np.ndarray | None = None,
     ) -> NormalizationStats:
         """Fit per-feature statistics while excluding padded packet positions."""
+        if self.registration is not None:
+            raise ConfigurationError('Registered training-only statistics cannot be refitted')
+        self.normalization = self._compute_normalization(x, valid_mask=valid_mask)
+        self._normalized_cache = None
+        return self.normalization
+
+    def _compute_normalization(self, x, *, valid_mask=None) -> NormalizationStats:
         x_array = np.asarray(x, dtype=np.float64)
         n_samples = x_array.shape[0]
         sequence_length = self.sequence_shape[0]
@@ -205,6 +284,8 @@ class SequenceParquetDataset(BaseDataset):
                 )
             x_sequence = x_array
 
+        if self.require_explicit_normalization and (valid_mask is None or n_samples >= len(self)):
+            raise ValueError("Explicit research normalization requires training membership and its valid_mask")
         mask_source = self.valid_mask if valid_mask is None else np.asarray(valid_mask, dtype=bool)
         if mask_source.shape != (n_samples, sequence_length):
             raise ValueError(
@@ -226,19 +307,25 @@ class SequenceParquetDataset(BaseDataset):
         else:
             mean, std = means, stds
 
-        self.normalization = NormalizationStats(
+        return NormalizationStats(
             mean=mean,
             std=std,
             feature_names=self.feature_names,
             version="sequence-parquet-2.0",
         )
-        self._normalized_cache = None
-        return self.normalization
 
     def normalized_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        if self.registration is not None:
+            stats = self.registered_normalization()
+            if self._normalized_cache is None:
+                raw, _ = self.raw_arrays()
+                self._normalized_cache = encode_normalized32(raw, self.feature_names, stats.mean, stats.std)
+            return self._normalized_cache, self._labels.copy()
         if self._normalized_cache is None:
             raw, labels = self.raw_arrays()
             if self.normalization is None:
+                if self.require_explicit_normalization:
+                    raise RuntimeError("Fit normalization on the explicit training partition before access")
                 self.fit_normalization(raw)
             assert self.normalization is not None
             self._normalized_cache = self.normalization.normalize(raw).astype(np.float32)
@@ -254,6 +341,7 @@ class SequenceParquetDataset(BaseDataset):
 
     def state_dict(self) -> dict[str, Any]:
         return {
+            **({"require_explicit_normalization": True} if self.require_explicit_normalization else {}),
             "path": str(self.path),
             "fields": list(self.fields),
             "label_column": self.label_column,
@@ -371,11 +459,23 @@ class SequenceParquetDataset(BaseDataset):
         row_observed_lengths: list[int] = []
         declared_lengths: list[int | None] = []
 
-        for row_index, row in frame.iterrows():
+        if self.require_explicit_normalization:
+            # Materialize only the fixed20 prefix, but still parse/validate every stored value.
+            # This avoids retaining all Python float lists until a second full pass.
+            canonical = np.empty((len(frame), 20, len(self.fields)), dtype=np.float64)
+            valid_mask = np.zeros((len(frame), 20), dtype=bool)
+            for j, field in enumerate(self.fields):
+                canonical[..., j] = float(self.pad_values.get(field, 0.0))
+
+        for row_position, (row_index, row) in enumerate(frame.iterrows()):
             row_lengths: list[int] = []
-            for field in self.fields:
+            for feature_position, field in enumerate(self.fields):
                 sequence = self._coerce_sequence(row[field], field=field, row_index=row_index)
-                parsed[field].append(sequence)
+                if self.require_explicit_normalization:
+                    prefix = sequence[:20]
+                    canonical[row_position, :len(prefix), feature_position] = prefix
+                else:
+                    parsed[field].append(sequence)
                 row_lengths.append(len(sequence))
             if len(set(row_lengths)) != 1:
                 raise ValueError(
@@ -384,6 +484,9 @@ class SequenceParquetDataset(BaseDataset):
                 )
             observed = row_lengths[0]
             row_observed_lengths.append(observed)
+            if self.require_explicit_normalization:
+                self.lengths[row_position] = min(observed, 20)
+                valid_mask[row_position, :min(observed, 20)] = True
             if self.feat_pad_column in frame.columns:
                 feat_pad = row[self.feat_pad_column]
                 if pd.isna(feat_pad):
@@ -413,6 +516,9 @@ class SequenceParquetDataset(BaseDataset):
             "exact": int(sum(n == target_length for n in row_observed_lengths)),
             "truncated": self.truncated_flow_count,
         }
+
+        if self.require_explicit_normalization:
+            return canonical, valid_mask
 
         canonical = np.empty((len(frame), target_length, len(self.fields)), dtype=np.float64)
         valid_mask = np.zeros((len(frame), target_length), dtype=bool)

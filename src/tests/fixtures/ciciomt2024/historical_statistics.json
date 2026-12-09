@@ -1,0 +1,253 @@
+{
+  "active_numerical": "COMPATIBILITY_HOLD",
+  "artifact_kind": "OWNER_AUTHORIZED_CHECKPOINT_METADATA_EXPORT",
+  "authorization": "Owner explicitly directed use of this frozen CNN checkpoint after standalone artifact search; metadata-only static inspection.",
+  "bindings": {
+    "runs/experiment_20261121_093058_82f89783/checkpoints/targets/cnn/none/seed1/nids.pt": "4326304faf40951c329919bfcc4365a44a37617afd5091475e2585ed60782b58",
+    "runs/experiment_20261121_093058_82f89783/checkpoints/targets/cnn/none/seed1/split_manifest.json": "f51a566cbfd6633eae12fc2b3d31b89189ec1c54dde25a95bb156be46191d82f",
+    "runs/experiment_20261121_093058_82f89783/checkpoints/targets/cnn/none/seed1/training_provenance.json": "67bae66c721e1465d379db995df84d687826761a4a3f953ee9c08d30298ba5d8",
+    "runs/experiment_20261121_093058_82f89783/executions/train_nids_cnn_pgd_20261121_093058_e02d4329/resolved_config.json": "baa19b0d31bd46f0d00e96f8717729a4ab3c7ddb3a7030e021602796aebb804e",
+    "runs/experiment_20261121_093058_82f89783/experiment_manifest.json": "5f3ebb97ca6af6fe78705701e8ab5a124864eedc803723bc0a1acddcec2bd2fb",
+    "runs/experiment_20261121_093058_82f89783/splits/seed42.json": "03597fabad9a0f38d2bfa918ea65bbd6c8f0db7a60a907de1f5effffe5db59d2",
+    "src/constraints/budget.py": "b9fef033092692a059f70410ff27b762e61f28a667e57b88b36a90ce6c018a91",
+    "src/constraints/gatekeeper.py": "adb4c62493244c72732751ec0008b2b2981f519cba7a765c1898b8d196f16f66",
+    "src/constraints/rules.py": "ca7703bd04934fe72e2075244590ad1c9b00b75af1793c0d52873da7ca1fc5a5",
+    "src/core/dual_representation.py": "add3e1d7624feb3dcef06599cf8b11c92e4a85ead3e7640aa2aff4f51e037d9e",
+    "src/core/normalization.py": "eb4cb2c822f030c60979ab95f36b2af04d67f65c0d330a6632d17bd85e02b0e9",
+    "src/core/packet_schema.py": "dc1deae9d8ca52da3ac2e4676a87c35115ead7e6f8eaeb3e56e865d78fd1562c",
+    "src/data/ciciomt2024.py": "d87f9500120052508b0292641934a44890013406f09d8ee9f35298cf6e9f6170",
+    "src/runtime/experiment.py": "ffcf7090f2d97d6f8ce33cc59ba8b2a16b9b7f63776f9c58c4043ae81819225c",
+    "src/workflow/train.py": "a515ca4f0b0860f92412035858447a83a603b08968a7f42b5fc4588d15cef64f",
+    "tools/ciciomt2024_validation/ciciomt2024_canonical_v1.py": "8287b084a9fefbecaecbbc44c019dc07310a1b0311c7e234a7f7347c57e2575f"
+  },
+  "checkpoint_archive_read": true,
+  "checkpoint_metadata_member": "nids/data.pkl",
+  "checkpoint_metadata_sha256": "92f58c55a17c6f5f86a8a42e44a35d07b014dddf86faaeb3e274519a22de2c18",
+  "feature_names": [
+    "PL",
+    "IAT",
+    "DIR",
+    "WIN",
+    "FLG",
+    "TTL"
+  ],
+  "input_shape": [
+    20,
+    6
+  ],
+  "layout": "sequence_20x6_BTF",
+  "mean": [
+    64.89998626708984,
+    2599.80615234375,
+    0.20065633952617645,
+    5327.1953125,
+    5.546755313873291,
+    63.81195831298828
+  ],
+  "mean_f32_le": "cbcc8142e67c2245db784d3e9079a645057fb140723f7f42",
+  "model_instantiated": false,
+  "model_queries": false,
+  "model_state_deserialized": false,
+  "normalization_semantics": "stored float32 stats promoted to float64; physical float64 subtract/divide; one float32 cast; no inverse reconstruction",
+  "normalization_version": "sequence-parquet-2.0",
+  "normalized_dtype": "float32",
+  "padding": {
+    "DIR": -1.0,
+    "FLG": -1.0,
+    "IAT": 0.0,
+    "PL": 0.0,
+    "TTL": 0.0,
+    "WIN": -1.0
+  },
+  "physical_dtype": "float64",
+  "preprocessing": {
+    "benign_string": "benign",
+    "class_mapping": {
+      "benign": 0,
+      "dos-icmp": 1,
+      "dos-mqtt-conn": 2,
+      "dos-mqtt-malf": 3,
+      "dos-mqtt-publ": 4,
+      "dos-tcp": 5,
+      "dos-tcp-syn": 6,
+      "dos-udp": 7,
+      "infog-scan-host": 8,
+      "infog-scan-os": 9,
+      "infog-scan-port": 10,
+      "infog-scan-vuln": 11,
+      "mitm-arpspoof": 12
+    },
+    "classes": [
+      "benign",
+      "dos-icmp",
+      "dos-mqtt-conn",
+      "dos-mqtt-malf",
+      "dos-mqtt-publ",
+      "dos-tcp",
+      "dos-tcp-syn",
+      "dos-udp",
+      "infog-scan-host",
+      "infog-scan-os",
+      "infog-scan-port",
+      "infog-scan-vuln",
+      "mitm-arpspoof"
+    ],
+    "clean_physical_validation_policy": "clean_source_wire_domain_v1",
+    "feat_pad_column": "FEAT_PAD",
+    "feature_count": 6,
+    "feature_names": [
+      "PL",
+      "IAT",
+      "DIR",
+      "WIN",
+      "FLG",
+      "TTL"
+    ],
+    "fields": [
+      "PL",
+      "IAT",
+      "DIR",
+      "WIN",
+      "FLG",
+      "TTL"
+    ],
+    "flatten": false,
+    "id_column": "Index",
+    "include_padding_indicator": false,
+    "label_column": "LABEL",
+    "label_mode": "multiclass",
+    "pad_values": {
+      "DIR": -1.0,
+      "FLG": -1.0,
+      "IAT": 0.0,
+      "PL": 0.0,
+      "TTL": 0.0,
+      "WIN": -1.0
+    },
+    "padding_indicator_name": "FEAT_PAD_MASK",
+    "sequence_length": 20,
+    "sequence_policy": "first_20_real_packets_prefix_v1",
+    "strict_feat_pad": true,
+    "task_mode": "auto",
+    "truncate": true
+  },
+  "provenance": {
+    "dataset_identity": {
+      "feature_names": [
+        "PL",
+        "IAT",
+        "DIR",
+        "WIN",
+        "FLG",
+        "TTL"
+      ],
+      "group_ids_sha256": null,
+      "labels_sha256": "9b5c3644643b13db1c05caa670a03ab7aaeb0a543b9400d806d2f62f96b2b7e1",
+      "sample_count": 604537,
+      "sample_ids_sha256": "3f52d87020dba324aac47f2113617b5d7596bb4a4d67bb99a9ef455a35cd85ec",
+      "source_sha256": "b162d115b8fdf51f2da9ed9e12e8773ada012687346aec2a70818ed85ed784fb",
+      "transformation": {
+        "benign_string": "benign",
+        "class_mapping": {
+          "benign": 0,
+          "dos-icmp": 1,
+          "dos-mqtt-conn": 2,
+          "dos-mqtt-malf": 3,
+          "dos-mqtt-publ": 4,
+          "dos-tcp": 5,
+          "dos-tcp-syn": 6,
+          "dos-udp": 7,
+          "infog-scan-host": 8,
+          "infog-scan-os": 9,
+          "infog-scan-port": 10,
+          "infog-scan-vuln": 11,
+          "mitm-arpspoof": 12
+        },
+        "classes": [
+          "benign",
+          "dos-icmp",
+          "dos-mqtt-conn",
+          "dos-mqtt-malf",
+          "dos-mqtt-publ",
+          "dos-tcp",
+          "dos-tcp-syn",
+          "dos-udp",
+          "infog-scan-host",
+          "infog-scan-os",
+          "infog-scan-port",
+          "infog-scan-vuln",
+          "mitm-arpspoof"
+        ],
+        "clean_physical_validation_policy": "clean_source_wire_domain_v1",
+        "feat_pad_column": "FEAT_PAD",
+        "feature_count": 6,
+        "feature_names": [
+          "PL",
+          "IAT",
+          "DIR",
+          "WIN",
+          "FLG",
+          "TTL"
+        ],
+        "fields": [
+          "PL",
+          "IAT",
+          "DIR",
+          "WIN",
+          "FLG",
+          "TTL"
+        ],
+        "flatten": false,
+        "id_column": "Index",
+        "include_padding_indicator": false,
+        "label_column": "LABEL",
+        "label_mode": "multiclass",
+        "pad_values": {
+          "DIR": -1.0,
+          "FLG": -1.0,
+          "IAT": 0.0,
+          "PL": 0.0,
+          "TTL": 0.0,
+          "WIN": -1.0
+        },
+        "padding_indicator_name": "FEAT_PAD_MASK",
+        "sequence_length": 20,
+        "sequence_policy": "first_20_real_packets_prefix_v1",
+        "strict_feat_pad": true,
+        "task_mode": "auto",
+        "truncate": true
+      }
+    },
+    "experiment_id": "experiment_20261121_093058_82f89783",
+    "model_state_sha256": "d3ce5bf7ca01639432c8b5553b57ef87ad4a6157d3f4781d6b0b419f1010b7f2",
+    "seed": 1,
+    "seed_roles": {
+      "attack": null,
+      "detector": null,
+      "model": 1,
+      "split": 42,
+      "surrogate": null
+    },
+    "source_revision_sha256": "c602e9ce34af3eb253a95e15f70ef1c1930491b278812c3011cde614cdee27aa",
+    "split_manifest_sha256": "c781ead41f7c07c58b3679d3856adf1cbd059788899b3930314f6656b34ff11a",
+    "training_budget_profile": "smoke"
+  },
+  "remaining": "Non-TCP sentinel, PL/FLG domains, first-IAT/grid and delegated ownership policy reconciliation remains owner-controlled.",
+  "source_stats_dtype": "little-endian float32",
+  "split_counts": {
+    "test_ids": 120908,
+    "train_ids": 386903,
+    "validation_ids": 96726
+  },
+  "status": "PASS_CHECKPOINT_METADATA_AND_REGISTERED_STATISTICS_BINDING",
+  "std": [
+    126.51164245605469,
+    5727.8916015625,
+    0.4004914164543152,
+    16461.71484375,
+    8.498826026916504,
+    12.17026138305664
+  ],
+  "std_f32_le": "f605fd4222ffb245360dcd3e6e9b804631fb074164b94241",
+  "training_provenance_limit": "Recorded registration and TRAIN-only fitting source verified; no refit or independent recovery of training data/statistics."
+}

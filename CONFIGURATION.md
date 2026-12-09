@@ -2,7 +2,7 @@
 
 The tables describe the default values in `src/configs/`. Choose a Hydra group with options such as `model=mlp`, `attack=pgd`, `detector=lee_multilayer` or `budget=smoke`. Individual settings can be overridden with `group.field=value`. For training-specific configurations, use `model/training=trades_at` or `model/training=empirical_at`. Hydra resolves expressions such as `${experiment_dir}` when the command runs.
 
-The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack parameter reference](ATTACK_PARAMETERS.md).
+The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack contracts](src/attacks/README_ATTACKS.md).
 
 ## Global runtime and evaluation parameters
 
@@ -44,7 +44,11 @@ The provided defaults are starting points for configuring experiments, not paper
 
 The CICIoMT2024 adapter stores physical `float64` packet fields in the order `(PL, IAT, DIR, WIN, FLG, TTL)`. Each record has a fixed 20-packet sequence and a real-packet mask that distinguishes occupied positions from padding. `DIR` and `FLG` remain immutable during attack generation.
 
-### `dataset/ciciomt2024.yaml`
+### `dataset/ciciomt2024_provenance.yaml` (model-free)
+
+Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historical handoff path is required. `params.split_seed` resolves `${seed_roles.split}` and defaults to the worker seed when the role is null. Seeds 1–5 reuse the frozen qualification; additional seeds require an external `params.split_artifact_root` and seed-to-receipt mapping `params.split_receipts`. `flatten` follows the target architecture in ordinary factory configuration; direct model-free library callers set it explicitly. Both layouts bind the same ordered registered membership and separately committed training-only statistics. No model or native operation is authorized; the ordinary workers reject this dataset before artifacts. No workflow automatically prepares a new split. See the dataset contract for the explicit model-free preparation API and receipt reuse.
+
+### `dataset/ciciomt2024.yaml` (historical feature-only)
 
 | Parameter | Shipped value | Meaning |
 | :--- | :--- | :--- |

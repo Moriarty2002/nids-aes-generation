@@ -1,7 +1,7 @@
 """Canonical padding schema for the active fixed-20 CICIoMT2024 packet adapter.
 
-These are *invalid* real-packet coordinates. Occupancy is always a separate
-boolean prefix mask, never inferred from these sentinel measurements.
+Some values also occur at occupied positions (e.g. non-TCP WIN/FLG = -1).
+Occupancy is a separate boolean prefix mask, never inferred from sentinels.
 """
 from types import MappingProxyType
 

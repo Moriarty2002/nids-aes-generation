@@ -10,6 +10,8 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 
+from ciciomt_evidence.barrier import require_config_release, require_scoring_release
+from data.ciciomt2024_source import RawSourceView
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
 from attacks.budget_mode import attack_receipt, validate_configuration
 from attacks.provenance import generator_artifact_provenance
@@ -53,6 +55,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     evaluation path.
     """
     cfg = _cfg(config)
+    require_config_release(cfg)
     capability = validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
     finalizer_revision = (source_revision_sha256()
         if capability['physical_finalizer']['effective'] == 'hard_linf_budget_aware' else None)
@@ -67,7 +70,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     _inject_dynamic_dataset_shape(cfg)
     if progress is not None:
         progress('load_dataset')
-    dataset = _instantiate_dataset(cfg)
+    dataset = _instantiate_dataset(cfg, seed)
+    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, y_np = dataset.raw_arrays()
     y_np = np.asarray(y_np, dtype=np.int64)
     # CICIoMT2024 fixes benign=0 in the encoded class mapping. A nonzero
@@ -166,6 +170,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('load_target_checkpoint')
     strict_projection_stats = cfg['attack']['name'] == 'fgsm'
+    if getattr(dataset, 'registration', None) is not None:
+        dataset.registration.verify_checkpoint_binding(target_meta, 'flat' if dataset.flatten else 'sequence')
     target_norm = _normalization_from_checkpoint(target_meta, feature_names, role="target model",
         require_unfloored_positive_std=strict_projection_stats)
     x_target = target_norm.normalize(x_raw)
@@ -352,6 +358,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 identity["transformation"] = {k: v for k, v in transform.items() if k != "flatten"}
         if a != b or surrogate_meta.get("dataset_identity") != surrogate_manifest.get("identity"):
             raise ConfigurationError("Transfer surrogate physical transformation/source differs from target")
+        if getattr(dataset, 'registration', None) is not None:
+            layout = 'flat' if surrogate_manifest['identity']['transformation']['flatten'] else 'sequence'
+            dataset.registration.verify_checkpoint_binding(surrogate_meta, layout)
         surrogate_norm = _normalization_from_checkpoint(
             surrogate_meta,
             feature_names,
@@ -538,7 +547,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         if valid_mask is not None:
             valid_mask = np.asarray(valid_mask)[sample_indices]
         if raw_traffic is not None:
-            if isinstance(raw_traffic, np.ndarray):
+            if isinstance(raw_traffic, RawSourceView):
+                raw_traffic = raw_traffic.select(sample_indices)
+            elif isinstance(raw_traffic, np.ndarray):
                 raw_traffic = raw_traffic[sample_indices]
             else:
                 raw_traffic = [raw_traffic[index] for index in sample_indices]

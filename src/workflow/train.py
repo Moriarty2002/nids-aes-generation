@@ -14,6 +14,7 @@ from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from ciciomt_evidence.barrier import require_config_release, require_scoring_release
 from attacks.budget_mode import validate_configuration
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
@@ -55,6 +56,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     while sklearn estimators use ``fit`` directly and never enter a torch optimizer.
     """
     cfg = _cfg(config)
+    require_config_release(cfg)
     device_info = configure_process_device(gpu)
     seed_everything(seed)
     _inject_dynamic_dataset_shape(cfg)
@@ -66,7 +68,8 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
 
     if progress is not None:
         progress('load_dataset')  # Opaque I/O: no invented percentage.
-    dataset = _instantiate_dataset(cfg)
+    dataset = _instantiate_dataset(cfg, seed)
+    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, y_np = dataset.raw_arrays()
     y_np = np.asarray(y_np, dtype=np.int64)
     if logger:
@@ -132,7 +135,9 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         )
     if progress is not None:
         progress('normalize_training_data')
-    if hasattr(dataset, "valid_mask"):
+    if getattr(dataset, 'registration', None) is not None:
+        normalization = dataset.registered_normalization()
+    elif hasattr(dataset, "valid_mask"):
         normalization = dataset.fit_normalization(
             x_raw[train_idx],
             valid_mask=np.asarray(dataset.valid_mask if checked_packet_mask is None
@@ -488,6 +493,7 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('generator_preflight')
     cfg = _cfg(config)
+    require_config_release(cfg)
     attack_name = str(cfg["attack"]["name"])
 
     validate_configuration(cfg['attack'], action='train_attack')

@@ -12,6 +12,9 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import torch
 
+from ciciomt_evidence.barrier import require_scoring_release
+from data.ciciomt2024_source import RawSourceView
+from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
 from attacks.budget_mode import (
@@ -102,7 +105,7 @@ def _timed_predict(model: ModelWrapper, x: Any, valid_mask: Any = None) -> tuple
 
 def _slice_batch(value: Any, start: int, stop: int) -> Any:
     """Slice array-like batch inputs without changing their container type."""
-    if isinstance(value, (np.ndarray, torch.Tensor)):
+    if isinstance(value, (np.ndarray, torch.Tensor, RawSourceView)):
         return value[start:stop]
     if isinstance(value, (list, tuple)):
         return value[start:stop]
@@ -230,7 +233,9 @@ class EvaluationEngine:
         batch_size: int = 256,
         max_samples: int | None = None,
         logger: logging.Logger | None = None,
+        dataset_name: str | None = None,
     ) -> None:
+        require_scoring_release(dataset_name=dataset_name)
         self.target_model = target_model
         # Enforce the benchmark-wide target-isolation policy even when the
         # engine is called directly, bypassing workflow configuration.
@@ -299,6 +304,20 @@ class EvaluationEngine:
         self.batch_size = int(batch_size)
         self.logger = logger
 
+    @staticmethod
+    def review_ciciomt_attempts(planned, results, independent_registry, *, statistics_bytes):
+        """Model-free evidence route; deliberately not an alternative scoring entry."""
+        return review_attempts(planned, results, independent_registry,
+                               statistics_bytes=statistics_bytes)
+
+    @staticmethod
+    def review_ciciomt_result_batch(planned, attempt_ids, result, metadata_bundles,
+                                   independent_registry, *, statistics_bytes):
+        """Review an already-observed native batch; never execute its producer."""
+        observations = observe_result_batch(attempt_ids, result, metadata_bundles)
+        return review_attempts(planned, observations, independent_registry,
+                               statistics_bytes=statistics_bytes)
+
     def run(
         self,
         x: Any,
@@ -320,6 +339,8 @@ class EvaluationEngine:
         each target-normalized batch to surrogate-normalized space on demand,
         without retaining a second normalized copy of the entire dataset.
         """
+        require_scoring_release(dataset_name=('ciciomt2024' if isinstance(raw_traffic, RawSourceView) or isinstance(attack_input, RawSourceView) else None),
+                                feature_names=feature_names)
         y_np = _as_numpy(y).astype(np.int64, copy=False)
         mode_contract = validate_attack(self.attack)
         x_target = x
