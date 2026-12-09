@@ -3,7 +3,6 @@ defaults:
 
 enabled: true
 name: jmila_surrogate
-num_classes: 2
 requires_flatten: true
 checkpoint: "${experiment_dir}/checkpoints/surrogates/jmila_surrogate/${model.training.defense_mode}/seed{seed}/nids.pt"
 params:

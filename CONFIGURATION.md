@@ -44,11 +44,11 @@ The provided defaults are starting points for configuring experiments, not paper
 
 The CICIoMT2024 adapter stores physical `float64` packet fields in the order `(PL, IAT, DIR, WIN, FLG, TTL)`. Each record has a fixed 20-packet sequence and a real-packet mask that distinguishes occupied positions from padding. `DIR` and `FLG` remain immutable during attack generation.
 
-### `dataset/ciciomt2024_provenance.yaml` (model-free)
+### `dataset/ciciomt2024.yaml` (registered, model-free)
 
 Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historical handoff path is required. `params.split_seed` resolves `${seed_roles.split}` and defaults to the worker seed when the role is null. Seeds 1–5 reuse the frozen qualification; additional seeds require an external `params.split_artifact_root` and seed-to-receipt mapping `params.split_receipts`. `flatten` follows the target architecture in ordinary factory configuration; direct model-free library callers set it explicitly. Both layouts bind the same ordered registered membership and separately committed training-only statistics. No model or native operation is authorized; the ordinary workers reject this dataset before artifacts. No workflow automatically prepares a new split. See the dataset contract for the explicit model-free preparation API and receipt reuse.
 
-### `dataset/ciciomt2024.yaml` (historical feature-only)
+Registered schema parameters:
 
 | Parameter | Shipped value | Meaning |
 | :--- | :--- | :--- |
@@ -58,12 +58,14 @@ Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historic
 | `clip_ranges.TTL` | `[0.0,255.0]` | Allowed physical TTL interval. |
 | `clip_ranges.PL` | `[0.0,1500.0]` | Allowed physical packet-length interval (bytes). |
 | `clip_ranges.IAT` | `[0.0, 1.0e6]` | Allowed physical inter-arrival-time interval. |
-| `params.path` | `${hydra:runtime.cwd}/data/ciciomt2024.parquet` | Dataset source path (resolved relative to Hydra working directory). |
+| `params.collection_root` | `${oc.env:CICIOMT2024_ROOT}` | Absolute accepted immutable production tree; Parquet identity comes from its pinned manifest. |
+| `params.group_column` | `Group_ID` | Registered conversation grouping. |
+| `params.require_explicit_normalization` | `true` | Reuse committed training-only statistics. |
 | `params.id_column` | `Index` | Stable record ID column for split membership. |
 | `params.fields` | `["PL","IAT","DIR","WIN","FLG","TTL"]` | Ordered packet fields used to construct sequences. |
 | `params.label_column` | `LABEL` | Source column containing labels. |
 | `params.benign_string` | `benign` | Source label corresponding to benign class index 0. |
-| `params.task_mode` | `auto` | Select or infer binary versus multiclass labeling. |
+| `params.task_mode` | `multiclass` | Registered nominal 13-class mapping. |
 | `params.flatten` | `null` | Controls flattening of packet sequences. When null, the target model layout determines the shape. |
 | `params.max_length` | `20` | Number of packet positions in fixed-size sequences. |
 | `params.feat_pad_column` | `FEAT_PAD` | Column used to infer/validate real-packet occupancy. |

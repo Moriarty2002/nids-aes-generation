@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # One dependency-ordered matrix over the existing modular workflow.
 # Usage (from any directory):
-#   BUDGET_PROFILE=smoke DATASET_PARQUET=/absolute/path/ciciomt.parquet \
+#   BUDGET_PROFILE=smoke CICIOMT2024_ROOT=/absolute/path/to/production-v2 \
 #   TARGET_MODELS='mlp cnn random_forest' ATTACK_MATRIX='pgd nids_constrained_pointwise' \
 #   bash src/scripts/run_matrix_benchmark.sh
 # The smoke profile is a software integration check, not a research/SOTA claim.
@@ -26,7 +26,8 @@ VERBOSE_COMMANDS="${VERBOSE_COMMANDS:-0}"
 TARGET_MODELS="${TARGET_MODELS:-mlp cnn random_forest}"
 ATTACK_MATRIX="${ATTACK_MATRIX:-pgd nids_constrained_pointwise}"
 DETECTOR="${DETECTOR:-none}"
-DATASET_PARQUET="${DATASET_PARQUET:-${REPO_ROOT}/data/ciciomt2024.parquet}"
+CICIOMT2024_ROOT="${CICIOMT2024_ROOT:-}"
+export CICIOMT2024_ROOT
 # One versioned experiment, shared by every dependency in the matrix.
 # Set EXPERIMENT_DIR for a new matrix. Already-published seed checkpoints
 # cannot be retrained in place; reuse the selected directory with standalone
@@ -58,8 +59,8 @@ for value in "$SPLIT_SEED" "$TARGET_MODEL_SEED" "$SURROGATE_MODEL_SEED"; do
   fi
 done
 case "$DETECTOR" in none|mahalanobis) ;; *) echo 'DETECTOR must be none or mahalanobis' >&2; exit 2;; esac
-if [[ ! -f "$DATASET_PARQUET" ]]; then
-  echo "Missing active CICIoMT2024 source: $DATASET_PARQUET" >&2
+if [[ "$CICIOMT2024_ROOT" != /* || ! -f "$CICIOMT2024_ROOT/manifests/DATASET_MANIFEST.json" ]]; then
+  echo "Set CICIOMT2024_ROOT to the accepted absolute curated root" >&2
   exit 2
 fi
 if ! "$PYTHON_BIN" -c 'import hydra, torch, sklearn, pandas, pyarrow' >/dev/null 2>&1; then
@@ -68,7 +69,7 @@ if ! "$PYTHON_BIN" -c 'import hydra, torch, sklearn, pandas, pyarrow' >/dev/null
 fi
 # Do not pre-create the experiment manifest: first train_nids initializes it.
 mkdir -p "$(dirname "$EXPERIMENT_DIR")"
-source_extra=("dataset.params.path=$DATASET_PARQUET" "experiment_dir=$EXPERIMENT_DIR")
+source_extra=("experiment_dir=$EXPERIMENT_DIR")
 common=("gpu=$GPU" "gpu_partitions=[$GPU]" "parallel_workers=$WORKERS" "budget=$PROFILE" "progress=$PROGRESS" "${source_extra[@]}")
 if [[ -n "$SPLIT_SEED" ]]; then common+=("seed_roles.split=$SPLIT_SEED"); fi
 if [[ -n "$TARGET_MODEL_SEED" ]]; then common+=("seed_roles.target=$TARGET_MODEL_SEED"); fi

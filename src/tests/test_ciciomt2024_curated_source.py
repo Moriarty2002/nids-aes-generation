@@ -227,7 +227,7 @@ def test_registration_denials(miniature, tmp_path):
 def test_config_external_root(miniature, monkeypatch):
     root, _, _, _ = miniature
     monkeypatch.setenv('CICIOMT2024_ROOT', str(root))
-    config = OmegaConf.load(Path(__file__).resolve().parents[1] / 'configs/dataset/ciciomt2024_provenance.yaml')
+    config = OmegaConf.load(Path(__file__).resolve().parents[1] / 'configs/dataset/ciciomt2024.yaml')
     cfg = OmegaConf.create({'dataset': config, 'seed_roles': {'split': 3}})
     params = OmegaConf.to_container(cfg.dataset.params, resolve=True)
     params['flatten'] = False
@@ -462,8 +462,7 @@ def test_hydra_seed_configuration(miniature, monkeypatch, tmp_path):
     with dataset_for(miniature, 42, split_artifact_root=tmp_path / 'splits', prepare_split=True) as ds:
         receipt = ds.registration.receipt_sha256
     with hydra.initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[1] / 'configs'), version_base=None):
-        config = hydra.compose(config_name='config', overrides=['dataset=ciciomt2024_provenance',
-            'seeds=[1,42]', 'dataset.params.split_artifact_root=' + str(tmp_path / 'splits'),
+        config = hydra.compose(config_name='config', overrides=['seeds=[1,42]', 'dataset.params.split_artifact_root=' + str(tmp_path / 'splits'),
             "++dataset.params.split_receipts={42:'" + receipt + "'}"])
     cfg = OmegaConf.to_container(config, resolve=True)
     cfg['dataset']['params']['flatten'] = False
@@ -471,3 +470,26 @@ def test_hydra_seed_configuration(miniature, monkeypatch, tmp_path):
         assert dataset.registration.receipt_sha256 == receipt
     with _instantiate_dataset(cfg, 1) as dataset:
         assert dataset.registration.qualified
+
+
+def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
+    hydra = pytest.importorskip('hydra')
+    monkeypatch.setenv('CICIOMT2024_ROOT', str(tmp_path / 'not-opened'))
+    config_dir = Path(__file__).resolve().parents[1] / 'configs'
+    assert not (config_dir / 'dataset/ciciomt2024_provenance.yaml').exists()
+    with hydra.initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        for model, flatten in [('mlp', True), ('random_forest', True), ('cnn', False),
+                               ('lstm', False), ('transformer', False), ('jmila_surrogate', True)]:
+            cfg = hydra.compose(config_name='config', overrides=[f'model={model}', 'seed_roles.split=3'])
+            params = OmegaConf.to_container(cfg.dataset.params, resolve=True)
+            assert cfg.dataset.name == 'ciciomt2024'
+            assert params['collection_root'] == str(tmp_path / 'not-opened')
+            assert params['split_seed'] == 3 and params['task_mode'] == 'multiclass'
+            assert params['group_column'] == 'Group_ID' and params['require_explicit_normalization']
+            assert 'path' not in params and params['flatten'] is None
+            assert cfg.model.requires_flatten is flatten
+            assert 'num_classes' not in cfg.model
+            for action in ('train_nids', 'train_attack', 'calibrate_detector',
+                           'evaluate_attack', 'evaluate_distribution_stress'):
+                with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+                    require_action_release(cfg.dataset.name, action)

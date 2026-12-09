@@ -4,7 +4,7 @@ A modular, extensible PyTorch benchmarking framework for evaluating published ad
 
 ## Registered CICIoMT2024 clean-data access (model-free only)
 
-The prospective curated dataset is external to this repository. Select the `ciciomt2024_provenance` dataset group, set `CICIOMT2024_ROOT` to the absolute intact production tree and choose a split seed (1–5 are the independently qualified defaults; additional seeds require a committed external receipt). See [dataset contracts](src/data/README_DATASETS.md). The single dataset adapter exposes physical features, pinned split/statistics, and lazy complete selected-flow membership; the frozen canonical decoder and independent evidence checks are repository-local. Historical feature-only input remains separate. Bounded clean-format preparation and independent fixture evidence review are model-free library operations. All CICIoMT2024 training, model loading/queries, production native execution, actual generation, scoring and real admission are held. The general CLI examples below do not authorize these actions.
+The prospective curated dataset is external to this repository. Use the default `ciciomt2024` dataset group, set `CICIOMT2024_ROOT` to the absolute intact production tree and choose a split seed (1–5 are the independently qualified defaults; additional seeds require a committed external receipt). See [dataset contracts](src/data/README_DATASETS.md). The single dataset adapter exposes physical features, pinned split/statistics, and lazy complete selected-flow membership; the frozen canonical decoder and independent evidence checks are repository-local. Bounded clean-format preparation and independent fixture evidence review are model-free library operations. All CICIoMT2024 training, model loading/queries, production native execution, actual generation, scoring and real admission are held. The general CLI examples below do not authorize these actions.
 
 ---
 
@@ -236,7 +236,7 @@ Inspect the CLI and available configuration groups:
 python src/main.py --help
 ```
 
-The bundled dataset profile looks for `data/ciciomt2024.parquet` in the repository root. You can provide another location with `dataset.params.path`, as shown in the commands below. The dataset must follow the physical packet schema described in the [configuration reference](docs/CONFIGURATION.md).
+The default CICIoMT2024 profile requires `CICIOMT2024_ROOT` to identify the accepted external curated dataset. The registered manifest determines the Parquet path; there is no historical file-profile fallback. See [configuration reference](CONFIGURATION.md).
 
 ---
 
@@ -290,10 +290,10 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 
 ## 5. Operational Workflows
 
-Run the following commands from the repository root with a dataset that satisfies the physical packet schema. Set `$DATASET` to the Parquet file location and reuse the same registered experiment directory across related actions. For an aligned 64/16/20 TRAIN/VALIDATION/TEST record-level split, set `seed_roles.split=42`. Records drawn from the same corpus do not represent independently acquired captures.
+The following are configuration examples for a future separately authorized workflow, not executable authorization. Use the accepted external root and the same registered experiment directory across related actions. A fixed qualified split such as seed 1 uses the committed conversation-group-disjoint membership (nominal 64/16/20). It is not the official test protocol or proof of capture independence.
 
 ```bash
-DATASET="$(pwd)/src/data/ciciomt2024.parquet"
+export CICIOMT2024_ROOT=/absolute/path/to/accepted/production-v2
 EXPERIMENT="$(pwd)/runs/experiment_example"
 ```
 
@@ -302,8 +302,8 @@ EXPERIMENT="$(pwd)/runs/experiment_example"
 #### Standard Training (Clean Baseline)
 ```bash
 python src/main.py action=train_nids model=mlp dataset=ciciomt2024 \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' \
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' \
   gpu=cpu
 ```
 
@@ -314,8 +314,8 @@ Select the training configuration before starting a fresh target experiment. For
 
 ```bash
 python src/main.py action=train_nids model=mlp model/training=trades_at \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
 For PGD adversarial training use a supported PyTorch training configuration with `model.training.defense_mode=pgd` and explicitly defined `model.training.pgd_epsilon`, `pgd_alpha` and `pgd_steps`. Do not treat TRADES and PGD-AT as interchangeable objectives.
@@ -325,8 +325,8 @@ For non-differentiable scikit-learn targets, select the empirical augmentation t
 
 ```bash
 python src/main.py action=train_nids model=random_forest model/training=empirical_at \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
 Empirical augmentation must use an authorized independently trained source and physically feasible TRAIN candidates. Check the [training parameters](docs/CONFIGURATION.md#model-and-training-parameters) before comparing defense modes.
@@ -336,8 +336,8 @@ After registering the target and independent source models, fit the Lee multilay
 
 ```bash
 python src/main.py action=calibrate_detector model=mlp detector=lee_multilayer \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
 Lee v3 requires valid changed physical proposals, exact source/target encoding changes and recorded generation costs. Rejected proposals are never relabeled as adversarial calibration positives.
@@ -349,8 +349,8 @@ Offline generators such as A2PM, NIDS-GAN and TDTCE require separately registere
 
 ```bash
 python src/main.py action=train_attack attack=tdtce model=mlp \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
 AMD-GAN uses `action=evaluate_distribution_stress` because it evaluates distributional effects rather than per-flow feasible evasion. Transformer-GAN is registered as a placeholder and is not part of attack-effectiveness comparisons.
@@ -365,8 +365,8 @@ A registered transfer attack loads the independently fitted source and frozen ta
 ```bash
 python src/main.py action=evaluate_attack model=mlp attack=pgd \
   attack.budget_mode=native attack.physical_finalizer=hard_linf_budget_aware \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
-  budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
+  experiment_dir="$EXPERIMENT" \
+  budget=research seed_roles.split=1 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
 Use `detector=lee_multilayer` only after the corresponding detector has been registered and calibrated. An `unbounded` attack treatment removes a supported hard perturbation radius, **not** physical domains, immutable fields, ownership, query limits or independent gatekeeping. Record the selected finalizer alongside each result.
@@ -377,7 +377,7 @@ For disposable diagnostics, `budget=smoke` and a fixed sample-selection seed red
 ```bash
 python src/main.py action=evaluate_attack model=mlp attack=pgd budget=smoke \
   evaluation.max_samples=128 evaluation.sample_selection_seed=0 \
-  dataset.params.path="$DATASET" experiment_dir="$EXPERIMENT" \
+  experiment_dir="$EXPERIMENT" \
   'seeds=[1]' gpu=cpu
 ```
 
@@ -386,14 +386,8 @@ Research evaluations use the complete registered TEST membership, not sample-cap
 ---
 
 ### 5.4 Fast Smoke Testing
-Use a separate synthetic experiment and `budget=smoke` for CPU integration tests. A synthetic dataset must still satisfy the physical packet schema and the generator's required class support. No smoke run establishes attack efficacy on the genuine CICIoMT2024 corpus.
 
-```bash
-python src/main.py action=train_nids model=mlp budget=smoke gpu=cpu \
-  'seeds=[1]' dataset.params.path="$(pwd)/data/synthetic-smoke.parquet"
-```
-
-The initial training action prints the registered experiment directory. Reuse that exact `experiment_dir` for subsequent synthetic attack or detector commands.
+Use the model-free miniature tests for CICIoMT2024 software checks while the operational barrier remains in force. `budget=smoke` does not release the barrier, replace the registered group split, or make eager production loading resource-safe.
 
 ---
 
@@ -412,7 +406,7 @@ The initial training action prints the registered experiment directory. Reuse th
 * **Detector AUROC:** Measures how well the detector separates clean and adversarial samples. Detector scores are reported separately and do not automatically change classifier predictions or ASR.
 
 ### Statistical Protocol
-Registered TRAIN, VALIDATION and TEST memberships are recorded alongside independent target and surrogate checkpoint identities, attack seeds, finalization choices and generation costs. For the fixed record-level 64/16/20 split, use `data_split.test_fraction=0.2`, `data_split.validation_fraction=0.2` and `seed_roles.split=42`. The records still come from the same corpus, so running five worker seeds does not make them independent capture groups. Statistical tests and confidence intervals need a suitable sampling design and explicit assumptions about dependence. Synthetic tests and smoke runs are useful for verifying the workflow, but they do not measure genuine-data attack effectiveness.
+Registered TRAIN, VALIDATION and TEST memberships are recorded alongside independent target and surrogate checkpoint identities, attack seeds, finalization choices and generation costs. For a fixed registered group-disjoint nominal 64/16/20 split, use `data_split.test_fraction=0.2`, `data_split.validation_fraction=0.2` and `seed_roles.split=1`. The records still come from the same corpus, so running five worker seeds does not make them independent capture groups. Statistical tests and confidence intervals need a suitable sampling design and explicit assumptions about dependence. Synthetic tests and smoke runs are useful for verifying the workflow, but they do not measure genuine-data attack effectiveness.
 
 See the [configuration reference](docs/CONFIGURATION.md) for exact split, query and evaluation controls.
 

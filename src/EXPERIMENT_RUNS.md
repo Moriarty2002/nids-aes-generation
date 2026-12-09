@@ -17,31 +17,19 @@ share its target checkpoint and held-out sample identities. Optional explicit
 role overrides retain specialized fixed-target attack-randomness experiments.
 Changing the split without retraining matching classifiers is not permitted.
 
-## Local fixed-holdout protocol (G2-E2 draft)
+## Registered fixed-holdout protocol
 
-The proposed E2 protocol uses the existing splitter with
-`budget=research data_split.test_fraction=0.2 data_split.validation_fraction=0.2
-seed_roles.split=42 'seeds=[1,2,3,4,5]'`. Validation is 20% of the non-test
-portion: nominal TRAIN/VAL/TEST fractions are 64/16/20, with integer rounding.
-Other seed roles remain null and resolve to each worker seed. Independently fit
-targets and surrogates even when their numeric seeds match; artifacts and learned
-states must remain distinct. One experiment directory binds canonical membership
-across flat and sequence families, while each checkpoint retains its own
-layout-specific manifest and normalization.
+Use the default `dataset=ciciomt2024` with absolute `CICIOMT2024_ROOT`.
+Seeds 1–5 have committed group-disjoint train/validation/test membership and
+training-only normalization in both layouts. Additional seeds require an explicit
+external split receipt. A fixed registered split, for example seed 1, may be
+shared across independently fitted target and surrogate artifacts; their actual
+worker fitting seeds and artifact roles must be recorded separately.
 
-This is a local class-stratified record-level holdout of a derivative dataset.
-Verified acquisition groups are unavailable; it is neither the official
-CICIoMT2024 published split nor evidence of capture/session independence.
-Five training seeds on this fixed holdout describe training randomness conditional
-on the holdout, not five independent data acquisitions. This recipe is an
-alternative to the normal repeated-split recipe above, not its replacement.
-
-Every command must explicitly override `dataset.params.path` with the intended
-absolute dataset path; the shipped default is a different location. Current
-Parquet sentinel admission remains deferred. E2 configurations and ID/label-only
-candidate receipts authorize no genuine-data fitting, checkpoint creation or
-held-out evaluation. A later admitted dataset requires fresh identity, unchanged
-physical admission, protocol approval and separate execution authorization.
+This is a local grouped holdout of the accepted derivative corpus, not the official
+CICIoMT2024 test protocol or proof of independent capture acquisitions. Training,
+model operations and evaluation remain held. Eager resource capacity remains held.
+The commands below are descriptive examples only, not authorization.
 
 ## Directory layout
 
