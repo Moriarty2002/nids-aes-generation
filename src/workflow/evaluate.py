@@ -157,6 +157,14 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     x_raw = x_raw[sample_indices]
     y_np = y_np[sample_indices]
     feature_names = tuple(dataset.feature_names)
+    selected_source_view = None
+    if str(cfg['dataset']['name']) == 'ciciomt2024':
+        if dataset.raw_traffic is None:
+            raise ConfigurationError('EVIDENCE_HOLD: registered source view unavailable')
+        selected_source_view = dataset.raw_traffic.select(sample_indices).bind_reference(
+            x_raw, np.asarray(dataset.valid_mask)[sample_indices],
+            [dataset.sample_ids[int(i)] for i in sample_indices],
+        )
     if logger:
         logger.info(
             "evaluate.start seed=%d device=%s dataset=%s samples=%d features=%d attack=%s "
@@ -538,6 +546,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         attack_input_is_target_normalized=attack_input_is_target_normalized,
         clean_physical=clean_physical,
         valid_mask=valid_mask,
+        source_view=selected_source_view,
         attack_kwargs={"seed": int(attack_seed)},
         progress=progress,
     )

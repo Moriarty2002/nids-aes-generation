@@ -61,7 +61,8 @@ def test_shared_numerical_kernel(cls, flat, per_position):
             clip_ranges=RANGES,physical_finalizer='hard_linf_budget_aware')
     z = encode_normalized32(clean,names,mean,std)
     q = z.copy();q.reshape(1,20,6)[0,0,0] += np.float32(.01)
-    context = prepare(a,z,clean,dict(valid_mask=mask,normalization_mean=mean,normalization_std=std))
+    context = prepare(a,z,clean,dict(valid_mask=mask,normalization_mean=mean,normalization_std=std,
+        _source_applicable=np.broadcast_to(mask[..., None], (len(mask), 20, 6)).copy()))
     out = finalize(a,AttackResult(adversarial=q,feature_names=names),context)
     assert out.authoritative_physical.reshape(1,20,6)[0,0,0] == 101.
     assert check_final_budget(out.authoritative_physical,clean,names,a.final_budget_contract(),mean,std).all()
@@ -74,7 +75,8 @@ def test_bim_uses_authoritative_wire_support_without_clip_ranges():
                 physical_finalizer='hard_linf_budget_aware')
     z=encode_normalized32(clean,names,mean,std)
     q=z.copy();q[0,0,0]+=np.float32(.01)
-    context=prepare(a,z,clean,dict(valid_mask=mask,normalization_mean=mean,normalization_std=std))
+    context=prepare(a,z,clean,dict(valid_mask=mask,normalization_mean=mean,normalization_std=std,
+        _source_applicable=np.broadcast_to(mask[..., None], (len(mask), 20, 6)).copy()))
     out=finalize(a,AttackResult(adversarial=q),context)
     assert out.authoritative_physical[0,0,0] == 101.
 

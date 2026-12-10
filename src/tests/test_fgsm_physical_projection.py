@@ -42,27 +42,42 @@ def test_default_fgsm_rejects_malformed_physics_before_forward(change):
         FGSMAttack(**params).bind_model(model).generate(
             encode_normalized32(clean, names, mean, std), np.ones(1, np.int64),
             valid_mask=mask, normalization_mean=mean, normalization_std=std,
+            _source_applicable=synthetic_applicability(mask),
             _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
 
 
-def fixture(n=1, flat=False, indicator=False, per_position=False):
-    names = NAMES + (('FEAT_PAD_MASK',) if indicator else ())
-    pad = [0., 0., -1., -1., -1., 0.] + ([1.] if indicator else [])
+def fixture(n=1, flat=False, non_tcp=False, per_position=False):
+    """Six-field synthetic source with nonempty prefix occupancy in every row.
+
+    This is numerical test metadata, NOT independent source attestation. The
+    companion synthetic_applicability() supplies the declared protocol facts.
+    """
+    names = NAMES
+    pad = [0., 0., -1., -1., -1., 0.]
     clean = np.tile(np.array(pad, np.float64), (n, 20, 1))
-    mask = np.arange(20)[None, :] < np.resize([2, 0, 5, 20], n)[:, None]
-    clean[mask] = [100., 4., 0., 2048., 2., 64.] + ([0.] if indicator else [])
+    lengths = np.resize([2, 1, 5, 20], n)
+    mask = np.arange(20)[None, :] < lengths[:, None]
+    clean[mask] = [100., 4., 0., 2048., 2., 64.]
     clean[0, 1, 2] = 1.
     clean[0, 1, 1] = -0.
-    mean = np.zeros(len(names), np.float32)
+    if non_tcp:
+        clean[0, 0, 3:5] = -1.
+    mean = np.zeros(6, np.float32)
     std = np.array([159.45155334472656, 1., 1., 1e4, 1., 1.], np.float32)
-    if indicator:
-        std = np.r_[std, np.float32(1.)]
     if per_position:
         mean, std = np.tile(mean, 20), np.tile(std, 20)
     if flat:
         clean = clean.reshape(n, -1)
     return clean, mask, names, mean, std
+
+
+def synthetic_applicability(occupancy, non_tcp=False):
+    """Explicit, controlled protocol metadata for model-free numerical tests."""
+    result = np.broadcast_to(occupancy[..., None], (*occupancy.shape, 6)).copy()
+    if non_tcp:
+        result[0, 0, 3:5] = False
+    return result
 
 
 def attack(names=NAMES, **overrides):
@@ -75,18 +90,25 @@ def attack(names=NAMES, **overrides):
 
 def project(clean, mask, names, mean, std, q, **overrides):
     from attacks._physical_linf_finalizer import prepare, finalize
+    applicable = overrides.pop('synthetic_applicable', None)
     a = attack(names, **overrides)
     z = encode_normalized32(clean, names, mean, std)
-    ctx = prepare(a, z, clean, dict(valid_mask=mask, normalization_mean=mean, normalization_std=std))
+    if applicable is None:
+        applicable = synthetic_applicability(mask)
+    ctx = prepare(a, z, clean, dict(valid_mask=mask, normalization_mean=mean,
+                                    normalization_std=std, _source_applicable=applicable))
     return finalize(a, AttackResult(adversarial=q, feature_names=names), ctx)
 
 
-def gate(out, clean, mask, names, mean, std, eps=.01, target_std=None):
+def gate(out, clean, mask, names, mean, std, eps=.01, target_std=None, synthetic_applicable=None):
     target_std = std if target_std is None else target_std
     encoded = encode_normalized32(out.authoritative_physical, names, mean, target_std)
     return UniversalConstraintGatekeeper(normalization_mean=mean, normalization_std=target_std).validate(
         encoded, names, authoritative_physical=out.authoritative_physical,
-        original_physical=clean, valid_mask=mask, attack_budget=FinalAttackBudget('linf', eps),
+        original_physical=clean, valid_mask=mask,
+        source_applicable=(synthetic_applicability(mask) if synthetic_applicable is None
+                           else synthetic_applicable),
+        attack_budget=FinalAttackBudget('linf', eps),
         budget_normalization_mean=mean, budget_normalization_std=std)
 
 
@@ -164,37 +186,44 @@ def test_iat_extremes_preserve_direction_and_exact_budget(value, sign):
 
 
 @pytest.mark.parametrize('flat', [False, True])
-@pytest.mark.parametrize('indicator', [False, True])
+@pytest.mark.parametrize('non_tcp', [False, True])
 @pytest.mark.parametrize('per_position', [False, True])
-def test_protection_raw_zero_and_readonly_authority(flat, indicator, per_position):
-    clean, mask, names, mean, std = fixture(4, flat, indicator, per_position)
+def test_protection_raw_zero_and_readonly_authority(flat, non_tcp, per_position):
+    clean, mask, names, mean, std = fixture(4, flat, non_tcp, per_position)
+    applicability = synthetic_applicability(mask, non_tcp)
     clean.reshape(4, 20, -1)[0, 0, 1] = 1e-230
     z = encode_normalized32(clean, names, mean, std)
     q = z.copy(); q += np.float32(.01)
     q.reshape(4, 20, -1)[0, 0, 1] = z.reshape(4, 20, -1)[0, 0, 1]
     before = clean.tobytes(), z.tobytes(), q.tobytes(); clean.flags.writeable = False
-    out = project(clean, mask, names, mean, std, q)
+    out = project(clean, mask, names, mean, std, q, synthetic_applicable=applicability)
     p = out.authoritative_physical.reshape(4, 20, -1); x = clean.reshape(p.shape)
     protected = np.broadcast_to((~mask | (x[..., 2] == 1))[..., None], p.shape).copy()
     protected[..., 2] = True; protected[..., 4] = True
-    if indicator: protected[..., 6] = True
+    protected |= ~applicability
     assert np.array_equal(p.view(np.uint64)[protected], x.view(np.uint64)[protected])
     assert p[0, 0, 1] == 1e-230
     assert before == (clean.tobytes(), z.tobytes(), q.tobytes())
-    assert gate(out, clean, mask, names, mean, std).accepted.all()
+    assert gate(out, clean, mask, names, mean, std,
+                synthetic_applicable=applicability).accepted.all()
 
 
-@pytest.mark.parametrize('field', ['WIN', 'FLG', 'padding', 'indicator'])
-def test_invalid_source_returns_pristine_and_independent_gate_rejects(field):
-    clean, mask, names, mean, std = fixture(indicator=True)
-    if field in names: clean[0, 0, names.index(field)] = -1.
-    elif field == 'padding': clean[0, 19, 1] = -0.
-    else: clean[0, 0, 6] = 1.
+@pytest.mark.parametrize('field', ['WIN', 'FLG', 'padding', 'TTL'])
+def test_invalid_source_fails_without_repair(field):
+    clean, mask, names, mean, std = fixture()
+    if field in ('WIN', 'FLG'):
+        clean[0, 0, names.index(field)] = -1.  # Invalid in the declared TCP fixture.
+    elif field == 'padding':
+        clean[0, 19, 1] = -0.  # Padding is bit-exact.
+    else:
+        clean[0, 0, names.index(field)] = 256.  # Outside TTL physical domain.
+    initial = clean.tobytes()
     q = encode_normalized32(clean, names, mean, std) + np.float32(.01)
-    out = project(clean, mask, names, mean, std, q)
-    assert out.authoritative_physical.tobytes() == clean.tobytes()
-    assert out.metadata['physical_projection']['reasons'] == ['invalid_source']
-    assert not gate(out, clean, mask, names, mean, std).accepted[0]
+    with pytest.raises(ValueError, match='INVALID_|NONCANONICAL_PADDING'):
+        project(clean, mask, names, mean, std, q)
+    # Failure occurs before physical candidate finalization; source is untouched.
+    assert clean.tobytes() == initial
+
 
 
 @pytest.mark.parametrize('kind', ['missing_clean', 'missing_mean', 'missing_std', 'missing_mask', 'nonprefix', 'mask_dtype', 'wrong_mask',
@@ -218,7 +247,8 @@ def test_preflight_rejects_before_surrogate_forward(kind):
     a = attack().bind_model(model)
     with ModelQueryMeter(model) as meter, pytest.raises((ValueError, TypeError, RuntimeError)):
         a.generate(z, np.ones(1, np.int64), valid_mask=mask,
-                   normalization_mean=mean, normalization_std=std, _clean_authoritative_physical=clean)
+                   normalization_mean=mean, normalization_std=std,
+                   _source_applicable=synthetic_applicability(mask), _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
 
 
@@ -232,6 +262,7 @@ def test_unsupported_configuration_rejected_before_forward(change):
         attack(**change).bind_model(model).generate(
             encode_normalized32(clean, names, mean, std), np.ones(1, np.int64),
             valid_mask=mask, normalization_mean=mean, normalization_std=std,
+            _source_applicable=synthetic_applicability(mask),
             _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
 
@@ -257,7 +288,8 @@ def test_canonical_finalizer_keeps_raw_optimizer_telemetry_and_costs(flat, targe
     for generate in (a.generate.__wrapped__.__get__(a), a.generate):
         with ModelQueryMeter(model) as meter:
             out = generate(z, np.ones(4, np.int64), valid_mask=mask,
-                normalization_mean=mean, normalization_std=std, _clean_authoritative_physical=clean)
+                normalization_mean=mean, normalization_std=std,
+                _source_applicable=synthetic_applicability(mask), _clean_authoritative_physical=clean)
         assert meter.counts.gradient_forward_records == meter.counts.inference_records == 4
         assert out.queries.tolist() == [0]*4
         outputs.append(out)
@@ -324,6 +356,7 @@ def test_malformed_normalized_bounds_rejected_before_forward(change):
         attack(**change).bind_model(model).generate(
             encode_normalized32(clean, names, mean, std), np.ones(1, np.int64),
             valid_mask=mask, normalization_mean=mean, normalization_std=std,
+            _source_applicable=synthetic_applicability(mask),
             _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
 
@@ -336,6 +369,7 @@ def test_policy_changed_after_construction_is_rejected_before_forward():
     with ModelQueryMeter(model) as meter, pytest.raises(ValueError, match='physical_finalizer'):
         a.generate(encode_normalized32(clean, names, mean, std), np.ones(1, np.int64),
             valid_mask=mask, normalization_mean=mean, normalization_std=std,
+            _source_applicable=synthetic_applicability(mask),
             _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
 
@@ -380,11 +414,11 @@ def test_non_linf_or_other_algorithm_fails_before_forward(monkeypatch):
         project(clean, mask, names, mean, std, encode_normalized32(clean, names, mean, std))
 
 
-def test_structural_indicator_must_be_in_optimizer_immutable_mask():
-    clean, mask, names, mean, std = fixture(indicator=True)
-    with pytest.raises(ValueError):
+def test_canonical_immutable_dir_and_flag_required():
+    clean, mask, names, mean, std = fixture()
+    with pytest.raises(ValueError, match='DIR/FLG'):
         project(clean, mask, names, mean, std, encode_normalized32(clean, names, mean, std),
-                immutable_features=('DIR', 'FLG'))
+                immutable_features=('DIR',))
 
 
 def test_zero_epsilon_returns_pristine_even_for_nonzero_raw_request():
@@ -399,7 +433,47 @@ def test_incompatible_direction_encoding_refused_before_model_access(mean_dir, s
     clean, mask, names, mean, std = fixture(); mean[2] = mean_dir; std[2] = std_dir
     z = encode_normalized32(clean, names, mean, std)
     model = PyTorchModelWrapper(nn.Sequential(nn.Flatten(), nn.Linear(120, 2)))
-    with ModelQueryMeter(model) as meter, pytest.raises(ValueError, match='ownership'):
+    with ModelQueryMeter(model) as meter, pytest.raises(ValueError, match='DIR-based protection'):
         attack().bind_model(model).generate(z, np.ones(1, np.int64), valid_mask=mask,
-            normalization_mean=mean, normalization_std=std, _clean_authoritative_physical=clean)
+            normalization_mean=mean, normalization_std=std,
+            _source_applicable=synthetic_applicability(mask),
+            _clean_authoritative_physical=clean)
     assert meter.counts.gradient_forward_records == meter.counts.inference_records == 0
+
+
+@pytest.mark.parametrize('mean_dir,std_dir', [(1e16, 1.), (1e16, 1e30)])
+def test_direction_normalization_alias_fails_model_free_preflight(mean_dir, std_dir):
+    """Retain the DIR-protection encoding guard without constructing a classifier."""
+    from attacks._physical_linf_finalizer import prepare
+    clean, mask, names, mean, std = fixture()
+    mean[2] = mean_dir
+    std[2] = std_dir
+    z = encode_normalized32(clean, names, mean, std)
+    with pytest.raises(ValueError, match='DIR-based protection'):
+        prepare(attack(), z, clean,
+                dict(valid_mask=mask, normalization_mean=mean, normalization_std=std,
+                     _source_applicable=synthetic_applicability(mask)))
+
+
+def test_physical_finalizer_keeps_original_proposal_telemetry_model_free():
+    """Do not erase pre-finalizer surrogate cost and proposal provenance."""
+    from attacks._physical_linf_finalizer import prepare, finalize
+    clean, mask, names, mean, std = fixture()
+    z = encode_normalized32(clean, names, mean, std)
+    q = z.copy()
+    q[0, 0, 0] += np.float32(.01)
+    original_query_counts = np.array([3], dtype=np.int64)
+    source_result = AttackResult(adversarial=q.copy(), feature_names=names,
+                                 queries=original_query_counts,
+                                 metadata={'original_method': 'fgsm', 'surrogate_cost': 3})
+    ctx = prepare(attack(), z, clean, dict(valid_mask=mask, normalization_mean=mean,
+                          normalization_std=std,
+                          _source_applicable=synthetic_applicability(mask)))
+    finalized = finalize(attack(), source_result, ctx)
+    assert finalized.queries is original_query_counts
+    assert finalized.metadata['surrogate_cost'] == 3
+    assert finalized.metadata['original_method'] == 'fgsm'
+    assert finalized.metadata['physical_projection']['counts']['source_effective'] == 1
+    assert finalized.authoritative_physical[0, 0, 0] == 101.
+    assert check_final_budget(finalized.authoritative_physical, clean, names,
+                              FinalAttackBudget('linf', .01), mean, std)[0]

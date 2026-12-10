@@ -131,14 +131,12 @@ class TcpFlagStateRule(ConstraintRule):
 
 @dataclass(frozen=True)
 class DirectionalImmutabilityRule(ConstraintRule):
-    """Reject DIR/FLG changes and edits to packets sent by the victim endpoint.
+    """Preserve the accepted conservative fixed-coordinate DIR/FLG protection.
 
-    A non-MitM attacker can generate or modify its own outbound packets, but
-    cannot alter the victim's responses while they traverse the network. This
-    differential rule compares adversarial and clean feature rows and marks a
-    sample invalid when any feature changes on a physical ``DIR == 1`` row.
-    The NIDS contract also freezes occupied FLG on attacker-owned packets;
-    legal flag values alone do not authorize a protocol-state change.
+    Natural-flow DIR is relative to the original first sender, not authenticated
+    attacker/victim ownership. Existing fixed-feature permissions conservatively
+    protect original DIR=1 rows regardless of endpoint ownership evidence.
+    All occupied FLG values also remain immutable.
     """
 
     direction_feature: str = "DIR"
@@ -157,9 +155,8 @@ class DirectionalImmutabilityRule(ConstraintRule):
             return None
         if original.shape != x.shape:
             raise ValueError("Directional immutability requires matching clean and adversarial shapes")
-        # Use the clean direction label to establish packet ownership. Using
-        # the adversarial DIR value would let an attack relabel a victim row
-        # before the immutability check runs.
+        # Use the clean first-sender-relative direction to preserve the fixed
+        # original-row restriction. Candidate DIR must not redefine that set.
         direction = original[:, feature_index[self.direction_feature]]
         victim = np.isclose(direction, self.victim_direction, atol=self.tolerance, rtol=0.0)
         # Physical authority is float64: enforce bit-identical values, not a
@@ -182,7 +179,7 @@ class DirectionalImmutabilityRule(ConstraintRule):
             RuleViolation(
                 self.name,
                 bad,
-                "DIR and FLG must remain bit-identical and all victim-direction packet features must remain unchanged",
+                "DIR and FLG must remain bit-identical and all protected original-DIR packet features must remain unchanged",
             )
             if len(bad)
             else None

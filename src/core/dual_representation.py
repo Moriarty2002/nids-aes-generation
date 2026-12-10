@@ -117,6 +117,7 @@ def _restore_target_physical_protected_inplace(
     *,
     immutable_features: Sequence[str] = (),
     valid_mask: np.ndarray | torch.Tensor | None = None,
+    source_applicable: np.ndarray | torch.Tensor | None = None,
 ) -> tuple[int, int]:
     """Last-stage physical immutability projection, in-place without drift."""
     if adversarial.dtype != np.float64 or original.dtype != np.float64:
@@ -130,6 +131,9 @@ def _restore_target_physical_protected_inplace(
     valid = None if valid_mask is None else _as_numpy(valid_mask).astype(bool, copy=False)
     if valid is not None and valid.shape != (b, t):
         raise ValueError("Invalid valid_mask shape")
+    applicable = None if source_applicable is None else _as_numpy(source_applicable)
+    if applicable is not None and (applicable.dtype != np.bool_ or applicable.shape != (b, t, f)):
+        raise ValueError("Source applicability must be exact Boolean (B,T,F)")
     immutable = {str(n).upper() for n in immutable_features}
     if "DIR" in names:
         immutable.add("DIR")
@@ -145,6 +149,8 @@ def _restore_target_physical_protected_inplace(
     for key in immutable:
         j = names.index(key)
         np.copyto(adv[..., j], clean[..., j])
+    if applicable is not None:
+        np.copyto(adv, clean, where=~applicable)
     padded = 0
     if valid is not None:
         padded = int(np.count_nonzero(~valid))

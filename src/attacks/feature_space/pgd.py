@@ -120,7 +120,8 @@ class PGDAttack(FeatureSpaceAttack):
             self.feature_names,
             normalization_mean=normalization_mean,
             normalization_std=normalization_std,
-            valid_mask=kwargs.get("valid_mask")
+            valid_mask=kwargs.get("valid_mask"),
+            source_applicable=kwargs.get("_source_applicable")
         )
         perturbation_mask = perturbation_mask * immutable_feature_mask(
             x0,

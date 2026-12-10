@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from ciciomt_evidence.barrier import require_scoring_release, require_problem_space_review
-from data.ciciomt2024_source import RawSourceView
+from data.ciciomt2024_source import RawSourceView, verified_applicability
 from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
@@ -27,12 +27,14 @@ from attacks.budget_mode import (
 from attacks.result import AttackResult
 from constraints.budget import check_final_budget
 from constraints.gatekeeper import UniversalConstraintGatekeeper
+from core.exceptions import ConfigurationError
 from core.dual_representation import (
     _as_physical_shape,
     _restore_target_physical_protected_inplace,
     encode_normalized32,
     layout,
 )
+from core.packet_schema import CICIOMT2024_FIELDS
 from core.normalization import FeatureNormalization
 from core.progress import ProgressCallback
 from core.provenance import frozen_model_state_sha256
@@ -199,6 +201,39 @@ def _violation_counts(gate_result: Any) -> dict[str, float]:
     return {f"violation_{rule}": float(count) for rule, count in sorted(counter.items())}
 
 
+def _isolated_attack_mask(authoritative_mask: np.ndarray) -> np.ndarray:
+    """Keep the independent gate's source masks separate from method inputs."""
+    method_mask = np.array(authoritative_mask, dtype=np.bool_, copy=True, order="C")
+    method_mask.setflags(write=False)
+    return method_mask
+
+
+def _incomplete_preflight_disposition(
+    *, selected_count: int, unsupported: list[tuple[int, str, str]]
+) -> None:
+    """Hold an entire selected run before querying; never invent row attempts.
+
+    Unsupported rows are identified by their source IDs and original selection
+    positions. Every other selected row has the explicit incomplete-run status,
+    not an assumed supported attack result or an ASR denominator contribution.
+    """
+    if not unsupported:
+        return
+    details = '; '.join(
+        f'row={row} id={source_id} reason={reason}'
+        for row, source_id, reason in unsupported
+    )
+    raise ConfigurationError(
+        f'METHOD_UNSUPPORTED: INCOMPLETE_RUN selected={selected_count} '
+        f'unsupported={len(unsupported)} '
+        f'not_attempted_other={selected_count - len(unsupported)} '
+        f'attempted=0 scored=0; no ASR. '
+        f'Listed rows are METHOD_UNSUPPORTED; every other selected row is '
+        f'NOT_ATTEMPTED_INCOMPLETE_RUN. Original source order and membership '
+        f'remain unchanged. Unsupported: {details}'
+    )
+
+
 class EvaluationEngine:
     """Evaluate generated traffic without leaking target-model information to attacks.
 
@@ -327,6 +362,7 @@ class EvaluationEngine:
         authoritative_physical_output: np.ndarray | None = None,
         raw_traffic: Any | None = None,
         valid_mask: np.ndarray | torch.Tensor | None = None,
+        source_view: RawSourceView | None = None,
         attack_kwargs: Mapping[str, Any] | None = None,
         progress: ProgressCallback | None = None,
     ) -> EvaluationOutput:
@@ -336,7 +372,7 @@ class EvaluationEngine:
         each target-normalized batch to surrogate-normalized space on demand,
         without retaining a second normalized copy of the entire dataset.
         """
-        require_scoring_release(dataset_name=('ciciomt2024' if isinstance(raw_traffic, RawSourceView) or isinstance(attack_input, RawSourceView) else None),
+        require_scoring_release(dataset_name=('ciciomt2024' if isinstance(source_view, RawSourceView) or isinstance(raw_traffic, RawSourceView) or isinstance(attack_input, RawSourceView) else None),
                                 feature_names=feature_names)
         require_problem_space_review(raw_traffic is not None or isinstance(self.attack, ProblemSpaceAttack))
         y_np = _as_numpy(y).astype(np.int64, copy=False)
@@ -353,6 +389,16 @@ class EvaluationEngine:
             lengths = valid_mask.sum(axis=1)
             if not np.all(valid_mask == (np.arange(clean_t)[None, :] < lengths[:, None])):
                 raise ValueError("Clean valid_mask must contain a contiguous real-packet prefix")
+        fixed_ciciomt = tuple(feature_names) == CICIOMT2024_FIELDS
+        if fixed_ciciomt:
+            if (not isinstance(source_view, RawSourceView) or source_view.reference_digests is None
+                    or len(source_view) != len(y_np) or valid_mask is None):
+                raise ValueError('EVIDENCE_HOLD: bound ordered CICIoMT source and occupancy required')
+            verified_applicable = np.empty((len(y_np), 20, 6), dtype=np.bool_)
+        else:
+            if source_view is not None:
+                raise ValueError('Registered CICIoMT source view requires the canonical six-feature schema')
+            verified_applicable = None
         if not self.strict_multiclass:
             raise ValueError("strict_multiclass=false is unsupported: benign-target evasion is always strict")
         if clean_physical is None:
@@ -396,6 +442,7 @@ class EvaluationEngine:
                     raise ValueError(f"Attack-supplied {name} differs from authorized surrogate normalization")
                 effective_attack_kwargs[name] = correct
 
+        unsupported_preflight: list[tuple[int, str, str]] = []
         # The clean target input is also required to originate from the exact
         # physical baseline; otherwise model and oracle already disagree before
         # the attack runs. The check is chunked, no corpus-sized temporary.
@@ -405,6 +452,13 @@ class EvaluationEngine:
             reference_physical = _as_physical_shape(
                 _slice_physical_source(clean_physical, verify_start, verify_stop), reference, feature_names
             )
+            if verified_applicable is not None:
+                source_batch = source_view[verify_start:verify_stop]
+                verified_applicable[verify_start:verify_stop] = verified_applicability(
+                    source_batch, reference_physical,
+                    valid_mask[verify_start:verify_stop],
+                    [source_batch[index].sample_id for index in range(len(source_batch))],
+                )
             if isinstance(self.attack, FeatureSpaceAttack):
                 optimizer_input = (reference.reshape(len(reference), *self.surrogate_input_shape)
                                    if self.surrogate_input_shape is not None else reference)
@@ -422,9 +476,15 @@ class EvaluationEngine:
                                         _as_numpy(_slice_batch(attack_input, verify_start, verify_stop)))
                     if self.surrogate_input_shape is not None:
                         source_input = source_input.reshape(len(reference), *self.surrogate_input_shape)
-                    prepare(self.attack, source_input, reference_physical.reshape(source_input.shape),
+                    preflight = prepare(self.attack, source_input, reference_physical.reshape(source_input.shape),
                             dict(normalization_mean=mean, normalization_std=std,
-                                 valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop]))
+                                 valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop],
+                                 _source_applicable=None if verified_applicable is None else verified_applicable[verify_start:verify_stop]))
+                    for row in np.flatnonzero(~preflight.eligible):
+                        source_id = (source_batch[int(row)].sample_id
+                                     if verified_applicable is not None else f'index:{verify_start + int(row)}')
+                        unsupported_preflight.append(
+                            (verify_start + int(row), source_id, preflight.support_reasons[int(row)]))
             canonical = encode_normalized32(
                 reference_physical, feature_names,
                 None if self.target_normalization is None else self.target_normalization.mean,
@@ -445,9 +505,16 @@ class EvaluationEngine:
                 source_gate = self.gatekeeper.validate(reference, feature_names,
                     authoritative_physical=reference_physical,
                     original_physical=reference_physical,
-                    valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop])
+                    valid_mask=None if valid_mask is None else valid_mask[verify_start:verify_stop],
+                    source_applicable=None if verified_applicable is None else verified_applicable[verify_start:verify_stop])
                 if not np.all(source_gate.accepted):
                     raise ValueError('Invalid clean physical source for unbounded evaluation')
+
+        # Inspect the complete selected membership without running an optimizer.
+        # If any row is unsupported, the whole run remains unattempted; splitting
+        # batches here would change the published method's RNG and query behavior.
+        _incomplete_preflight_disposition(
+            selected_count=len(y_np), unsupported=unsupported_preflight)
 
         # Fail preflight before querying even the clean evaluation target.
         final_attack_budget = (
@@ -517,6 +584,7 @@ class EvaluationEngine:
         queries_available: bool | None = None
         first_metadata: dict[str, Any] = {}
         projection_metadata: dict[str, Any] | None = None
+        physical_noop_count = 0
         stage_counts: Counter[str] = Counter()
         stage_available = True
         stage_normalizer = None
@@ -532,6 +600,8 @@ class EvaluationEngine:
         for start in range(0, n_samples, self.batch_size):
             stop = min(start + self.batch_size, n_samples)
             batch_kwargs = dict(effective_attack_kwargs)
+            if verified_applicable is not None:
+                batch_kwargs['_source_applicable'] = _isolated_attack_mask(verified_applicable[start:stop])
             if batch_kwargs.get("seed") is not None:
                 batch_kwargs["seed"] = int(batch_kwargs["seed"]) + start
 
@@ -613,15 +683,16 @@ class EvaluationEngine:
                         f"valid_mask batch shape {tuple(batch_context.valid_mask_batch.shape)} != "
                         f"{(expected_batch_size, expected_time_steps)}"
                     )
-                batch_kwargs["valid_mask"] = batch_context.valid_mask_batch
+                batch_kwargs["valid_mask"] = _isolated_attack_mask(batch_context.valid_mask_batch)
             else:
                 # run(valid_mask=None) means no padding mask; never leak one
                 # inherited from a different experiment via attack_kwargs.
                 batch_kwargs.pop("valid_mask", None)
             if isinstance(self.attack, FeatureSpaceAttack):
-                batch_kwargs["_clean_authoritative_physical"] = batch_context.clean_physical_batch.reshape(
-                    attack_batch_input.shape
-                )
+                batch_kwargs["_clean_authoritative_physical"] = np.array(
+                    batch_context.clean_physical_batch.reshape(attack_batch_input.shape),
+                    dtype=np.float64, copy=True)
+
                 batch_kwargs["_discrete_diagnostic_logger"] = self.logger
                 batch_kwargs["_discrete_diagnostic_config"] = getattr(self, "discrete_diagnostics", None)
             # Surrogate-only scoped mask: all optimizer forward paths, including
@@ -726,15 +797,21 @@ class EvaluationEngine:
             if tuple(batch_feature_names) != tuple(feature_names):
                 raise ValueError("Physical and target feature schemas differ")
             if isinstance(self.attack, FeatureSpaceAttack):
-                # Feature-space adversaries must not rewrite victim packets,
+                # Feature-space adversaries must not rewrite protected original DIR=1 rows,
                 # immutable metadata, or padding in the physical reference.
                 _restore_target_physical_protected_inplace(
                     x_adv_physical, batch_context.clean_physical_batch, batch_feature_names,
                     immutable_features=getattr(self.attack, "immutable_features", ()),
                     valid_mask=batch_context.valid_mask_batch,
+                    source_applicable=None if verified_applicable is None else verified_applicable[start:stop],
                 )
             else:
                 raise TypeError("Evaluation attack must be feature-space")
+            same_bits = (
+                x_adv_physical.reshape(expected_batch_size, -1).view(np.uint64)
+                == batch_context.clean_physical_batch.reshape(expected_batch_size, -1).view(np.uint64)
+            )
+            physical_noop_count += int(np.count_nonzero(np.all(same_bits, axis=1)))
 
             if final_attack_budget is not None:
                 # This is the actual gate input, including evaluator restoration.
@@ -815,6 +892,9 @@ class EvaluationEngine:
                 authoritative_physical=x_adv_physical,
                 original_physical=batch_context.clean_physical_batch,
                 valid_mask=gate_valid_mask_batch,
+                source_applicable=None if verified_applicable is None else verified_applicable[start:stop],
+                method_ranges=(getattr(self.attack, 'clip_ranges', None)
+                               if verified_applicable is not None else None),
                 is_problem_space=False,
                 attack_budget=final_attack_budget,
                 budget_normalization_mean=batch_kwargs.get("normalization_mean"),
@@ -1064,6 +1144,11 @@ class EvaluationEngine:
             for label, count in support['predicted_counts'].items():
                 metrics[f"{prefix}_predicted_count_class_{label}"] = float(count)
         metrics["full_test_sample_count"] = float(n_samples)
+        metrics["physical_noop_sample_count"] = float(physical_noop_count)
+        metrics["method_unsupported_sample_count"] = float(
+            projection_metadata['counts'].get('method_unsupported', 0)
+            if projection_metadata is not None else 0
+        )
         metrics["accepted_subset_sample_count"] = float(accepted.sum())
         # Independent oracle metering is authoritative for model operations;
         # attack-provided per-record counts are separately validated where

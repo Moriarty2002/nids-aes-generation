@@ -19,7 +19,8 @@ from constraints.budget import check_final_budget
 from constraints.rules import RuleSet
 from core.dual_representation import decode_physical64, encode_normalized32, layout, stats_views
 from core.exceptions import UnknownComponentError
-from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
+from core.packet_schema import (CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES,
+                                validate_clean_window)
 from core.registry import ATTACKS
 
 from ._linf_utils import _bound_tensor, immutable_feature_mask
@@ -36,7 +37,7 @@ def _numpy(value: Any) -> np.ndarray:
 
 
 def physical_ranges(attack: Any) -> dict[str, tuple[float, float]]:
-    # Wire bounds come from the independent rules; IAT has no duration cap.
+    # Preserve the method's operational range profile, not canonical source truth.
     ranges = {'IAT': (0., float('inf'))}
     for rule in RuleSet.default().rules:
         name = getattr(rule, 'feature', None)
@@ -64,12 +65,10 @@ def validate_config(attack: Any) -> None:
     if attack.hard_budget_norm != 'linf':
         raise ValueError('Budget-aware physical projection requires a registered Linf budget')
     names = attack.feature_names
-    if names not in (CICIOMT2024_FIELDS, CICIOMT2024_FIELDS + ('FEAT_PAD_MASK',)):
+    if names != CICIOMT2024_FIELDS:
         raise ValueError('Budget-aware FGSM requires the fixed CICIoMT field schema')
     if not {'DIR', 'FLG'} <= set(attack.immutable_features) or set(attack.immutable_features) - set(names):
         raise ValueError('DIR/FLG must be immutable; unknown immutable fields are unsupported')
-    if 'FEAT_PAD_MASK' in names and 'FEAT_PAD_MASK' not in attack.immutable_features:
-        raise ValueError('The occupancy indicator must be immutable during FGSM optimization')
     attack.final_budget_contract()
     if ((attack.attack_name == 'fgsm' and set(attack.clip_ranges) != _MUTABLE)
             or set(attack.clip_ranges) - _MUTABLE):
@@ -106,7 +105,9 @@ class _Context:
     clean: np.ndarray
     encoded: np.ndarray
     valid: np.ndarray
+    applicable: np.ndarray
     eligible: np.ndarray
+    support_reasons: tuple[str, ...]
     mean: np.ndarray
     std: np.ndarray
     lower: np.ndarray
@@ -130,6 +131,11 @@ def prepare(attack: Any, original: Any, clean: Any, kwargs: dict[str, Any]) -> _
         raise ValueError('Authoritative boolean (N,20) valid_mask is required')
     if np.any(mask != (np.arange(20)[None, :] < mask.sum(axis=1)[:, None])):
         raise ValueError('Authoritative packet occupancy must be a prefix')
+    applicable = _numpy(kwargs.get('_source_applicable'))
+    if applicable.dtype != np.bool_ or applicable.shape != (len(x), 20, len(attack.feature_names)):
+        raise ValueError('EVIDENCE_HOLD: source-bound Boolean (N,20,F) applicability is required')
+    if tuple(attack.feature_names) != CICIOMT2024_FIELDS:
+        raise ValueError('Source applicability requires six canonical CICIoMT fields')
     mean, std = kwargs.get('normalization_mean'), kwargs.get('normalization_std')
     if mean is None or std is None:
         raise ValueError('Explicit source normalization statistics are required')
@@ -144,20 +150,36 @@ def prepare(attack: Any, original: Any, clean: Any, kwargs: dict[str, Any]) -> _
         raise ValueError('Optimizer input must bit-match canonical source forward encoding')
     lower, upper = _normalized_bounds(attack, canonical)
     physical = x.reshape(len(x), 20, -1)
-    eligible, _ = RuleSet.default().evaluate(physical, attack.feature_names, valid_mask=mask)
+    for i in range(len(x)):
+        validate_clean_window(physical[i], mask[i], applicable[i])
+    eligible = np.ones(len(x), dtype=bool)
+    support_reasons = [''] * len(x)
     normalized = canonical.reshape(physical.shape)
-    eligible &= ~np.any(((normalized < lower) | (normalized > upper)) & mask[..., None], axis=(1, 2))
+    # Method boxes restrict editable coordinates, not source-attested -1
+    # sentinels, immutable FLG, or protected original occurrences.
+    editable = (mask & (physical[..., attack.feature_names.index('DIR')] == 0.))[..., None] & applicable
+    for j, name in enumerate(attack.feature_names):
+        if name not in _MUTABLE or name in attack.immutable_features:
+            editable[..., j] = False
+    outside_box = ((normalized < lower) | (normalized > upper)) & editable
+    for row in np.flatnonzero(np.any(outside_box, axis=(1, 2))):
+        packet, feature = np.argwhere(outside_box[row])[0]
+        support_reasons[row] = f'normalized_box:{attack.feature_names[feature]}:packet{packet}'
+        eligible[row] = False
     ranges = physical_ranges(attack)
     for j, name in enumerate(attack.feature_names):
         if name in ranges:
             lo, hi = ranges[name]
-            eligible &= ~np.any(((physical[..., j] < lo) | (physical[..., j] > hi)) & mask, axis=1)
+            outside_range = ((physical[..., j] < lo) | (physical[..., j] > hi)) & editable[..., j]
+            for row in np.flatnonzero(np.any(outside_range, axis=1)):
+                if not support_reasons[row]:
+                    packet = int(np.flatnonzero(outside_range[row])[0])
+                    support_reasons[row] = f'physical_range:{name}:packet{packet}:allowed={lo}..{hi}'
+                eligible[row] = False
         sentinel = CICIOMT2024_PAD_VALUES.get(name, 1.)
         eligible &= ~np.any((physical[..., j].view(np.uint64) != np.float64(sentinel).view(np.uint64)) & ~mask, axis=1)
-        if name == 'FEAT_PAD_MASK':
-            eligible &= ~np.any((physical[..., j].view(np.uint64) != np.float64(0.).view(np.uint64)) & mask, axis=1)
     # The original optimizer decodes DIR in float32 to build its mask. Reject
-    # statistics that alias real ownership instead of changing that optimizer.
+    # statistics that alias conservative DIR-based protection without changing it.
     tensor = torch.from_numpy(canonical)
     optimizer_mask = attack.victim_packet_perturbation_mask(tensor, attack.feature_names,
         normalization_mean=mu.reshape(-1), normalization_std=sigma.reshape(-1), valid_mask=mask)
@@ -167,12 +189,36 @@ def prepare(attack: Any, original: Any, clean: Any, kwargs: dict[str, Any]) -> _
         expected[..., attack.feature_names.index(name)] = False
     disagreement = _numpy(optimizer_mask).reshape(physical.shape).astype(bool) != expected
     if not physical_mode and np.any(disagreement & eligible[:, None, None]):
-        raise ValueError('Source normalization cannot preserve authoritative packet ownership in the original FGSM mask')
+        raise ValueError('Source normalization cannot preserve conservative DIR-based protection in the original FGSM mask')
     # Hash the exact canonical arithmetic statistics, including F/20F shape.
     # A float32 cast here would alias distinct direct-call float64 transforms.
     digest = hashlib.sha256(mu.astype('<f8').tobytes() + sigma.astype('<f8').tobytes()).hexdigest()
-    return _Context(np.array(x, copy=True, order='C'), canonical, mask.copy(), eligible,
-                    mu, sigma, lower, upper, digest)
+    return _Context(np.array(x, copy=True, order='C'), canonical, mask.copy(), applicable.copy(), eligible,
+                    tuple(support_reasons), mu, sigma, lower, upper, digest)
+
+
+def require_method_support(ctx: _Context, *, row_offset: int = 0,
+                           source_ids: tuple[str, ...] | None = None) -> None:
+    """Block a mixed or unsupported batch before any generator/model access.
+
+    Skipping only unsupported rows would change the published batch/RNG path.
+    The selected population remains unchanged; no attack or ASR is reported
+    for a batch held here.
+    """
+    unsupported = np.flatnonzero(~ctx.eligible)
+    if not len(unsupported):
+        return
+    if source_ids is not None and len(source_ids) != len(ctx.eligible):
+        raise ValueError('EVIDENCE_HOLD: preflight source-ID count differs from batch')
+    details = []
+    for row in unsupported:
+        identifier = (f' id={source_ids[row]}' if source_ids is not None else '')
+        details.append(f'row={int(row) + row_offset}{identifier} reason={ctx.support_reasons[row]}')
+    raise ValueError(
+        f'METHOD_UNSUPPORTED: {len(unsupported)}/{len(ctx.eligible)} source rows lie outside '
+        f'the hard-Linf method domain ({"; ".join(details)}). Entire batch held before '
+        'generation and querying; no candidate, score, or ASR is defined for this batch.'
+    )
 
 
 def _column_encoding(values: np.ndarray, j: int, names: tuple[str, ...], ctx: _Context) -> np.ndarray:
@@ -253,7 +299,7 @@ def finalize(attack: Any, result: AttackResult, ctx: _Context) -> AttackResult:
         if name not in _MUTABLE or name in attack.immutable_features:
             continue
         direction = np.sign(a[..., j]-x[..., j]) if physical_mode else np.sign(raw[..., j].astype(np.float64) - z[..., j].astype(np.float64))
-        active = (ctx.eligible[:, None] & ctx.valid & (x[..., names.index('DIR')] == 0.)
+        active = (ctx.eligible[:, None] & ctx.valid & ctx.applicable[...,j] & (x[..., names.index('DIR')] == 0.)
                   & (direction != 0.) & ((a[..., j]-x[..., j])*direction > 0.) & (attack.epsilon > 0.))
         if not np.any(active):
             continue
@@ -288,14 +334,15 @@ def finalize(attack: Any, result: AttackResult, ctx: _Context) -> AttackResult:
         np.copyto(p[..., j], selected, where=move)
         changed_from_proposal |= np.any(active & (selected != a[..., j]), axis=1)
 
-    attack._restore_protected_values(output, ctx.clean, names, valid_mask=ctx.valid)
+    attack._restore_protected_values(output, ctx.clean, names,
+                                     valid_mask=ctx.valid, source_applicable=ctx.applicable)
     encoded = encode_normalized32(output, names, ctx.mean.reshape(-1), ctx.std.reshape(-1))
     physical_change = np.any(p != x, axis=(1, 2))
     effective = np.any(encoded.reshape(x.shape) != z, axis=(1, 2))
     reasons = np.full(len(q), 'source_effective', dtype=object)
     reasons[~physical_change] = 'physical_noop'
     reasons[physical_change & ~effective] = 'source_encoded_noop'
-    reasons[~ctx.eligible] = 'invalid_source'
+    reasons[~ctx.eligible] = 'method_unsupported'
     restore = ~ctx.eligible | ~physical_change | ~effective
     np.copyto(output, ctx.clean, where=restore.reshape((-1,) + (1,)*(output.ndim-1)))
     encoded = encode_normalized32(output, names, ctx.mean.reshape(-1), ctx.std.reshape(-1))
@@ -306,7 +353,7 @@ def finalize(attack: Any, result: AttackResult, ctx: _Context) -> AttackResult:
     result.adversarial = (torch.as_tensor(encoded, device=result.adversarial.device)
                           if isinstance(result.adversarial, torch.Tensor) else encoded)
     counts = {reason: int(np.count_nonzero(reasons == reason)) for reason in
-              ('invalid_source', 'physical_noop', 'source_encoded_noop', 'source_effective')}
+              ('method_unsupported', 'physical_noop', 'source_encoded_noop', 'source_effective')}
     result.metadata.update(clean_baseline_provenance='pre_normalization_physical',
                            dual_authoritative_representation=True,
                            source_domain='physical_float64' if physical_mode else 'normalized_float32',

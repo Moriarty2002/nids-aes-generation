@@ -524,3 +524,38 @@ class RawSourceView:
 
     def __exit__(self, *args):
         self.close()
+
+
+def verified_applicability(bound_view: RawSourceView, physical: np.ndarray,
+                           occupied: np.ndarray, sample_ids) -> np.ndarray:
+    """Independently recover original-occurrence applicability in bound row order.
+
+    The masks are source facts, not protocol guesses or attack-provided claims.
+    Calling code must bind reference rows and ordered registered IDs *before*
+    releasing the dataset cache. This helper neither decodes candidate PCAPs
+    nor supplies authority for changed packet membership.
+    """
+    if not isinstance(bound_view, RawSourceView) or bound_view.reference_digests is None:
+        raise ConfigurationError('EVIDENCE_HOLD: bound registered source view required')
+    values = np.asarray(physical)
+    real = np.asarray(occupied)
+    n = len(bound_view)
+    if tuple(map(str, sample_ids)) != tuple(bound_view[i].sample_id for i in range(n)):
+        raise ConfigurationError('EVIDENCE_HOLD: ordered source IDs do not match bound rows')
+    if (values.dtype != np.float64 or values.size != n * 120 or
+            values.shape not in ((n, 120), (n, 20, 6)) or
+            real.dtype != np.bool_ or real.shape != (n, 20)):
+        raise ConfigurationError('EVIDENCE_HOLD: fixed source physical64/occupancy mismatch')
+    rows = values.reshape(n, 20, 6)
+    applicable = np.empty((n, 20, 6), dtype=np.bool_)
+    for index in range(n):
+        try:
+            window = bound_view[index].canonical_window()
+            if (not np.array_equal(window.physical.view(np.uint64), rows[index].view(np.uint64))
+                    or not np.array_equal(window.occupied, real[index])):
+                raise ValueError('registered source physical/occupancy mismatch')
+        except Exception as exc:
+            raise ConfigurationError(f'EVIDENCE_HOLD: source row {index}: {exc}') from exc
+        applicable[index] = window.applicable
+    applicable.setflags(write=False)
+    return applicable

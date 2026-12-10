@@ -183,7 +183,13 @@ def _admit_pair(pristine, proposed, source_shape, source_norm, target_norm, name
         _, declared_rules = _clean_admission(physical,target_norm,names,mask,dataset,ranges)
         rules = sorted({v.rule for v in gate.violations} | set(declared_rules))
         observation.update(G=bool(gate.accepted[0] and not rules), gate_rules=rules)
+    except ConfigurationError:
+        # Missing source authority is a held workflow, not an actual generated
+        # candidate rejected by the independent physical gate.
+        raise
     except (ValueError, TypeError, RuntimeError) as exc:
+        if str(exc).startswith(('EVIDENCE_HOLD:', 'CANONICAL_INVALID:')):
+            raise  # Source authority/validity is not generated-candidate rejection.
         observation.update(G=False, gate_rules=['gate_error'], error=f'{type(exc).__name__}: {exc}')
     return observation, physical, encoded
 
@@ -199,6 +205,11 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     """
     cfg = _cfg(config)
     require_config_release(cfg)
+    if str(cfg.get('dataset', {}).get('name', '')).lower() == 'ciciomt2024':
+        raise ConfigurationError(
+            'EVIDENCE_HOLD: CICIoMT2024 Lee calibration requires bound source '
+            'applicability for clean admission, virtual edits and final gate checks'
+        )
     detector_cfg = dict(cfg.get('detector') or {})
     if not detector_cfg.get('enabled') or detector_cfg.get('name') != LeeMultilayerMahalanobis.REGISTRY_NAME:
         raise ConfigurationError('calibrate_detector requires enabled Lee multilayer detector')
@@ -327,6 +338,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         try:
             ok, rules = _clean_admission(x_raw[index:index+1], source_norm, names,
                                          mask[index:index+1], dataset, ranges)
+        except ConfigurationError:
+            raise  # Evidence HOLD must not become invalid clean traffic.
         except (ValueError, TypeError, RuntimeError) as exc:
             ok, rules = False, [str(exc)]
         if not ok:
@@ -337,6 +350,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         source_clean = encode(pristine, source_norm, source_shape)
         try:
             clean, clean_rules = _clean_admission(pristine, source_norm, names, vm, dataset, ranges)
+        except ConfigurationError:
+            raise
         except (ValueError, TypeError, RuntimeError) as exc:
             clean, clean_rules = False, [str(exc)]
         attempts.append(dict(id=val_ids[j], label=int(labels[index]),
@@ -412,7 +427,11 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                     if all(row[k] for k in PREDICATES):
                         selected.append(j)
                         adversarial.append(encoded[0])
+                except ConfigurationError:
+                    raise  # Source authority failure is not candidate rejection.
                 except Exception as exc:
+                    if str(exc).startswith(('EVIDENCE_HOLD:', 'CANONICAL_INVALID:')):
+                        raise
                     row['error'] = f'{type(exc).__name__}: {exc}'
                     if row['D'] and not row['G'] and not row['gate_rules']:
                         row['gate_rules'] = ['gate_error']

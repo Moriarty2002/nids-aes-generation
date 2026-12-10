@@ -283,19 +283,22 @@ def test_clean_reference_and_operational_profile_have_distinct_contracts():
         raw = dataset._canonical.reshape(4, 120) if flatten else dataset._canonical
         encoded = encode_normalized32(raw, FIELDS, mean, std)
         assert encoded.reshape(4, 20, 6).tobytes() == normalized.tobytes()
-    result = UniversalConstraintGatekeeper(normalization_mean=mean, normalization_std=std).validate(
+    # Explicitly selected historical generic profile remains independently
+    # testable; ordinary CICIoMT gate use now requires source applicability.
+    result = UniversalConstraintGatekeeper(rules=RuleSet.default(),
+        normalization_mean=mean, normalization_std=std).validate(
         normalized, FIELDS, authoritative_physical=physical,
-        original_physical=physical, valid_mask=occupied)
+        original_physical=physical, valid_mask=occupied,
+        source_applicable=np.stack([w.applicable for w in windows]))
     assert result.accepted.tolist() == accepted.tolist()
-    # Lee's active calibration eligibility is deliberately narrower as well.
+    # Lee calibration is separately HELD: an old numerical profile cannot
+    # replace absent source-bound applicability after the common gate change.
     norm = SimpleNamespace(mean=mean, std=std)
     dataset = SimpleNamespace(pad_values=CICIOMT2024_PAD_VALUES)
     ranges = dict(WIN=(0., 65535.), TTL=(0., 255.), PL=(0., 1500.), IAT=(0., 1.e6))
-    decisions = [_clean_admission(physical[i:i+1], norm, FIELDS, occupied[i:i+1], dataset, ranges)
-                 for i in range(len(physical))]
-    assert [decision[0] for decision in decisions] == accepted.tolist()
-    assert 'declared_range_WIN' in decisions[0][1]
-    assert 'declared_range_PL' in decisions[3][1]
+    with pytest.raises(ConfigurationError, match='EVIDENCE_HOLD'):
+        _clean_admission(physical[:1], norm, FIELDS, occupied[:1], dataset, ranges)
+
 
 
 @pytest.mark.parametrize('defect,reason', [

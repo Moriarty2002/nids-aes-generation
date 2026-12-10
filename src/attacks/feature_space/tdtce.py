@@ -1515,6 +1515,8 @@ class TDTCEAttack(FeatureSpaceAttack):
                     x_batch_generator, self.feature_names,
                     normalization_mean=kwargs.get('normalization_mean'),
                     normalization_std=kwargs.get('normalization_std'), valid_mask=valid_batch,
+                    source_applicable=(None if kwargs.get('_source_applicable') is None else
+                        np.asarray(kwargs['_source_applicable'])[start:stop]),
                 ).bool()
                 for j, name in enumerate(self.feature_names):
                     if name in set(self.immutable_features) | {'DIR','FLG','FEAT_PAD_MASK'}:

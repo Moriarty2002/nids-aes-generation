@@ -13,7 +13,7 @@ from core.dual_representation import decode_physical64, encode_normalized32, lay
 from models.base import ModelWrapper
 
 from ._linf_utils import project_box_delta
-from ._physical_linf_finalizer import finalize, prepare
+from ._physical_linf_finalizer import finalize, prepare, require_method_support
 from .budget_mode import attack_receipt, capture_budget_stages, finalizer_receipt, validate_attack
 from .result import AttackResult
 
@@ -94,6 +94,7 @@ class FeatureSpaceAttack(BaseAttack):
             # Engine supplies the unquantized physical baseline. Never forward
             # this internal argument to concrete PGD/gradient-attack methods.
             clean_authoritative = call_kwargs.pop("_clean_authoritative_physical", None)
+            source_applicable = call_kwargs.get("_source_applicable")
             validate_attack(self)
             self._validate_optimizer_box(args[0] if args else call_kwargs.get('x'))
             policy = finalizer_receipt(self)
@@ -101,6 +102,7 @@ class FeatureSpaceAttack(BaseAttack):
             if getattr(self, 'attack_name', None) == 'fgsm' or policy['effective'] == 'hard_linf_budget_aware':
                 original = args[0] if args else call_kwargs.get("x")
                 context = prepare(self, original, clean_authoritative, call_kwargs)
+                require_method_support(context)
             result = implementation(self, *args, **call_kwargs)
 
             if not isinstance(result, AttackResult) or result.adversarial is None:
@@ -233,11 +235,15 @@ class FeatureSpaceAttack(BaseAttack):
                 physical,
                 names,
                 clip_ranges=self.clip_ranges,
+                source_applicable=source_applicable,
+                clean_reference=clean_physical,
             )
 
             self._apply_discrete_lattice_projection(
                 physical,
                 names,
+                source_applicable=source_applicable,
+                clean_reference=clean_physical,
             )
 
             if not physical_mode:
@@ -256,12 +262,13 @@ class FeatureSpaceAttack(BaseAttack):
                     np.copyto(physical, clean_physical, where=unchanged)
 
             # Restore protected coordinates LAST, after every operation that
-            # could otherwise alter victim-owned packets, immutable metadata, or padding.
+            # could otherwise alter protected original DIR=1 rows, immutable metadata, or padding.
             self._restore_protected_values(
                 physical,
                 clean_physical,
                 names,
                 valid_mask=call_kwargs.get("valid_mask"),
+                source_applicable=source_applicable,
             )
 
             if context is not None:
@@ -331,14 +338,20 @@ class FeatureSpaceAttack(BaseAttack):
         feature_names: Sequence[str],
         *,
         valid_mask: np.ndarray | torch.Tensor | None = None,
+        source_applicable: np.ndarray | torch.Tensor | None = None,
     ) -> np.ndarray | torch.Tensor:
-        """Restore physical immutable columns, victim packets, and padding IN PLACE."""
+        """Restore immutable fields, protected original DIR=1 rows, and padding in place."""
         if x_adv.dtype != (torch.float64 if isinstance(x_adv, torch.Tensor) else np.float64):
             raise TypeError("Physical restoration requires float64 adversarial input")
         b, t, f = layout(x_adv, feature_names)
         if tuple(x_adv.shape) != tuple(x_orig.shape):
             raise ValueError("Clean and attack physical shapes must match")
         names = tuple(str(n).upper() for n in feature_names)
+        applicable = None
+        if source_applicable is not None:
+            applicable = source_applicable.detach().cpu().numpy() if isinstance(source_applicable, torch.Tensor) else np.asarray(source_applicable)
+            if applicable.dtype != np.bool_ or applicable.shape != (b,t,f):
+                raise ValueError("Source applicability must be Boolean (B,T,F)")
         immutable = {str(n).upper() for n in self.immutable_features} | ({"DIR"} if "DIR" in names else set())
         # The optional canonical packet-occupancy channel is structural, never
         # an attacker-editable wire measurement.
@@ -366,6 +379,8 @@ class FeatureSpaceAttack(BaseAttack):
                 for field_name in immutable:
                     j = names.index(field_name)
                     adv[...,j].copy_(clean[...,j])
+                if applicable is not None:
+                    torch.where(torch.as_tensor(~applicable, device=x_adv.device), clean, adv, out=adv)
                 if valid is not None:
                     torch.where((~valid).unsqueeze(-1), clean, adv, out=adv)
             return x_adv
@@ -385,6 +400,8 @@ class FeatureSpaceAttack(BaseAttack):
         for field_name in immutable:
             j = names.index(field_name)
             np.copyto(adv[...,j], clean[...,j])
+        if applicable is not None:
+            np.copyto(adv, clean, where=~applicable)
         if valid_np is not None:
             np.copyto(adv, clean, where=(~valid_np)[...,None])
         return x_adv
@@ -400,6 +417,8 @@ class FeatureSpaceAttack(BaseAttack):
         feature_names: Sequence[str],
         *,
         clip_ranges: dict[str, tuple[float, float]],
+        source_applicable: np.ndarray | torch.Tensor | None = None,
+        clean_reference: np.ndarray | torch.Tensor | None = None,
     ) -> np.ndarray | torch.Tensor:
         """In-place float64 physical clipping; no normalized-space conversion."""
         b, t, f = layout(x_adv, feature_names)
@@ -407,6 +426,18 @@ class FeatureSpaceAttack(BaseAttack):
             raise TypeError("Physical clipping requires float64")
         names = tuple(str(n).upper() for n in feature_names)
         view = x_adv.reshape(b,t,f)
+        applicable = None
+        if source_applicable is not None:
+            applicable = source_applicable.detach().cpu().numpy() if isinstance(source_applicable, torch.Tensor) else np.asarray(source_applicable)
+            if applicable.dtype != np.bool_ or applicable.shape != (b,t,f):
+                raise ValueError("Source applicability must be Boolean (B,T,F)")
+        clean = None
+        if applicable is not None:
+            if clean_reference is None:
+                raise ValueError("Applicability-aware clipping requires authoritative clean physical64")
+            clean = torch.as_tensor(clean_reference, dtype=torch.float64, device=view.device).reshape(b,t,f) if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f)
+            if clean.dtype != view.dtype:
+                raise TypeError("Authoritative clean clipping reference must be float64")
         if clip_ranges:
             for key, bound in clip_ranges.items():
                 name = str(key).upper()
@@ -420,15 +451,30 @@ class FeatureSpaceAttack(BaseAttack):
                 j = names.index(name)
                 if isinstance(view, torch.Tensor):
                     with torch.no_grad():
-                        view[...,j].clamp_(min=lower, max=upper)
+                        if applicable is None:
+                            view[...,j].clamp_(min=lower, max=upper)
+                        else:
+                            column = view[...,j]
+                            changed = column.view(torch.int64) != clean[...,j].view(torch.int64)
+                            allowed = torch.as_tensor(applicable[...,j], device=view.device) & changed
+                            torch.where(allowed,
+                                        column.clamp(min=lower, max=upper), column, out=column)
                 else:
-                    np.clip(view[...,j], lower, upper, out=view[...,j])
+                    if applicable is None:
+                        np.clip(view[...,j], lower, upper, out=view[...,j])
+                    else:
+                        changed = view[...,j].view(np.uint64) != clean[...,j].view(np.uint64)
+                        np.copyto(view[...,j], np.clip(view[...,j], lower, upper),
+                                  where=applicable[...,j] & changed)
         return x_adv
 
     def _apply_discrete_lattice_projection(
         self,
         x_adv: np.ndarray | torch.Tensor,
         feature_names: Sequence[str],
+        *,
+        source_applicable: np.ndarray | torch.Tensor | None = None,
+        clean_reference: np.ndarray | torch.Tensor | None = None,
     ) -> np.ndarray | torch.Tensor:
         """Round named physical64 integer fields; admission remains independent."""
         if finalizer_receipt(self)['effective'] != 'lattice':
@@ -437,14 +483,37 @@ class FeatureSpaceAttack(BaseAttack):
         if x_adv.dtype != (torch.float64 if isinstance(x_adv, torch.Tensor) else np.float64):
             raise TypeError("Physical lattice projection requires float64")
         view = x_adv.reshape(b,t,f)
+        applicable = None
+        if source_applicable is not None:
+            applicable = source_applicable.detach().cpu().numpy() if isinstance(source_applicable, torch.Tensor) else np.asarray(source_applicable)
+            if applicable.dtype != np.bool_ or applicable.shape != (b,t,f):
+                raise ValueError("Source applicability must be Boolean (B,T,F)")
+        clean = None
+        if applicable is not None:
+            if clean_reference is None:
+                raise ValueError("Applicability-aware lattice projection requires authoritative clean physical64")
+            clean = torch.as_tensor(clean_reference, dtype=torch.float64, device=view.device).reshape(b,t,f) if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f)
+            if clean.dtype != view.dtype:
+                raise TypeError("Authoritative clean lattice reference must be float64")
         for j, name in enumerate(feature_names):
             if str(name).upper() not in {"PL", "TTL", "WIN"}:
                 continue
             if isinstance(view, torch.Tensor):
                 with torch.no_grad():
-                    view[...,j].round_()
+                    if applicable is None:
+                        view[...,j].round_()
+                    else:
+                        column = view[...,j]
+                        changed = column.view(torch.int64) != clean[...,j].view(torch.int64)
+                        allowed = torch.as_tensor(applicable[...,j], device=view.device) & changed
+                        torch.where(allowed,
+                                    column.round(), column, out=column)
             else:
-                np.rint(view[...,j], out=view[...,j])
+                if applicable is None:
+                    np.rint(view[...,j], out=view[...,j])
+                else:
+                    changed = view[...,j].view(np.uint64) != clean[...,j].view(np.uint64)
+                    np.copyto(view[...,j], np.rint(view[...,j]), where=applicable[...,j] & changed)
         return x_adv
 
     @staticmethod
@@ -468,14 +537,19 @@ class FeatureSpaceAttack(BaseAttack):
         normalization_mean: Sequence[float] | np.ndarray | torch.Tensor | None = None,
         normalization_std: Sequence[float] | np.ndarray | torch.Tensor | None = None,
         valid_mask: np.ndarray | torch.Tensor | None = None,
+        source_applicable: np.ndarray | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Mark only real, attacker-controlled packet coordinates as perturbable.
+        """Mark the declared conservative feature-space coordinates as editable.
 
-        For endpoint (non-MitM) attackers, packets with physical ``DIR == 1``
-        are victim-owned and their *entire feature rows* are immutable. The
-        direction column is immutable on every packet. Sequence padding is not
+        Natural-flow DIR does not authenticate endpoint ownership. Under the
+        accepted fixed-position restriction, physical ``DIR == 1`` packet rows
+        remain immutable. The direction column is immutable. Sequence padding is not
         traffic: when ``valid_mask[b, t]`` is false, **all** of its feature
         coordinates must have zero gradient/random-start/PGD updates.
+
+        ``source_applicable`` is independently attested original-occurrence
+        metadata, never guessed from sentinel values. It only removes physically
+        meaningless edits; the original loss, steps and budgets remain intact.
 
         ``valid_mask`` has shape ``(B, T)`` and is converted to the device of
         ``x``. Both ``(B, T*F)`` and ``(B, T, F)`` layouts, with ``F`` or
@@ -572,6 +646,12 @@ class FeatureSpaceAttack(BaseAttack):
         # coordinate; expanded views cannot be written to safely.
         packet_mask = editable.unsqueeze(-1).expand_as(x_packets).clone()
         packet_mask[..., direction_index] = False
+        if source_applicable is not None:
+            applicable = source_applicable.detach().cpu().numpy() if isinstance(source_applicable, torch.Tensor) else np.asarray(source_applicable)
+            if (applicable.dtype != np.bool_ or
+                    applicable.shape != (batch_size, time_steps, feature_count)):
+                raise ValueError('Source applicability must be Boolean (B,T,F)')
+            packet_mask &= torch.as_tensor(applicable, device=x.device, dtype=torch.bool)
         return packet_mask.reshape_as(x).to(dtype=x.dtype)
 
 

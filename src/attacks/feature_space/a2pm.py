@@ -354,7 +354,8 @@ class A2PMAttack(FeatureSpaceAttack):
         if valid.shape!=packets.shape[:2] or packets.shape[1]>20:
             raise ValueError('A2PM requires authoritative first-20 valid_mask')
         normalized=torch.as_tensor(encode_normalized32(original,self.feature_names,mean,std))
-        permitted=self.victim_packet_perturbation_mask(normalized,self.feature_names,normalization_mean=mean,normalization_std=std,valid_mask=valid).numpy().reshape(packets.shape).astype(bool)
+        permitted=self.victim_packet_perturbation_mask(normalized,self.feature_names,normalization_mean=mean,normalization_std=std,valid_mask=valid,
+            source_applicable=kwargs.get('_source_applicable')).numpy().reshape(packets.shape).astype(bool)
         for j,name in enumerate(self.feature_names):
             if name in set(self.immutable_features)|{'DIR','FLG','FEAT_PAD_MASK'}:
                 permitted[...,j]=False

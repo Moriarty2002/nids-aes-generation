@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from attacks.base import FeatureSpaceAttack
 from attacks.budget_mode import finalizer_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
+from core.packet_schema import CICIOMT2024_FIELDS
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings, _file_sha256, manifest_hash, frozen_model_state_sha256
 from core.query_meter import ModelQueryMeter, ModelQueryCounts
@@ -165,6 +166,14 @@ def _run_empirical_at(
     layout. Normalization statistics are unchanged (F or T*F entries), and
     attack batches remain bounded at most 256 samples for memory safety.
     """
+    # EAT currently lacks a bound original-occurrence applicability source.
+    # Hold before fitting a surrogate or generating augmentation, never falling
+    # back to an all-applicable mask at the independent gatekeeper.
+    if tuple(feature_names) == CICIOMT2024_FIELDS:
+        raise ConfigurationError(
+            'EVIDENCE_HOLD: CICIoMT2024 empirical AT is deferred until registered '
+            'source applicability is bound through EAT training and final admission'
+        )
     # Custom TRAIN-only augmentation, not the TRADES defender objective. Bind
     # observed rows to the existing manifest before fitting or querying a source.
     ids = tuple(map(str, sample_ids))

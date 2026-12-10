@@ -26,7 +26,8 @@ from attacks.base import FeatureSpaceAttack
 from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32, layout, stats_views
 from core.registry import register_attack
-from constraints.rules import RuleSet
+from constraints.rules import DirectionalImmutabilityRule, RuleSet
+from core.packet_schema import validate_clean_window
 from models.wrapper import PyTorchModelWrapper
 
 
@@ -54,20 +55,24 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
     feature_names: tuple[str, ...] = ()
     immutable_features: tuple[str, ...] = ()
 
-    def _eligible_coordinates(self, original: np.ndarray, valid_mask: np.ndarray | None) -> np.ndarray:
-        """Select only real, attacker-owned coordinates of declared mutable fields."""
+    def _eligible_coordinates(self, original: np.ndarray, valid_mask: np.ndarray | None,
+                              source_applicable: np.ndarray) -> np.ndarray:
+        """Select occupied, protocol-applicable coordinates allowed by the fixed threat model."""
         b, t, f = layout(original, self.feature_names)
         names = tuple(str(v).upper() for v in self.feature_names)
         protected = {str(x).upper() for x in self.immutable_features} | {'DIR','FLG','FEAT_PAD_MASK'}
         editable = np.array([name not in protected for name in names], dtype=bool)
         mask = np.broadcast_to(editable, (b,t,f)).copy()
+        if source_applicable.dtype != np.bool_ or source_applicable.shape != (b,t,f):
+            raise ValueError('Pointwise requires source-bound Boolean field applicability')
+        mask &= source_applicable
         if valid_mask is not None:
             valid = np.asarray(valid_mask, dtype=bool)
             if valid.shape != (b,t):
                 raise ValueError('Pointwise valid_mask does not match packet topology')
             mask &= valid[:,:,None]
         if 'DIR' in names:
-            # Victim-owned packets cannot be changed even in editable fields.
+            # Preserve the conservative DIR-conditional restriction; DIR is not ownership evidence.
             mask &= (~np.isclose(original.reshape(b,t,f)[...,names.index('DIR')],
                                       1., atol=1e-2, rtol=0.))[:,:,None]
         return mask.reshape(original.shape)
@@ -99,7 +104,10 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         sigma = np.broadcast_to(sigma, (b,t,f)).reshape(source.shape)
         bound = sigma * float(self.epsilon)
         valid_mask = kwargs.get('valid_mask')
-        mutable = self._eligible_coordinates(source, valid_mask)
+        if kwargs.get('_source_applicable') is None:
+            raise ValueError('EVIDENCE_HOLD: Pointwise requires source-attested applicability')
+        source_applicable = np.asarray(kwargs['_source_applicable'])
+        mutable = self._eligible_coordinates(source, valid_mask, source_applicable)
         original = source.copy()
         adv = source.copy()
         n = len(source)
@@ -120,7 +128,7 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         # restoration and final canonical encoding remain owned by the finalizer.
         ranges = {str(k).upper(): tuple(v) for k,v in self.clip_ranges.items()}
         coords_type = np.tile(feature_type, t)
-        source_rules = RuleSet.default()
+        source_rules = RuleSet((DirectionalImmutabilityRule(),))
         mask_np = np.asarray(valid_mask, dtype=bool)
 
         def propose(i: int, base: np.ndarray, j: int, candidate_value: float) -> np.ndarray | None:
@@ -148,6 +156,13 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             # still evaluates all generated candidates after finalization.
             candidate = proposal.reshape(1,t,f)
             reference = original_flat[i].reshape(1,t,f)
+            try:
+                validate_clean_window(candidate[0], mask_np[i], source_applicable[i])
+            except ValueError:
+                return False
+            if np.any((candidate.view(np.uint64) != reference.view(np.uint64))
+                      & ~source_applicable[i:i+1]):
+                return False
             physical_ok, _ = source_rules.evaluate(candidate, self.feature_names,
                                                     valid_mask=mask_np[i:i+1], original=reference)
             if not bool(physical_ok[0]):

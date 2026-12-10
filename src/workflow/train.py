@@ -57,6 +57,15 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     """
     cfg = _cfg(config)
     require_config_release(cfg)
+    training = cfg.get('model', {}).get('training', {}) or {}
+    defense_mode = str(training.get('defense_mode', 'none')).lower()
+    if (str(cfg.get('dataset', {}).get('name', '')).lower() == 'ciciomt2024'
+            and (defense_mode in {'empirical_at', 'pgd', 'trades'}
+                 or bool(training.get('adversarial_training', False)))):
+        raise ConfigurationError(
+            'EVIDENCE_HOLD: CICIoMT2024 adversarial defense training requires '
+            'registered field applicability in its training and admission paths'
+        )
     device_info = configure_process_device(gpu)
     seed_everything(seed)
     _inject_dynamic_dataset_shape(cfg)

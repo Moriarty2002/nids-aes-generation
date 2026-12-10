@@ -7,7 +7,9 @@ import numpy as np
 import torch
 
 from core.dual_representation import encode_normalized32, layout
-from core.packet_schema import CICIOMT2024_PAD_VALUES
+from core.exceptions import ConfigurationError
+from core.packet_schema import (CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES,
+                                validate_clean_window)
 from .budget import FinalAttackBudget, check_final_budget
 
 from .rules import RuleSet, RuleViolation, DirectionalImmutabilityRule
@@ -30,10 +32,10 @@ class UniversalConstraintGatekeeper:
     rejected samples before NIDS scoring; ``validate`` still returns a mask rather
     than raising so the evaluation engine can report the realizability rate.
     
-    Operational restrictions can reject legitimate clean observations (e.g.
-    non-TCP WIN/FLG sentinels, nine-bit FLG, captured PL above 1500). This
-    is not the canonical clean-reference validator and supplies no protocol
-    applicability authority.
+    For fixed CICIoMT coordinates, source-bound applicability enables canonical
+    field semantics. The independent source interface supplies that authority;
+    this gate checks consistency, not provenance or modified PCAP membership.
+    Declared method ranges are evaluated separately from source validity.
 
     Never estimates physical truth from normalized float32 data. The caller
     must supply a float64 authoritative candidate and clean reference.
@@ -50,6 +52,7 @@ class UniversalConstraintGatekeeper:
         padding_indicator_name: str | None = None,
     ) -> None:
         self.rules = rules if rules is not None else RuleSet.default()
+        self._default_rules = rules is None
         self.strict = bool(strict)
         self.padding_indicator_name = (None if padding_indicator_name is None
                                        else str(padding_indicator_name).upper())
@@ -76,6 +79,8 @@ class UniversalConstraintGatekeeper:
         authoritative_physical: np.ndarray | torch.Tensor,
         original_physical: np.ndarray | torch.Tensor | None = None,
         valid_mask: np.ndarray | torch.Tensor | None = None,
+        source_applicable: np.ndarray | None = None,
+        method_ranges: Mapping[str, tuple[float, float]] | None = None,
         is_problem_space: bool = False,
         attack_budget: FinalAttackBudget | None = None,
         budget_normalization_mean: np.ndarray | None = None,
@@ -137,21 +142,88 @@ class UniversalConstraintGatekeeper:
                     f"received {mask.dtype} {mask.shape}"
                 )
 
+        # Missing original-occurrence provenance must not become a generic
+        # TCP-range rejection of otherwise valid CICIoMT non-TCP traffic.
+        if (tuple(str(name).upper() for name in feature_names) == CICIOMT2024_FIELDS
+                and not is_problem_space and source_applicable is None):
+            raise ConfigurationError('EVIDENCE_HOLD: fixed CICIoMT requires source-attested applicability')
+        # Original applicability is only valid for fixed occurrence positions.
+        # The evaluator must obtain it from a bound SelectedFlow, not the attack.
+        canonical_fixed = source_applicable is not None
+        if canonical_fixed:
+            if is_problem_space or tuple(str(name).upper() for name in feature_names) != CICIOMT2024_FIELDS:
+                raise ValueError("Source applicability requires fixed six-field CICIoMT coordinates")
+            if mask is None or clean is None or t != 20:
+                raise ValueError("Source applicability requires original physical64 and (N,20) occupancy")
+            applicability = self._to_numpy(source_applicable)
+            if applicability.dtype != np.bool_ or applicability.shape != (b, 20, 6):
+                raise ValueError("Source applicability must be exact Boolean (N,20,6)")
+            originals = clean.reshape(b, 20, 6)
+            candidates = physical.reshape(b, 20, 6)
+            for i in range(b):
+                # A detached mask is not provenance. Missing or contradictory
+                # applicability is an evidence HOLD; independently malformed
+                # measurement/padding is canonical invalidity, not an attack.
+                try:
+                    validate_clean_window(originals[i], mask[i], applicability[i])
+                except ValueError as exc:
+                    reason = str(exc)
+                    category = ('EVIDENCE_HOLD' if reason in {
+                        'CONTRADICTORY_PROTOCOL_APPLICABILITY',
+                        'PADDED_APPLICABILITY', 'BOOLEAN_APPLICABILITY_REQUIRED'
+                    } else 'CANONICAL_INVALID')
+                    raise ValueError(f'{category}: source row {i}: {reason}') from exc
+
         # RuleSet is packet-oriented. Flat sequences are reshaped as a view.
         rule_features = physical.reshape(b, t, f)
         rule_original = None if clean is None else clean.reshape(b, t, f)
-        rules = (
-            tuple(
-                rule for rule in self.rules.rules
-                if not (is_problem_space and isinstance(rule, DirectionalImmutabilityRule))
-            )
-            if is_problem_space
-            else self.rules.rules
-        )
+        if canonical_fixed and self._default_rules:
+            rules = (DirectionalImmutabilityRule(),)
+        elif is_problem_space:
+            rules = tuple(rule for rule in self.rules.rules
+                          if not isinstance(rule, DirectionalImmutabilityRule))
+        else:
+            rules = self.rules.rules
         rule_set = self.rules if rules == self.rules.rules else RuleSet(rules)
         accepted, violations = rule_set.evaluate(
             rule_features, feature_names, valid_mask=mask, original=rule_original
         )
+        if canonical_fixed:
+            nonapplicable_changed = np.any(
+                (candidates.view(np.uint64) != originals.view(np.uint64)) & ~applicability,
+                axis=(1, 2),
+            )
+            wrong = np.flatnonzero(nonapplicable_changed)
+            if len(wrong):
+                accepted[wrong] = False
+                violations.append(RuleViolation("inapplicable_field_changed", wrong,
+                    "Original nonapplicable coordinates must remain bit-identical"))
+            for i in range(b):
+                try:
+                    validate_clean_window(candidates[i], mask[i], applicability[i])
+                except ValueError as exc:
+                    accepted[i] = False
+                    violations.append(RuleViolation("ciciomt_candidate_domain", np.array([i]), str(exc)))
+            # Declared search ranges are independent candidate restrictions,
+            # not a reason to call an unchanged registered source malformed.
+            if method_ranges:
+                names = tuple(str(name).upper() for name in feature_names)
+                for key, bounds in method_ranges.items():
+                    name = str(key).upper()
+                    if name not in names or len(bounds) != 2:
+                        raise ValueError(f"Invalid declared method range {key!r}")
+                    low, high = map(float, bounds)
+                    if not np.isfinite((low, high)).all() or low > high:
+                        raise ValueError(f"Invalid declared method range {key!r}")
+                    j = names.index(name)
+                    values = candidates[..., j]
+                    changed = values.view(np.uint64) != originals[..., j].view(np.uint64)
+                    illegal = changed & applicability[..., j] & mask & ((values < low) | (values > high))
+                    wrong = np.flatnonzero(np.any(illegal, axis=1))
+                    if len(wrong):
+                        accepted[wrong] = False
+                        violations.append(RuleViolation(f"method_range_{name}", wrong,
+                            f"Changed {name} must be in [{low}, {high}]"))
         # Final packet occupancy is a prefix by protocol. Reject malformed
         # records *before* calling a sequence model that assumes prefix masks.
         if mask is not None:
@@ -239,6 +311,7 @@ class UniversalConstraintGatekeeper:
                 "strict": self.strict,
                 "is_problem_space": bool(is_problem_space),
                 "dual_encoding_verified": True,
+                "canonical_applicability_checked": canonical_fixed,
             },
         )
 
