@@ -105,7 +105,29 @@ def reconstruct(c,anchors=None):
         m=f['members']; n=min(len(m),20);f.update(observed=len(m),stored=min(len(m),100),visible=n,visible_members=m[:20],stored_only=m[20:100],overflow=m[100:],occupied=[True]*n+[False]*(20-n),first100_bits=[f64(x) for row in f['physical'] for x in row],first20_bits=[f64(x) for row in (f['physical'][:20]+[list(PAD.values())]*(20-n)) for x in row],window_applicability=f['applicability'][:20]+[[False]*6]*(20-n))
     return dict(capture=c.metadata(),entries=[entries[i] for i in range(len(c.records))],order=[r.ordinal for r in order],issues=issues,flows=flows,features=list(frozen.FIELDS))
 
-def compare_frozen(c,ledger,anchors=None,frames=None):
+def external_scratch(scratch_dir=None, *, registered_roots=()):
+    """Resolve existing external storage without tempfile's implicit probes.
+
+    Callers with registered data must supply every known registered root.
+    No directory or file is created by this check.
+    """
+    scratch = Path(scratch_dir if scratch_dir is not None else (os.environ.get('TMPDIR') or '/tmp'))
+    require(scratch.is_absolute() and scratch.is_dir(), 'EXPLICIT_SCRATCH_DIRECTORY_REQUIRED')
+    scratch = scratch.resolve()
+    # The configured root is also known when reviewing a standalone fixture
+    # without registered descriptors. Never allocate inside it either.
+    configured_root = os.environ.get('CICIOMT2024_ROOT')
+    roots = tuple(registered_roots) + ((configured_root,) if configured_root else ())
+    require(not any(scratch.is_relative_to(Path(root).resolve()) for root in roots),
+            'SCRATCH_INSIDE_REGISTERED_COLLECTION')
+    return scratch
+
+
+def compare_frozen(c,ledger,anchors=None,frames=None,*,scratch_dir):
+    # No implicit tempfile default at this boundary. Registered entry points
+    # pass a directory already checked against their registered roots.
+    require(scratch_dir is not None, 'EXPLICIT_SCRATCH_DIRECTORY_REQUIRED')
+    scratch_dir = str(external_scratch(scratch_dir))
     # By first kept origin, never historical float-formatted IDs (can collide).
     audit=frozen.Audit(example_limit=MAX_PACKETS)
     def checked():
@@ -117,7 +139,7 @@ def compare_frozen(c,ledger,anchors=None,frames=None):
             assert (frame.timestamp_us,frame.ordinal,frame.data)==(r.canonical_us,r.ordinal,r.frame),'FROZEN_READER_OCCURRENCE_MISMATCH'
             yield frame
         assert count==len(c.records),'FROZEN_READER_COUNT_MISMATCH'
-    rows=list(frozen.extract_rows(checked(),audit=audit,anchor_by_key=anchors,chunk_packets=257))
+    rows=list(frozen.extract_rows(checked(),audit=audit,anchor_by_key=anchors,chunk_packets=257,scratch_dir=scratch_dir))
     fs={f['members'][0]:f for f in ledger['flows']};assert len(rows)==len(fs)
     for row in rows:
         f=fs.pop(row.origins[0][0]); w=frozen.to_model_window(row,pad_values=PAD)

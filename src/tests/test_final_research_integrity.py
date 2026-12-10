@@ -16,7 +16,7 @@ from attacks.feature_space.cw import CWL2Attack
 from attacks.feature_space.deepfool import DeepFoolAttack
 from attacks.feature_space.fgsm import FGSMAttack
 from constraints.gatekeeper import UniversalConstraintGatekeeper
-from constraints.rules import validate_clean_packet_source
+from core.packet_schema import validate_clean_window
 from data.ciciomt2024 import SequenceParquetDataset
 from evaluator.engine import EvaluationEngine
 from evaluator.statistical import (
@@ -88,23 +88,27 @@ def test_gradient_surrogate_forwards_receive_exact_packet_mask(attack_name, leng
 
 
 def test_clean_packet_domains_preserve_tiny_iat_and_reject_real_sentinels():
-    source, mask = physical([0, 1, 19, 20])
-    sample_ids = ['none', 'tiny', 'longer', 'full']
-    validate_clean_packet_source(source, NAMES, mask, PADDING, sample_ids, batch_size=2)
-    assert source[1, 0, 1] == 1e-230
+    source, masks = physical([1, 19, 20])
+    # Declared TCP/IPv4 fixture, not applicability inferred from values.
+    for window, occupied in zip(source, masks):
+        applicable = np.broadcast_to(occupied[:, None], window.shape).copy()
+        validate_clean_window(window, occupied, applicable)
+    window, occupied = source[0], masks[0]
+    applicable = np.broadcast_to(occupied[:, None], window.shape).copy()
+    assert window[0, 1] == 1e-230
     for index, bad_value in ((0, 100.00005), (2, -1.), (3, -1.), (4, -1.), (5, 64.2)):
-        changed = source.copy()
-        changed[1, 0, index] = bad_value
-        with pytest.raises(ValueError, match="'tiny'"):
-            validate_clean_packet_source(changed, NAMES, mask, PADDING, sample_ids, batch_size=2)
-    changed = source.copy()
-    changed[1, 5, 0] = 12.0
-    with pytest.raises(ValueError, match='Noncanonical clean padding'):
-        validate_clean_packet_source(changed, NAMES, mask, PADDING, sample_ids)
-    changed = mask.copy()
-    changed[1, 2] = True
-    with pytest.raises(ValueError, match='occupancy'):
-        validate_clean_packet_source(source, NAMES, changed, PADDING, sample_ids)
+        changed = window.copy()
+        changed[0, index] = bad_value
+        with pytest.raises(ValueError, match='INVALID_'):
+            validate_clean_window(changed, occupied, applicable)
+    changed = window.copy()
+    changed[5, 0] = 12.0
+    with pytest.raises(ValueError, match='NONCANONICAL_PADDING'):
+        validate_clean_window(changed, occupied, applicable)
+    changed_mask = occupied.copy()
+    changed_mask[2] = True
+    with pytest.raises(ValueError, match='NONPREFIX_OCCUPANCY'):
+        validate_clean_window(window, changed_mask, applicable)
 
 
 @pytest.mark.parametrize('flatten', (False, True))

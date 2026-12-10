@@ -24,8 +24,18 @@ HELD_ACTIONS = frozenset(('evaluate_attack', 'evaluate_distribution_stress',
                           'calibrate_detector', 'train_attack', 'train_nids'))
 
 def require_action_release(dataset_name, action, feature_names=()):
+    if action == "preprocess":
+        raise ConfigurationError("REGISTERED_PHYSICAL_PREPROCESSING_HOLD: standalone extraction retired; "
+                                 "use SelectedFlow.canonical_window and independent model-free evidence review")
     if action in HELD_ACTIONS:
         require_scoring_release(dataset_name=dataset_name, feature_names=feature_names)
+
+
+def require_problem_space_review(problem_space: bool):
+    """Ordinary raw-capture evaluation has no maintained operational adapter."""
+    if problem_space:
+        raise ConfigurationError(f'{REAL_ADMISSION}: no maintained operational raw-capture adapter; '
+                                 'use independent model-free evidence review')
 
 
 def require_config_release(config):

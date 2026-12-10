@@ -472,8 +472,19 @@ def test_hydra_seed_configuration(miniature, monkeypatch, tmp_path):
         assert dataset.registration.qualified
 
 
+def test_retired_preprocessing_has_no_configuration():
+    config_dir = Path(__file__).resolve().parents[1] / 'configs'
+    default = OmegaConf.load(config_dir / 'config.yaml')
+    assert all(not isinstance(entry, dict) or 'preprocessing' not in entry
+               for entry in OmegaConf.to_container(default.defaults))
+    assert not list((config_dir / 'preprocessing').glob('*.yaml'))
+    assert 'preprocessing' not in default
+
+
 def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
     hydra = pytest.importorskip('hydra')
+    from main import _action
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('CICIOMT2024_ROOT', str(tmp_path / 'not-opened'))
     config_dir = Path(__file__).resolve().parents[1] / 'configs'
     assert not (config_dir / 'dataset/ciciomt2024_provenance.yaml').exists()
@@ -483,6 +494,10 @@ def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
             cfg = hydra.compose(config_name='config', overrides=[f'model={model}', 'seed_roles.split=3'])
             params = OmegaConf.to_container(cfg.dataset.params, resolve=True)
             assert cfg.dataset.name == 'ciciomt2024'
+            assert 'preprocessing' not in cfg
+            # These are active held operation bounds, not clean representation ranges.
+            assert OmegaConf.to_container(cfg.dataset.clip_ranges) == {
+                'WIN': [0., 65535.], 'TTL': [0., 255.], 'PL': [0., 1500.], 'IAT': [0., 1.e6]}
             assert params['collection_root'] == str(tmp_path / 'not-opened')
             assert params['split_seed'] == 3 and params['task_mode'] == 'multiclass'
             assert params['group_column'] == 'Group_ID' and params['require_explicit_normalization']
@@ -493,3 +508,9 @@ def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
                            'evaluate_attack', 'evaluate_distribution_stress'):
                 with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
                     require_action_release(cfg.dataset.name, action)
+    # The CLI guard must deny the retired action before discovery or output writes.
+    for name in ('ciciomt2024', 'ciciot2023'):
+        retired = OmegaConf.create({'dataset': {'name': name}, 'action': 'preprocess'})
+        with pytest.raises(ConfigurationError, match='REGISTERED_PHYSICAL_PREPROCESSING_HOLD'):
+            _action(retired)
+    assert not (tmp_path / 'runs').exists()

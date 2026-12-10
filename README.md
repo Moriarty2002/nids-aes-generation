@@ -70,7 +70,7 @@ The framework employs a two-tier execution lifecycle (parent orchestrator $\righ
 
 1. [`src/main.py`](./src/main.py) resolves Hydra configurations, initializes logging and experiment directories, discovers registered components, and manages seed execution.
 2. [`src/orchestrator/runner.py`](./src/orchestrator/runner.py) spawns isolated worker processes, assigning role-specific seeds and GPU/CPU devices.
-3. `src/workflow/` runs registered target/surrogate training, offline generator training, attack evaluation, optional detector calibration, distributional stress evaluation, and preprocessing actions.
+3. `src/workflow/` runs registered target/surrogate training, offline generator training, attack evaluation, optional detector calibration, and distributional stress evaluation, subject to the existing authorization holds.
 4. Workers load registered data and checkpoints, apply canonical normalization, check independent physical constraints, and write seed-local evidence.
 5. The main process aggregates the supported metrics and paired summaries. Statistical significance is reported when the comparison design provides a sound basis for it.
 
@@ -195,8 +195,7 @@ nids-aes-generation/
 │   │   ├── dataset/                  # Sequence layout and physical ranges
 │   │   ├── detector/                 # Lee and Mahalanobis configurations
 │   │   ├── model/                    # Target architectures and training groups
-│   │   ├── surrogate_model/          # Independent source models
-│   │   └── preprocessing/            # Raw-traffic extraction settings
+│   │   └── surrogate_model/          # Independent source models
 │   ├── core/                         # Registries, encoding, provenance and query records
 │   ├── data/                         # Dataset adapters and registered split manifests
 │   ├── models/                       # Neural/sklearn wrappers and trainers
@@ -247,7 +246,7 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 ### Core Global Parameters
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `action` | `str` | `evaluate_attack` | `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, `evaluate_distribution_stress` or `preprocess`. |
+| `action` | `str` | `evaluate_attack` | `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, or `evaluate_distribution_stress` (subject to authorization holds). |
 | `experiment_dir` | `str / null` | `null` | Registered experiment directory. Initial training can create one, and subsequent actions use its path. |
 | `gpu` / `gpu_partitions` | `str / list` | `cpu` / `[cpu]` | Requested device and worker allocation. |
 | `seeds` | `list[int]` | `[1,2,3,4,5]` | Worker replicates. |
@@ -269,7 +268,8 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 | `attack` | Attack optimizer, `budget_mode`, `physical_finalizer`, method parameters and generator checkpoints. |
 | `budget` | Research/diagnostic work ceilings, distinct from the perturbation budget. |
 | `detector` | Inference-time Mahalanobis or validation-calibrated Lee detector. |
-| `preprocessing` | Input, output and feature-extraction settings for packet captures. |
+
+Registered raw-capture clean views and independent offline evidence use the canonical CICIoMT2024 interface described in `src/data/README_DATASETS.md`. Standalone extraction and ordinary problem-space scoring are not supported.
 
 ### Defense & Training Flags (`model.training.*`)
 * `defense_mode` selects `none`, `pgd`, `trades` or `empirical_at` where supported by the model family.

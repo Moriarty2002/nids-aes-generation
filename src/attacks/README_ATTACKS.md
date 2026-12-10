@@ -457,15 +457,7 @@ supports/confusion tables, observed-support macro precision/recall/F1 and deltas
 against real TEST and Scenario A. These are packet diagnostics, not flow-volume
 certification or per-record feasible ASR.
 
-The owner-authorized offline `offline_pcap_study` dataset and
-`preprocessing.offline_packet_pcap.OfflinePcapPacketPrefix` can train and
-evaluate registered Mirage TCP-ACK-block or DeepRed IPv4/UDP fixture studies.
-The study manifest enumerates actual labeled PCAP paths and the attacker IPv4;
-all referenced capture bytes are bound to the source identity. The bridge
-strictly supports classic single-flow IPv4 packets with a declared six-field
-packet representation. Unsupported formats/protocol actions fail closed. It is
-**not** the authoritative CICIoMT2024 feature extractor, and no raw-PCAP
-research equivalence or actual on-wire attack success is certified.
+The historical IPv4 packet-prefix and aggregate-flow fixture execution paths have been retired. Registered CICIoMT2024 canonical clean inspection and independent offline evidence review are the maintained raw-data interfaces. Ordinary problem-space scoring is held, and the absence of an operational adapter is not proof of intrinsic method infeasibility.
 
 DeepRed's training uses only registered train IDs and the independently
 pretrained surrogate's training-partition predictions. New registered generator

@@ -31,9 +31,10 @@ class CleanRepresentation:
     evidence: dict
 
 
-def selected_capture(flow) -> CleanCapture:
+def selected_capture(flow, *, scratch_dir=None) -> CleanCapture:
     """Keep every occurrence, including suffixes, under the existing audit caps."""
     collection, metadata = flow._metadata()
+    scratch = capture.external_scratch(scratch_dir, registered_roots=(collection.prod,))
     capture.require(metadata['observed_count'] <= capture.MAX_PACKETS and
                     24 + metadata['record_bytes'] <= capture.MAX_BYTES,
                     'SELECTED_CAPTURE_LIMIT')
@@ -64,10 +65,14 @@ def selected_capture(flow) -> CleanCapture:
                         r.caplen == r.origlen and capture.digest(r.frame) == o['frame_sha256']
                         for r, o in zip(observed.records, occurrences)), 'SELECTED_CAPTURE_CLOCK_OR_GEOMETRY')
     ledger = capture.reconstruct(observed)
-    capture.require(not ledger['issues'] and len(ledger['flows']) == 1 and
+    if ledger['issues']:
+        first = ledger['entries'][ledger['issues'][0]]['issue']
+        raise capture.Hold(f'SELECTED_CAPTURE_CANONICAL_MEMBERSHIP: {len(ledger["issues"])} '
+                           f'decode issues; first {first["category"]}/{first["reason"]}')
+    capture.require(len(ledger['flows']) == 1 and
                     ledger['flows'][0]['members'] == list(range(len(occurrences))) and
                     not any(e['qualifiers'] for e in ledger['entries']), 'SELECTED_CAPTURE_CANONICAL_MEMBERSHIP')
-    capture.compare_frozen(observed, ledger)
+    capture.compare_frozen(observed, ledger, scratch_dir=str(scratch))
     byte_auditor.audit_ledger(json.loads(json.dumps(ledger)))
     return CleanCapture(raw, observed, ledger, tuple(occurrences))
 

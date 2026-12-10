@@ -14,5 +14,8 @@ def forward_model(model: nn.Module, x: torch.Tensor, valid_mask: Any = None) -> 
     if "valid_mask" in inspect.signature(model.forward).parameters:
         if valid_mask is None:
             raise ValueError("Sequence-model training/inference requires a valid_mask")
-        return model(x, valid_mask=torch.as_tensor(valid_mask, dtype=torch.bool, device=x.device))
+        raw = torch.as_tensor(valid_mask, device=x.device)
+        if raw.dtype != torch.bool and not bool(((raw == 0) | (raw == 1)).all()):
+            raise ValueError("valid_mask must be Boolean or exact binary values")
+        return model(x, valid_mask=raw.to(torch.bool))
     return model(x)

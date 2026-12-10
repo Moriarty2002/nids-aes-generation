@@ -98,27 +98,25 @@ def _write_summary(output_dir: Path, seed_rows: list[dict[str, Any]], baseline_r
 
 
 def _action(cfg: DictConfig) -> None:
-    require_action_release(cfg.dataset.get("name"), str(cfg.action))
+    require_action_release(cfg.dataset.get("name"), str(cfg.action),
+                           (cfg.dataset.get("params") or {}).get("fields") or ())
     discover_all()
     apply_budget(cfg)
     action = str(cfg.action)
     gpu = str(cfg.gpu)
     resolve_device(gpu)
     seeds = validated_worker_seeds(list(cfg.get('seeds', [1, 2, 3, 4, 5])))
-    
-    if action == "preprocess":
-        seeds = seeds[:1]
 
     # One versioned scientific experiment spans independently timed commands.
     # Only the initial target/surrogate training action may create an experiment.
     requested_experiment = cfg.get('experiment_dir')
     if requested_experiment is None:
-        if action not in {'train_nids', 'preprocess'}:
+        if action != 'train_nids':
             raise ValueError('Select an existing experiment_dir for this action; no latest-run fallback')
         experiment_dir = create_experiment_dir(Path.cwd() / 'runs')
     else:
         experiment_dir = Path(str(requested_experiment)).expanduser().resolve()
-    store = ExperimentStore(experiment_dir, dataset=str(cfg.dataset.name), create=(action in {'train_nids', 'preprocess'}))
+    store = ExperimentStore(experiment_dir, dataset=str(cfg.dataset.name), create=(action == 'train_nids'))
     cfg.experiment_dir = str(store.root)
     execution_id = f'{action}_{cfg.model.name}_{cfg.attack.name}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}'
     output_dir = store.root / 'executions' / execution_id
@@ -133,7 +131,6 @@ def _action(cfg: DictConfig) -> None:
         "calibrate_detector": "workflow.calibrate_detector:calibrate_detector_seed",
         "evaluate_distribution_stress": "workflow.distribution_stress:distribution_stress_seed",
         "evaluate_attack": "workflow.evaluate:evaluate_attack_seed",
-        "preprocess": "workflow.train:preprocess_seed",
     }.get(action)
     
     if target is None:
@@ -200,7 +197,7 @@ def _action(cfg: DictConfig) -> None:
 
     try:
         # No hypothesis test on scalar seed numbers without a verified matching
-        # population, checkpoint, threat, preprocessing, and comparable budget.
+        # population, checkpoint, threat, representation, and comparable budget.
         _write_summary(output_dir, seed_rows)
 
         # Extract true class names from the first seed's checkpoint

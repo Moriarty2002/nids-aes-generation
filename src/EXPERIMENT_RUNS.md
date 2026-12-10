@@ -58,7 +58,7 @@ must still be available and hash-identical.
 
 ## Command sequence
 
-The initial training or standalone preprocessing command may use `experiment_dir=null` to create a unique
+The initial training command may use `experiment_dir=null` to create a unique
 experiment under `runs/`. Its terminal JSON prints the selected directory.
 All later commands must specify **exactly** that directory. Alternatively,
 provide an unused explicit `experiment_dir` from the beginning:
@@ -104,8 +104,7 @@ migration of artifacts and provenance into a new manifest requires a separate
 validated import tool. Never copy a file into a new experiment and claim it is
 registered or scientifically comparable without verifying its original state.
 
-The problem-space `sota_extractor`/raw-PCAP certification is outside this
-change and remains **deferred**.
+The placeholder raw-capture extractors have been retired. Ordinary problem-space evaluation remains **held**; registered canonical clean inspection and independent offline evidence review are model-free.
 
 A partially failed matrix may leave successfully committed, immutable seed
 artifacts. Do not rerun the entire training matrix over those paths: run only

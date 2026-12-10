@@ -17,15 +17,16 @@ import numpy as np
 import sklearn
 
 from ciciomt_evidence.frozen import frozen
+from ciciomt_evidence import capture
 from ciciomt_evidence.clean_input import selected_capture, prepare_clean_representation
 from ciciomt_evidence.source_view import CanonicalWindow
-from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
 from core.provenance import (create_split_manifest, load_split_manifest, manifest_hash,
                              split_indices, validate_research_split_manifest)
 from .base import NormalizationStats
-from .pcap_collection import Collection, Record, checked_path, pinned, read_json, require, sha
+from .pcap_collection import (Collection, Record, checked_path, header_parser,
+                              pinned, read_json, require, sha)
 
 REGISTRATION_PATH = Path(__file__).with_name('ciciomt2024_registration.json')
 PARTITIONS = ('train', 'validation', 'test')
@@ -142,6 +143,12 @@ class RegisteredData:
         receipt = dict(version=1, seed=self.seed, dataset_manifest_sha256=self.pins['dataset_manifest_sha256'],
                        parquet_sha256=self.pins['parquet_sha256'], sklearn_version=sklearn.__version__,
                        numpy_version=np.__version__, layouts={})
+        # Recheck at the write boundary, not just during registration. Existing
+        # directories/files (including hardlinks) are never opened for writing.
+        require(self.artifact_dir.resolve() == self.artifact_dir and
+                not self.artifact_dir.is_relative_to(self.root) and
+                not self.root.is_relative_to(self.artifact_dir),
+                'split artifacts must be outside immutable collection')
         self.artifact_dir.mkdir(parents=True, exist_ok=False)
         for name, split in ((layout, manifest), (counterpart, other)):
             folder = self.artifact_dir / name
@@ -354,8 +361,23 @@ class SelectedFlow:
 
     def _decoded(self):
         key = None
+        headers = {}
         for position, record in enumerate(self.iter_records()):
+            _, _, offset, timestamp, header, record_header, frame = record
+            if header not in headers:
+                observed = capture.parse(header, 'registered-clean-header', 'source')
+                headers[header] = observed, header_parser(header)
+            observed, parser = headers[header]
+            seconds, fraction, caplen, origlen = parser.unpack(record_header)
+            raw = capture.Record(position, seconds, fraction, observed.resolution,
+                                 caplen, origlen, frame, offset)
+            require(caplen == origlen == len(frame) and caplen <= observed.snaplen,
+                    'clean capture truncation or geometry')
+            require(raw.canonical_us == raw.exact_us == timestamp, 'clean capture clock precision')
             packet = frozen.decode_frame(frozen.Frame(record[3], position, record[-1]))
+            if isinstance(packet, frozen.Issue):
+                raise ValueError(f'HOLD: curated flow wire domain at position {position}: '
+                                 f'{packet.category}/{packet.reason}')
             require(isinstance(packet, frozen.Packet), 'curated flow wire domain')
             if key is None:
                 key = packet.bidirectional_key
@@ -379,14 +401,13 @@ class SelectedFlow:
         row = next(rows, None)
         require(row is not None and next(rows, None) is None, 'natural flow membership')
         window = frozen.to_model_window(row, pad_values=CICIOMT2024_PAD_VALUES)
-        require(clean_reference_digest(window.physical, window.occupied) == expected and
-                np.array_equal(window.occupied, dataset.valid_mask[self.row]),
-                'clean physical64/occupancy parity')
         stats = dataset.registered_normalization()
-        normalized = encode_normalized32(window.physical[None], CICIOMT2024_FIELDS, stats.mean, stats.std)[0]
-        for array in (window.physical, normalized, window.occupied, window.applicable):
-            array.setflags(write=False)
-        return CanonicalWindow(window.physical, normalized, window.occupied, window.applicable)
+        reference = CanonicalWindow(window.physical, window.occupied, window.applicable,
+                                    mean=stats.mean, std=stats.std)
+        require(clean_reference_digest(reference.physical, reference.occupied) == expected and
+                np.array_equal(reference.occupied, dataset.valid_mask[self.row]),
+                'clean physical64/occupancy parity')
+        return reference
 
     def normalization_binding(self):
         dataset = self.source.dataset()
@@ -400,11 +421,11 @@ class SelectedFlow:
         return raw, dict(binding, sample_id=self.sample_id, group_id=self.group_id,
                          partition=partitions[0])
 
-    def clean_input(self, method, *, endpoint):
+    def clean_input(self, method, *, endpoint, scratch_dir=None):
         """Prepare a bounded clean representation for inspection, not generation."""
         window = self.canonical_window()
         _, binding = self.normalization_binding()
-        prepared = prepare_clean_representation(selected_capture(self), method, endpoint)
+        prepared = prepare_clean_representation(selected_capture(self, scratch_dir=scratch_dir), method, endpoint)
         return replace(prepared, evidence=dict(prepared.evidence, registered_source=binding,
                                                clean_window=window.receipt()))
 

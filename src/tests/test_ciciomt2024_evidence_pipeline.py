@@ -286,7 +286,8 @@ def test_evaluator_hold_before_any_access():
     for action in ('evaluate_attack','evaluate_distribution_stress','calibrate_detector','train_attack'):
         with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
             require_action_release('CICIoMT2024',action)
-    require_action_release('ciciomt2024','preprocess')
+    with pytest.raises(ConfigurationError, match='REGISTERED_PHYSICAL_PREPROCESSING_HOLD'):
+        require_action_release('ciciomt2024','preprocess')
 
 
 @pytest.mark.parametrize('module,func',[('workflow.evaluate','evaluate_attack_seed'),
@@ -321,8 +322,8 @@ def test_independent_byte_oracle_detects_rehashed_ledger(monkeypatch):
     # Corrupt the ledger after its frozen parity check: the separate stdlib
     # decoder must still refuse it, even though the artifact hash is unchanged.
     original = pipeline.capture.compare_frozen
-    def changed(cap, ledger):
-        result = original(cap, ledger)
+    def changed(cap, ledger, *, scratch_dir):
+        result = original(cap, ledger, scratch_dir=scratch_dir)
         if cap.role == 'candidate':
             ledger['flows'][0]['physical'][0][0] += 1
         return result

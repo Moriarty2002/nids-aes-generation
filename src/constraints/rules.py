@@ -195,6 +195,11 @@ class RuleSet:
 
     @classmethod
     def default(cls) -> "RuleSet":
+        """Operational constraint profile, not a CICIoMT clean protocol validator.
+
+        No applicability evidence is accepted here. Registered CICIoMT reference
+        windows use core.packet_schema.validate_clean_window instead.
+        """
         return cls(
             rules=(
                 NonNegativeRule("packet_count"),
@@ -279,86 +284,3 @@ class RuleSet:
             violations.append(RuleViolation(checked.rule, affected_samples, checked.message))
             invalid_samples[affected_samples] = True
         return ~invalid_samples, violations
-
-
-def validate_tcp_flag_sequence(flag_sequence: Sequence[Mapping[str, bool | int]]) -> tuple[bool, str | None]:
-    """Conservative TCP sequence validation for raw packet streams."""
-    terminated = False
-    for position, packet in enumerate(flag_sequence):
-        try:
-            syn = bool(int(packet.get("syn", 0)))
-            ack = bool(int(packet.get("ack", 0)))
-            fin = bool(int(packet.get("fin", 0)))
-            rst = bool(int(packet.get("rst", 0)))
-        except (TypeError, ValueError):
-            return False, f"non-integral TCP flag at position {position}"
-        if syn and fin:
-            return False, f"SYN+FIN at position {position}"
-        if syn and rst:
-            return False, f"SYN+RST at position {position}"
-        if terminated and syn:
-            return False, f"SYN after termination at position {position}"
-        if rst or fin:
-            terminated = True
-    return True, None
-
-
-def validate_clean_packet_source(
-    physical: np.ndarray,
-    feature_names: Sequence[str],
-    valid_mask: np.ndarray,
-    padding_values: Mapping[str, float],
-    sample_ids: Sequence[str],
-    *,
-    batch_size: int = 256,
-) -> None:
-    """Fail closed on invalid original float64 packets before any model fitting.
-
-    Applies the *same* fixed wire-domain rules as the independent adversarial
-    gatekeeper. No learned statistics, normalized values, or test-informed
-    repairs are used. Bounded slices avoid another full-corpus float64 buffer.
-    """
-    source = np.asarray(physical)
-    mask = np.asarray(valid_mask)
-    if source.dtype != np.float64 or source.ndim != 3:
-        raise TypeError("Clean packet validation requires physical float64 (N,T,F)")
-    n, t, f = source.shape
-    if mask.dtype != np.bool_ or mask.shape != (n, t) or len(feature_names) != f:
-        raise ValueError("Clean packet validity mask/schema does not match physical data")
-    if len(sample_ids) != n or batch_size < 1:
-        raise ValueError("Clean packet sample IDs/batch size do not match source")
-    names = tuple(str(name) for name in feature_names)
-    if len(set(names)) != len(names):
-        raise ValueError("Clean physical feature names must be unique")
-    expected = np.arange(t)[None, :] < mask.sum(axis=1)[:, None]
-    nonprefix = np.flatnonzero(np.any(mask != expected, axis=1))
-    if len(nonprefix):
-        raise ValueError(f"Invalid clean packet occupancy at sample {sample_ids[int(nonprefix[0])]!r}")
-    if not all(name in padding_values for name in names):
-        raise ValueError("Clean physical schema lacks canonical padding sentinels")
-    canonical = np.array([padding_values[name] for name in names], dtype=np.float64)
-    if not np.isfinite(canonical).all():
-        raise ValueError("Clean physical padding values must be finite")
-    rule_set = RuleSet.default()
-    for start in range(0, n, batch_size):
-        stop = min(start + batch_size, n)
-        chunk, occupancy = source[start:stop], mask[start:stop]
-        if not np.isfinite(chunk).all():
-            raise ValueError(f"Non-finite clean physical packet at sample {sample_ids[start]!r}")
-        accepted, violations = rule_set.evaluate(chunk, names, valid_mask=occupancy)
-        if not accepted.all():
-            bad = int(np.flatnonzero(~accepted)[0])
-            violated = ', '.join(sorted({v.rule for v in violations if bad in v.indices}))
-            raise ValueError(
-                f"Invalid clean physical packet at sample {sample_ids[start + bad]!r}: {violated}"
-            )
-        # Exact IEEE-754 padding bytes: do not discard a signed-zero change.
-        for feature_index, sentinel in enumerate(canonical):
-            column = chunk[:, :, feature_index]
-            wrong = (~occupancy) & (column.view(np.uint64) != sentinel.view(np.uint64))
-            if np.any(wrong):
-                bad = int(np.flatnonzero(np.any(wrong, axis=1))[0])
-                raise ValueError(
-                    f"Noncanonical clean padding at sample {sample_ids[start + bad]!r}, "
-                    f"feature {names[feature_index]!r}"
-                )

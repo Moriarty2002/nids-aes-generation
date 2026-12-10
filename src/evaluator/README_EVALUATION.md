@@ -51,7 +51,7 @@ Final evaluation MUST load the target checkpoint's split manifest and select onl
 
 In the default `strict_constraints: true` mode, invalid adversarial candidates receive neither target inference nor adversarial detector scoring. Primary `asr` is **feasible evasion successes divided by every eligible initially-correct non-target attempt**, including rejected attempts as failures. `asr_conditional_on_feasibility` has a different denominator and is undefined when none are feasible. In diagnostic non-strict mode, `asr_unconstrained_diagnostic` is reported separately; it is not a physically realizable ASR. Detector AUROC is a matched clean/feasible-adversarial comparison.
 
-Transfer attack generation can bind only an independently fitted surrogate. Model-independent generation binds no model. White-box target access is not enabled in this protocol. A problem-space mutator must provide per-flow intrinsic feasibility; for mapping-v1 packet flows, the engine additionally checks victim-owned packet integrity and relative order independent of the attack. Other raw-traffic formats need their own independent ownership verifier.
+Transfer attack generation can bind only an independently fitted surrogate. Model-independent generation binds no model. White-box target access is not enabled in this protocol. Ordinary problem-space generation and scoring are held before model access. The retired placeholder extractor route is absent. Independent model-free evidence review retains occurrence/context, authorization and numerical checks; a native mutator's intrinsic claim does not establish physical acceptance.
 
 
 ## 6. Independent final hard budget and canonical occupancy admission
@@ -176,8 +176,7 @@ an accepted-only subset is expected and is not itself a split failure.
 
 The real CICIoMT2024 `FEAT_PAD` conventions, capture grouping, Hydra/Parquet
 runtime and research-budget attack fidelity still require independent
-validation against genuine source records. The problem-space preprocessor
-remains excluded from this remediation.
+validation against genuine source records. The historical placeholder preprocessing route has been retired; the canonical clean/reference and independent offline evidence interfaces remain model-free.
 
 ## Research-integrity update: inferential statistics and diagnostic strictness
 
@@ -435,9 +434,8 @@ completed **training optimizer minibatches**, **validation minibatches**,
 **clean inference flows** and **fully generated, independently gated and
 permissibly scored evaluation flows**. The stage counters reset on phase
 changes; they do *not* estimate end-to-end runtime. Dataset loading, sklearn
-`.fit()`, detector fitting, model/checkpoint publication, offline generator
-training without a universal callback, and deferred raw-PCAP preprocessing
-have **unknown totals**. Their display is elapsed stage activity, with no
+`.fit()`, detector fitting, model/checkpoint publication, and offline generator
+training without a universal callback have **unknown totals**. Their display is elapsed stage activity, with no
 made-up percent. Early stopping ends training with its actual completed epoch.
 Status write/read errors may suppress only the UI, never invalidate a scientific
 execution. The parent names the failed seed and corresponding log path.
@@ -559,6 +557,8 @@ NP01–NP06 checker verifies both source representation and selected candidate;
 legacy benchmark compatibility remains a separate decision.
 
 Both static entry points require a `registered_sources` mapping from planned attempt IDs to selected flow descriptors. The registered flow resolves the committed training-only statistics, verifies the full selected slice and clean window, and binds original occurrences to independently designated fixture context. A registered configuration validation failure holds only that attempt and retains its reason; all planned records remain in the ledger. Registered clean/no-op verification is bounded; changed prospective candidates remain held. Low-level fabricated capture controls use explicit test-only statistics pins, not previous checkpoint statistics.
+
+Both entry points accept an optional `scratch_dir`. The existing external scratch check is shared with selected clean capture preparation, checks every registered root in the batch and the configured `CICIOMT2024_ROOT` (if present), and passes the resolved directory to selected, independent source and independent no-op comparisons. Invalid scratch retains HOLD attempt rows without sorter writes. The default is an existing absolute `TMPDIR` or `/tmp`, not an implicit `tempfile` location. Source and no-op representation helpers apply common clean-window consistency before forward32; independent byte and numerical evidence requirements remain unchanged. The generic operational gatekeeper and clipping are still not registered clean-reference validators.
 
 These static entry points never invoke native generators or models. A positive
 `ELIGIBLE_BUT_UNSCORED` decision refers only to a controlled fixture. The ordinary

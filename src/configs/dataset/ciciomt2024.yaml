@@ -1,5 +1,8 @@
 name: ciciomt2024
 immutable_features: [DIR, FLG]
+# Active method/calibration operational bounds only, not clean/reference validity.
+# Occupied non-TCP WIN/FLG = -1 remain valid with independent applicability.
+# Production numerical compatibility remains HOLD; do not clip clean windows.
 clip_ranges:
   WIN: [0.0, 65535.0]
   TTL: [0.0, 255.0]

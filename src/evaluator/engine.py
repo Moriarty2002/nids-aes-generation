@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import torch
 
-from ciciomt_evidence.barrier import require_scoring_release
+from ciciomt_evidence.barrier import require_scoring_release, require_problem_space_review
 from data.ciciomt2024_source import RawSourceView
 from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
@@ -34,14 +34,12 @@ from core.dual_representation import (
     layout,
 )
 from core.normalization import FeatureNormalization
-from core.ownership import mapping_v1_packet_edit_opcodes, verify_mapping_v1_victim_packets
 from core.progress import ProgressCallback
 from core.provenance import frozen_model_state_sha256
 from core.query_meter import ModelQueryCounts, ModelQueryMeter
 from defenses.base import BaseDetector
 from models.base import ModelWrapper
 from models.wrapper import PyTorchModelWrapper
-from preprocessing.base import BasePreprocessor
 
 from .metrics import (
     PhysicalDistanceAccumulator,
@@ -217,7 +215,6 @@ class EvaluationEngine:
         gatekeeper: UniversalConstraintGatekeeper,
         *,
         attack_model: ModelWrapper | None = None,
-        preprocessor: BasePreprocessor | None = None,
         attack_normalization: FeatureNormalization | None = None,
         surrogate_input_shape: Sequence[int] | None = None,
         target_normalization: FeatureNormalization | None = None,
@@ -236,6 +233,7 @@ class EvaluationEngine:
         dataset_name: str | None = None,
     ) -> None:
         require_scoring_release(dataset_name=dataset_name)
+        require_problem_space_review(isinstance(attack, ProblemSpaceAttack))
         self.target_model = target_model
         # Enforce the benchmark-wide target-isolation policy even when the
         # engine is called directly, bypassing workflow configuration.
@@ -277,7 +275,6 @@ class EvaluationEngine:
         self.attack = attack.bind_model(attack_model) if attack_model is not None else attack
         self.surrogate_input_shape = tuple(int(dim) for dim in surrogate_input_shape) if surrogate_input_shape else None
         self.gatekeeper = gatekeeper
-        self.preprocessor = preprocessor
         self.attack_normalization = attack_normalization
         self.target_normalization = target_normalization
         self.class_labels = None if class_labels is None else tuple(int(value) for value in class_labels)
@@ -305,18 +302,18 @@ class EvaluationEngine:
         self.logger = logger
 
     @staticmethod
-    def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources):
+    def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources, scratch_dir=None):
         """Model-free evidence route; deliberately not an alternative scoring entry."""
         return review_attempts(planned, results, independent_registry,
-                               registered_sources=registered_sources)
+                               registered_sources=registered_sources, scratch_dir=scratch_dir)
 
     @staticmethod
     def review_ciciomt_result_batch(planned, attempt_ids, result, metadata_bundles,
-                                   independent_registry, *, registered_sources):
+                                   independent_registry, *, registered_sources, scratch_dir=None):
         """Review an already-observed native batch; never execute its producer."""
         observations = observe_result_batch(attempt_ids, result, metadata_bundles)
         return review_attempts(planned, observations, independent_registry,
-                               registered_sources=registered_sources)
+                               registered_sources=registered_sources, scratch_dir=scratch_dir)
 
     def run(
         self,
@@ -341,6 +338,7 @@ class EvaluationEngine:
         """
         require_scoring_release(dataset_name=('ciciomt2024' if isinstance(raw_traffic, RawSourceView) or isinstance(attack_input, RawSourceView) else None),
                                 feature_names=feature_names)
+        require_problem_space_review(raw_traffic is not None or isinstance(self.attack, ProblemSpaceAttack))
         y_np = _as_numpy(y).astype(np.int64, copy=False)
         mode_contract = validate_attack(self.attack)
         x_target = x
@@ -382,15 +380,13 @@ class EvaluationEngine:
                     "array or np.memmap with exactly the target batch shape"
                 )
         if attack_input_is_target_normalized:
-            if isinstance(self.attack, ProblemSpaceAttack):
-                raise ValueError("On-demand normalization conversion is only valid for feature-space attacks")
             if self.attack_normalization is None or self.target_normalization is None:
                 raise ValueError(
                     "On-demand target-to-attack normalization requires both normalization objects"
                 )
         
         effective_attack_kwargs = dict(attack_kwargs or {})
-        if self.attack_normalization is not None and not isinstance(self.attack, ProblemSpaceAttack):
+        if self.attack_normalization is not None:
             # Attack kwargs cannot override checkpoint-authorized surrogate normalization.
             for name, correct in (("normalization_mean", self.attack_normalization.mean),
                                   ("normalization_std", self.attack_normalization.std)):
@@ -496,12 +492,7 @@ class EvaluationEngine:
                 n_samples, baseline_latency_ms, baseline_throughput,
             )
 
-        if isinstance(self.attack, ProblemSpaceAttack):
-            target_input = raw_traffic if raw_traffic is not None else attack_input
-            if target_input is None:
-                raise ValueError("Problem-space evaluation requires raw_traffic or attack_input")
-        else:
-            target_input = x if attack_input is None else attack_input
+        target_input = x if attack_input is None else attack_input
 
         success_batches: list[np.ndarray] = []
         query_batches: list[np.ndarray] = []
@@ -519,8 +510,6 @@ class EvaluationEngine:
         baseline_score_batches: list[np.ndarray] = []
         query_score_batches: list[np.ndarray] = []
         violation_counts: Counter[str] = Counter()
-        verified_raw_edit_totals = np.zeros(3, dtype=np.int64)
-        verified_raw_edit_flow_count = 0
         first_feature_names: tuple[str, ...] | None = None
         first_feature_shape: tuple[int, ...] | None = None
         x_adv_target: np.ndarray | None = None
@@ -582,7 +571,6 @@ class EvaluationEngine:
                 )
             else:
                 # Existing normalized-float32 behavior remains unchanged.
-                # ProblemSpaceAttack continues through its existing separate path.
                 attack_batch_input = _slice_batch(
                     target_input,
                     start,
@@ -617,7 +605,7 @@ class EvaluationEngine:
             # in addition to the existing final float64 physical restoration.
             if batch_context.valid_mask_batch is not None:
                 _, expected_time_steps, _ = layout(
-                    x_batch if isinstance(self.attack, ProblemSpaceAttack) else attack_batch_input,
+                    attack_batch_input,
                     feature_names,
                 )
                 if tuple(batch_context.valid_mask_batch.shape) != (expected_batch_size, expected_time_steps):
@@ -636,7 +624,6 @@ class EvaluationEngine:
                 )
                 batch_kwargs["_discrete_diagnostic_logger"] = self.logger
                 batch_kwargs["_discrete_diagnostic_config"] = getattr(self, "discrete_diagnostics", None)
-            attack_batch_raw = attack_batch_input if isinstance(self.attack, ProblemSpaceAttack) else None
             # Surrogate-only scoped mask: all optimizer forward paths, including
             # direct attack.model.forward_differentiable(), see correct occupancy.
             mask_context = (
@@ -721,85 +708,20 @@ class EvaluationEngine:
                     raise ValueError("Attack queries must be nonnegative integers for every attempt")
                 query_batches.append(query_batch.astype(np.int64, copy=False))
 
-            x_adv_source: np.ndarray | None = None
-            processed: Any | None = None
-            # For raw packet attacks, only the generated packet occupancy is
-            # authoritative. The clean valid_mask is still passed to the attack
-            # above, but must never determine which generated packets are scored.
+            # No raw-to-classifier adapter exists; reject any unexpected raw output.
+            require_problem_space_review(batch_result.raw_adversarial is not None)
             gate_valid_mask_batch = batch_context.valid_mask_batch
-            if batch_result.raw_adversarial is not None:
-                if self.preprocessor is None:
-                    raise RuntimeError("Problem-space evaluation requires a preprocessor")
-                processed = self.preprocessor.transform(batch_result.raw_adversarial)
-                batch_feature_names = tuple(processed.feature_names)
-                # Physical packet features must be supplied by the extractor;
-                # decoding its normalized outputs would falsely claim authority.
-                raw_physical = getattr(processed, "physical_features", None)
-                if raw_physical is None:
-                    raise RuntimeError(
-                        "Problem-space preprocessor must export float64 physical_features "
-                        "before normalization for dual-authoritative evaluation"
-                    )
-                x_adv_physical = _as_physical_shape(
-                    raw_physical, batch_context.x_batch, batch_feature_names
-                )
-                # Packet insertion can populate previously padded positions.
-                # Reusing the clean mask would silently hide those packets from
-                # the independent physical constraint oracle. Mask provenance
-                # must come from re-extracting the generated raw traffic.
-                generated_valid_mask = getattr(processed, "valid_mask", None)
-                if generated_valid_mask is None:
-                    if batch_context.valid_mask_batch is not None and not bool(
-                        np.all(_as_numpy(batch_context.valid_mask_batch))
-                    ):
-                        raise RuntimeError(
-                            "Problem-space preprocessing must export processed.valid_mask "
-                            "when clean sequences contain padding; original padding "
-                            "cannot describe injected packet occupancy"
-                        )
-                    # A fully populated clean sequence has no padded slots to
-                    # recover. Without explicit output metadata, retain that
-                    # all-valid mask (or None for unmasked tabular traffic).
-                else:
-                    generated_valid_mask = _as_numpy(generated_valid_mask)
-                    _, generated_timesteps, _ = layout(x_adv_physical, batch_feature_names)
-                    expected_mask_shape = (expected_batch_size, generated_timesteps)
-                    if (generated_valid_mask.dtype != np.bool_
-                            or generated_valid_mask.shape != expected_mask_shape):
-                        raise ValueError(
-                            "processed.valid_mask must be a boolean array of shape "
-                            f"{expected_mask_shape}, got shape "
-                            f"{generated_valid_mask.shape} and dtype "
-                            f"{generated_valid_mask.dtype}"
-                        )
-                    gate_valid_mask_batch = generated_valid_mask
-                    if self.logger is not None:
-                        if batch_context.valid_mask_batch is not None:
-                            original_valid = _as_numpy(batch_context.valid_mask_batch).astype(bool, copy=False)
-                            self.logger.info(
-                                "evaluation.problem_space_occupancy batch=%d:%d "
-                                "injected_positions=%d removed_positions=%d",
-                                start, stop,
-                                int(np.count_nonzero(gate_valid_mask_batch & ~original_valid)),
-                                int(np.count_nonzero(original_valid & ~gate_valid_mask_batch)),
-                            )
-                        else:
-                            self.logger.info(
-                                "evaluation.problem_space_occupancy batch=%d:%d valid_packets=%d",
-                                start, stop, int(np.count_nonzero(gate_valid_mask_batch)),
-                            )
-            else:
-                if batch_result.adversarial is None or batch_result.authoritative_physical is None:
-                    raise RuntimeError("Feature attack must return BOTH dual representations")
-                batch_feature_names = tuple(batch_result.feature_names or feature_names)
-                x_adv_source = _as_numpy(batch_result.adversarial)
-                if x_adv_source.dtype != np.float32:
-                    raise TypeError("Attack model representation must be float32")
-                x_adv_physical = _as_physical_shape(
-                    batch_result.authoritative_physical, x_batch, batch_feature_names
-                )
-                if not x_adv_physical.flags.writeable or not x_adv_physical.flags.c_contiguous:
-                    x_adv_physical = np.array(x_adv_physical, dtype=np.float64, copy=True, order="C")
+            if batch_result.adversarial is None or batch_result.authoritative_physical is None:
+                raise RuntimeError("Feature attack must return BOTH dual representations")
+            batch_feature_names = tuple(batch_result.feature_names or feature_names)
+            x_adv_source = _as_numpy(batch_result.adversarial)
+            if x_adv_source.dtype != np.float32:
+                raise TypeError("Attack model representation must be float32")
+            x_adv_physical = _as_physical_shape(
+                batch_result.authoritative_physical, x_batch, batch_feature_names
+            )
+            if not x_adv_physical.flags.writeable or not x_adv_physical.flags.c_contiguous:
+                x_adv_physical = np.array(x_adv_physical, dtype=np.float64, copy=True, order="C")
 
             if tuple(batch_feature_names) != tuple(feature_names):
                 raise ValueError("Physical and target feature schemas differ")
@@ -811,13 +733,8 @@ class EvaluationEngine:
                     immutable_features=getattr(self.attack, "immutable_features", ()),
                     valid_mask=batch_context.valid_mask_batch,
                 )
-            elif isinstance(self.attack, ProblemSpaceAttack):
-                # A raw-traffic attack may legitimately inject into previously
-                # padded slots. The extracted physical packets are authoritative;
-                # applying the clean mask here would erase real attack output.
-                pass
             else:
-                raise TypeError("Evaluation attack must be feature-space or problem-space")
+                raise TypeError("Evaluation attack must be feature-space")
 
             if final_attack_budget is not None:
                 # This is the actual gate input, including evaluator restoration.
@@ -838,7 +755,7 @@ class EvaluationEngine:
                 else:
                     stage_counts.update(budget_stage_counts(*stages, final_failure))
 
-            # Both paths encode directly from the resulting float64 physical
+            # Encode directly from the resulting float64 physical
             # representation. The Gatekeeper independently checks this encoding.
             x_adv_batch = encode_normalized32(
                 x_adv_physical, batch_feature_names,
@@ -882,61 +799,23 @@ class EvaluationEngine:
             x_clean_batch = batch_context.x_batch
             y_batch = batch_context.y_batch
             baseline_batch = baseline_pred[start:stop]
-            # Raw packet mutations can insert/remove packets and shift all later
-            # positions. A row-wise comparison against the clean physical tensor
-            # therefore rejects valid raw traffic for the wrong reason. The
-            # problem-space oracle omits ONLY this unaligned differential rule;
-            # all independent physical constraints and byte-exact float32
-            # encoding verification are still enforced.
-            problem_space = isinstance(self.attack, ProblemSpaceAttack)
-            if problem_space:
-                # Without an alignment-aware independent validator, packet
-                # ownership must be enforced by the raw mutator itself. Require
-                # an explicit per-flow feasibility claim: silently interpreting
-                # an absent mask as "all feasible" invalidates realizability.
-                raw_intrinsic = batch_result.intrinsic_feasible_mask
-                if raw_intrinsic is None:
-                    raise RuntimeError(
-                        "Problem-space attack must provide intrinsic_feasible_mask "
-                        "from its packet-ownership/alignment validation; unaligned "
-                        "directional immutability cannot be checked by feature rows"
-                    )
+            raw_intrinsic = batch_result.intrinsic_feasible_mask
+            intrinsic = None
+            if raw_intrinsic is not None:
                 intrinsic = _as_numpy(raw_intrinsic)
                 if intrinsic.dtype != np.bool_ or intrinsic.shape != (expected_batch_size,):
                     raise ValueError(
-                        "Problem-space intrinsic_feasible_mask must be boolean "
-                        f"with shape {(expected_batch_size,)}, got "
-                        f"{intrinsic.dtype} and {intrinsic.shape}"
+                        "Feature-space intrinsic_feasible_mask must be boolean "
+                        f"with shape {(expected_batch_size,)}"
                     )
-                # For mapping-v1 inputs, independently verify victim packet
-                # identity/order at the raw level, not by shifted feature rows.
-                mapping_ownership = verify_mapping_v1_victim_packets(
-                    attack_batch_raw, batch_result.raw_adversarial
-                )
-                if mapping_ownership is not None:
-                    intrinsic = intrinsic & mapping_ownership
-                    violation_counts['problem_space_victim_ownership'] += int(
-                        np.count_nonzero(~mapping_ownership)
-                    )
-
-            else:
-                raw_intrinsic = batch_result.intrinsic_feasible_mask
-                intrinsic = None
-                if raw_intrinsic is not None:
-                    intrinsic = _as_numpy(raw_intrinsic)
-                    if intrinsic.dtype != np.bool_ or intrinsic.shape != (expected_batch_size,):
-                        raise ValueError(
-                            "Feature-space intrinsic_feasible_mask must be boolean "
-                            f"with shape {(expected_batch_size,)}"
-                        )
 
             gate = self.gatekeeper.validate(
                 x_adv_batch,
                 first_feature_names,
                 authoritative_physical=x_adv_physical,
-                original_physical=None if problem_space else batch_context.clean_physical_batch,
+                original_physical=batch_context.clean_physical_batch,
                 valid_mask=gate_valid_mask_batch,
-                is_problem_space=problem_space,
+                is_problem_space=False,
                 attack_budget=final_attack_budget,
                 budget_normalization_mean=batch_kwargs.get("normalization_mean"),
                 budget_normalization_std=batch_kwargs.get("normalization_std"),
@@ -948,10 +827,7 @@ class EvaluationEngine:
                 accepted_batch &= intrinsic
                 n_intrinsic_violations = int(np.count_nonzero(~intrinsic))
                 if n_intrinsic_violations:
-                    violation_counts[
-                        "problem_space_intrinsic_feasibility" if problem_space
-                        else "feature_space_intrinsic_feasibility"
-                    ] += n_intrinsic_violations
+                    violation_counts["feature_space_intrinsic_feasibility"] += n_intrinsic_violations
             if len(accepted_batch) != expected_batch_size:
                 raise RuntimeError(
                     "Gatekeeper accepted mask length does not match the generated batch: "
@@ -962,13 +838,6 @@ class EvaluationEngine:
                 perturbation_batches.append(normalized_perturbations(
                     x_adv_physical, batch_context.clean_physical_batch, first_feature_names,
                     batch_kwargs.get('normalization_mean'), batch_kwargs.get('normalization_std')))
-            if problem_space and mapping_ownership is not None:
-                raw_edits = mapping_v1_packet_edit_opcodes(attack_batch_raw, batch_result.raw_adversarial)
-                if raw_edits is not None:
-                    # Only independently verified, gatekeeper-accepted flows
-                    # contribute to feasible mapping-v1 opcode counts.
-                    verified_raw_edit_totals += raw_edits[accepted_batch].sum(axis=0)
-                    verified_raw_edit_flow_count += int(accepted_batch.sum())
             for violation in gate.violations:
                 rule = str(getattr(violation, "rule", "unknown"))
                 indices = getattr(violation, "indices", ())
@@ -1037,12 +906,10 @@ class EvaluationEngine:
                     successful=batch_success,
                 )
 
-            del batch_result, x_adv_batch, x_adv_physical, batch_context, attack_batch_raw
+            del batch_result, x_adv_batch, x_adv_physical, batch_context
             del x_clean_batch, y_batch, baseline_batch
             if x_adv_source is not None:
                 del x_adv_source
-            if processed is not None:
-                del processed
             # Only count fully generated, independently gated, permissibly scored batches.
             if progress is not None:
                 progress('generate_and_gate', completed=stop, total=n_samples, unit='flows')
@@ -1163,16 +1030,7 @@ class EvaluationEngine:
             metrics.update(distance_accumulator.summary())
             metrics["distance_domain_physical_aligned"] = 1.0
         else:
-            # Variable-length raw topology is not aligned edit cost. Do not
-            # silently label normalized coordinate distances as physical edits.
             metrics["distance_domain_physical_aligned"] = 0.0
-            if verified_raw_edit_flow_count:
-                metrics['raw_mapping_v1_verified_accepted_flow_count'] = float(verified_raw_edit_flow_count)
-                for name, value in zip(('inserted', 'deleted', 'replaced'), verified_raw_edit_totals):
-                    metrics[f'raw_mapping_v1_sequence_opcode_{name}_packet_count'] = float(value)
-                    metrics[f'raw_mapping_v1_sequence_opcode_{name}_per_accepted_flow'] = float(value/verified_raw_edit_flow_count)
-            else:
-                metrics['raw_mapping_v1_verified_accepted_flow_count'] = 0.0
             for key in ("mean_l0", "mean_l2", "mean_linf"):
                 metrics[key] = float("nan")
 

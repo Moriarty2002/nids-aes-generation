@@ -20,7 +20,7 @@ from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
 from core.progress import ProgressCallback
 from core.provenance import create_split_manifest, validate_research_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
-from core.registry import ATTACKS, DETECTORS, PREPROCESSORS
+from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
 from defenses.empirical_at import _make_endpoint_perturbation_mask_fn, _run_empirical_at, _validated_packet_mask
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
@@ -447,43 +447,6 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     result["defense_mode_empirical_at"] = float(defense_mode == "empirical_at")
     return result
 
-
-
-def preprocess_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
-                    logger: logging.Logger | None = None,
-                    progress: ProgressCallback | None = None) -> Mapping[str, float]:
-    cfg = _cfg(config)
-    configure_process_device(gpu)
-    if progress is not None:
-        progress('preprocess_active')  # Deferred plugin internals are not metered.
-    processor_cfg = dict(cfg["preprocessing"])
-    processor_cls = PREPROCESSORS.get(str(processor_cfg["name"]))
-    processor = processor_cls(**dict(processor_cfg.get("params", {})))
-    if logger:
-        logger.info(
-            "preprocess.start seed=%d processor=%s input=%s output=%s params=%s",
-            seed, processor_cfg["name"], processor_cfg["input"], processor_cfg["output"],
-            processor_cfg.get("params", {}),
-        )
-    result = processor.transform(processor_cfg["input"], fit=True)
-    output = Path(str(processor_cfg["output"]))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        output,
-        features=result.features,
-        feature_names=np.asarray(result.feature_names),
-        metadata=json.dumps(result.metadata),
-    )
-    _save_json(output.with_suffix(output.suffix + ".json"), processor.state_dict() if hasattr(processor, "state_dict") else {})
-    if logger:
-        logger.info(
-            "preprocess.done seed=%d rows=%d features=%d output=%s",
-            seed, len(result.features), result.features.shape[-1] if result.features.ndim >= 2 else 0, output,
-        )
-    return {
-        "rows": float(len(result.features)),
-        "features": float(result.features.shape[-1] if result.features.ndim >= 2 else 0),
-    }
 
 
 def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,

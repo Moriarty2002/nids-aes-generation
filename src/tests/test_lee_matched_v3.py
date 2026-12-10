@@ -12,6 +12,7 @@ import torch
 from test_training_defense_fidelity import lee_fixture, calibrate_lee
 
 from core.exceptions import ConfigurationError
+from core.packet_schema import validate_clean_window
 from core.provenance import _digest_strings, _file_sha256
 from defenses.lee_contract import POLICIES, PREDICATES, array_digest, digest, summarize
 
@@ -53,8 +54,11 @@ def registered_pairs(tmp_path, monkeypatch, request):
     # the owner-disabled dataset initializer is not the fixture's authority.
     ds = SequenceParquetDataset(path,fields=NAMES,label_column='LABEL',benign_string='benign',flatten=True)
     raw, labels = ds.raw_arrays()
-    from constraints.rules import validate_clean_packet_source
-    validate_clean_packet_source(raw.reshape(count,20,6),NAMES,ds.valid_mask,ds.pad_values,ds.sample_ids)
+    # This synthetic fixture explicitly declares TCP/IPv4 rows, independently
+    # of their feature values. It is not a decoded protocol authority.
+    for window, occupied in zip(raw.reshape(count,20,6), ds.valid_mask):
+        applicable = np.broadcast_to(occupied[:, None], window.shape).copy()
+        validate_clean_window(window, occupied, applicable)
     experiment = tmp_path/'experiment'
     configs = {}
     for name, model_seed in [('jmila_surrogate',11), ('mlp',7)]:

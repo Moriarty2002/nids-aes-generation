@@ -10,6 +10,7 @@ import pytest
 
 from attacks.base import AttackResult, ProblemSpaceAttack
 from constraints.gatekeeper import UniversalConstraintGatekeeper
+from core.exceptions import ConfigurationError
 from core.dual_representation import encode_normalized32
 from data.ciciomt2024 import SequenceParquetDataset
 from evaluator.engine import EvaluationEngine
@@ -79,61 +80,22 @@ def test_numeric_strings_exact_binary_and_multiclass(monkeypatch,tmp_path):
     assert multi.class_mapping == {'0':0,'2':1,'5':2}
 
 
-class _MappingMutator(ProblemSpaceAttack):
+class _ForbiddenRawAttack(ProblemSpaceAttack):
     def generate_raw(self, traffic, y, **kwargs):
-        generated=[]
-        feas=[]
-        for i, flow in enumerate(traffic):
-            mutated=[dict(packet) for packet in flow]
-            insertion=dict(mutated[0],timestamp=.3,seq=999,payload=b'inserted')
-            mutated.insert(1, insertion)
-            if i == 1:  # Independent victim-identity rejection.
-                mutated[-1]['payload'] = b'victim-tampered'
-            generated.append(mutated)
-            feas.append(i != 2) # Explicit intrinsic rejection.
-        return AttackResult(adversarial=None,raw_adversarial=generated,
-                            intrinsic_feasible_mask=np.asarray(feas,dtype=bool),
-                            queries=np.zeros(len(y), dtype=np.int64))
+        raise AssertionError('No native execution allowed')
 
 
-class _MappingPreprocessor:
-    def transform(self, flows):
-        physical=np.tile(np.array([0.,0.,-1.,-1.,-1.,0.],dtype=np.float64),(len(flows),20,1))
-        mask=np.zeros((len(flows),20),dtype=np.bool_)
-        for i, flow in enumerate(flows):
-            for j, packet in enumerate(flow[:20]):
-                physical[i,j] = [100.,1e-220,float(packet['direction']),2048.,2.,64.]
-                mask[i,j]=True
-        return SimpleNamespace(physical_features=physical,valid_mask=mask,feature_names=NAMES)
-
-
-class _MappingTarget:
-    def __init__(self):self.calls=[]
-    def predict(self, data):
-        self.calls.append(len(data))
-        return (np.ones(len(data),dtype=np.int64) if len(self.calls)==1
-                else np.zeros(len(data),dtype=np.int64))
-
-
-def test_engine_mapping_v1_opcode_acceptance_and_injected_occupancy():
-    attacker={'direction':0,'timestamp':.1,'payload':b'a','seq':1,'ack':1,'flags':'A'}
-    victim={'direction':1,'timestamp':.5,'payload':b'v','seq':2,'ack':1,'flags':'A'}
-    raw=[[dict(attacker),dict(victim)] for _ in range(3)]
-    extractor=_MappingPreprocessor()
-    clean=extractor.transform(raw)
-    target=_MappingTarget()
-    output=EvaluationEngine(target, _MappingMutator(), UniversalConstraintGatekeeper(),
-             preprocessor=extractor, batch_size=3, class_labels=[0,1],
-             strict_constraints=True).run(
-        encode_normalized32(clean.physical_features,NAMES,None,None),
-        np.ones(3,dtype=np.int64),feature_names=NAMES,
-        clean_physical=clean.physical_features,raw_traffic=raw,valid_mask=clean.valid_mask)
-    assert output.accepted_mask.tolist()==[True,False,False]
-    assert output.scored_mask.tolist()==[True,False,False]
-    assert target.calls==[3,1]
-    assert output.metrics['raw_mapping_v1_sequence_opcode_inserted_packet_count']==1
-    assert output.metrics['raw_mapping_v1_verified_accepted_flow_count']==1
-    assert output.metrics['asr']==pytest.approx(1/3)
+def test_engine_denies_raw_evaluation_before_model_or_native_access():
+    class Forbidden:
+        def __getattr__(self, name):
+            raise AssertionError('Unexpected access: ' + name)
+    attack = _ForbiddenRawAttack()
+    with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+        EvaluationEngine(Forbidden(), attack, Forbidden())
+    # Also cover a direct run that bypasses construction, without accessing data.
+    engine = object.__new__(EvaluationEngine)
+    with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+        engine.run(Forbidden(), Forbidden(), feature_names=('other',), raw_traffic=Forbidden())
 
 
 def test_cnn_training_running_moments_exclude_padding():

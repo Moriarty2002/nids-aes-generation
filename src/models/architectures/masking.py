@@ -10,7 +10,10 @@ def prefix_valid_mask(x: torch.Tensor, valid_mask: torch.Tensor | None) -> tuple
     if valid_mask is None:
         valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
     else:
-        valid = torch.as_tensor(valid_mask, dtype=torch.bool, device=x.device)
+        raw = torch.as_tensor(valid_mask, device=x.device)
+        if raw.dtype != torch.bool and not bool(((raw == 0) | (raw == 1)).all()):
+            raise ValueError("valid_mask must be Boolean or exact binary values")
+        valid = raw.to(torch.bool)
         if tuple(valid.shape) != tuple(x.shape[:2]):
             raise ValueError(f"valid_mask shape {tuple(valid.shape)} != {tuple(x.shape[:2])}")
     lengths = valid.long().sum(dim=1)

@@ -10,8 +10,8 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 
-from ciciomt_evidence.barrier import require_config_release, require_scoring_release
-from data.ciciomt2024_source import RawSourceView
+from ciciomt_evidence.barrier import (require_config_release, require_scoring_release,
+                                     require_problem_space_review)
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
 from attacks.budget_mode import attack_receipt, validate_configuration
 from attacks.provenance import generator_artifact_provenance
@@ -28,7 +28,7 @@ from core.provenance import (
     split_indices,
     validate_research_split_manifest,
 )
-from core.registry import ATTACKS, DETECTORS, PREPROCESSORS
+from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
 from defenses.lee_contract import validate_config
 from evaluator.engine import EvaluationEngine
@@ -57,6 +57,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     cfg = _cfg(config)
     require_config_release(cfg)
     capability = validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
+    require_problem_space_review(issubclass(ATTACKS.get(cfg["attack"]["name"]), ProblemSpaceAttack))
     finalizer_revision = (source_revision_sha256()
         if capability['physical_finalizer']['effective'] == 'hard_linf_budget_aware' else None)
     if (cfg.get('detector') or {}).get('name') == 'mahalanobis_multilayer_val_calibrated':
@@ -179,12 +180,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # Drop the dataset plugin's canonical/raw cache before loading
     # the surrogate or starting the attack. Sequence datasets implement this
     # release hook; other dataset plugins may simply be garbage-collected here.
-    selected_raw = None
-    dataset_raw = getattr(dataset, "raw_traffic", None)
-    if isinstance(dataset_raw, RawSourceView) and issubclass(ATTACKS.get(cfg['attack']['name']), ProblemSpaceAttack):
-        selected_raw = dataset_raw.select(sample_indices).bind_reference(
-            clean_physical, dataset.valid_mask[sample_indices],
-            tuple(dataset.sample_ids[i] for i in sample_indices))
     release_raw_features = getattr(dataset, "release_raw_features", None)
     if callable(release_raw_features):
         release_raw_features()
@@ -478,33 +473,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             type(attack_model).__name__, issubclass(attack_cls, ProblemSpaceAttack),
         )
 
-    preprocessor = None
-    if issubclass(attack_cls, ProblemSpaceAttack):
-        raw_traffic = getattr(dataset, "raw_traffic", None)
-        if raw_traffic is None:
-            raise ConfigurationError(
-                "Problem-space evaluation requires dataset.raw_traffic (PCAP/packet objects) "
-                "to be provided by the dataset plugin"
-            )
-        if isinstance(raw_traffic, RawSourceView):
-            raise ConfigurationError('REAL_ADMISSION_HOLD: curated source requires independent evidence review; '
-                                     'legacy preprocessing cannot authorize physical candidates')
-        preprocessing_cfg = dict(cfg.get("preprocessing", {}))
-        processor_name = str(preprocessing_cfg.get("name", ""))
-        if not processor_name:
-            raise ConfigurationError("preprocessing.name is required for problem-space evaluation")
-        preprocessor = PREPROCESSORS.get(processor_name)(**dict(preprocessing_cfg.get("params", {})))
-        if hasattr(preprocessor, "load_state_dict"):
-            preprocessor.load_state_dict(
-                {
-                    "normalize": True,
-                    "mean": target_norm.mean.tolist(),
-                    "std": target_norm.std.tolist(),
-                }
-            )
-    else:
-        raw_traffic = None
-
     strict_constraints = bool(evaluation_cfg.get("strict_constraints", True))
     if not strict_constraints and logger is not None:
         logger.warning(
@@ -534,7 +502,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         gatekeeper,
         attack_model=attack_model,
         surrogate_input_shape=tuple(surrogate_meta["input_shape"]) if access_mode == "transfer" else None,
-        preprocessor=preprocessor,
         attack_normalization=attack_norm,
         target_normalization=target_norm,
         class_labels=list(range(target_num_classes)),
@@ -555,25 +522,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if sample_indices is not None:
         if valid_mask is not None:
             valid_mask = np.asarray(valid_mask)[sample_indices]
-        if raw_traffic is not None:
-            if isinstance(raw_traffic, RawSourceView):
-                if selected_raw is None:
-                    raise ConfigurationError('Curated evaluation clean reference was not bound before release')
-                raw_traffic = selected_raw
-            elif isinstance(raw_traffic, np.ndarray):
-                raw_traffic = raw_traffic[sample_indices]
-            else:
-                raw_traffic = [raw_traffic[index] for index in sample_indices]
-    
     # Keep features and labels as NumPy arrays on the CPU.
     # EvaluationEngine will slice them, and the individual Attack strategies will move the slices to the GPU dynamically per-batch.
     y_attack = y_np
-    attack_features = (
-        attack_input
-        if not issubclass(attack_cls, ProblemSpaceAttack) 
-        else None
-    )
-
     declared_budget = (
         attack.final_budget_contract() if isinstance(attack, FeatureSpaceAttack) else None
     )
@@ -583,12 +534,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         x_target,
         y_attack,
         feature_names=feature_names,
-        attack_input=attack_features,
-        attack_input_is_target_normalized=(
-            attack_input_is_target_normalized and not issubclass(attack_cls, ProblemSpaceAttack)
-        ),
+        attack_input=attack_input,
+        attack_input_is_target_normalized=attack_input_is_target_normalized,
         clean_physical=clean_physical,
-        raw_traffic=raw_traffic,
         valid_mask=valid_mask,
         attack_kwargs={"seed": int(attack_seed)},
         progress=progress,

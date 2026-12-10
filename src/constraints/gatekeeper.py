@@ -30,6 +30,11 @@ class UniversalConstraintGatekeeper:
     rejected samples before NIDS scoring; ``validate`` still returns a mask rather
     than raising so the evaluation engine can report the realizability rate.
     
+    Operational restrictions can reject legitimate clean observations (e.g.
+    non-TCP WIN/FLG sentinels, nine-bit FLG, captured PL above 1500). This
+    is not the canonical clean-reference validator and supplies no protocol
+    applicability authority.
+
     Never estimates physical truth from normalized float32 data. The caller
     must supply a float64 authoritative candidate and clean reference.
     """

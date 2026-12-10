@@ -3,7 +3,6 @@ defaults:
   - model: mlp
   - attack: pgd
   - budget: research
-  - preprocessing: sota_extractor
   - detector: none
   - surrogate_model: jmila_surrogate
   - _self_

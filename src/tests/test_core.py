@@ -209,14 +209,14 @@ def test_discovery_keeps_canonical_types_across_import_orders(tmp_path: Path) ->
 import json
 import sys
 from importlib import import_module
-from core.registry import ATTACKS, DATASETS, DETECTORS, NIDS, PREPROCESSORS, discover_all
+from core.registry import ATTACKS, DATASETS, DETECTORS, NIDS, discover_all
 
 import models
 assert 'models.wrapper' not in sys.modules
 for name in sys.argv[1:]:
     import_module(name)
 discover_all()
-registries = (ATTACKS, DATASETS, DETECTORS, NIDS, PREPROCESSORS)
+registries = (ATTACKS, DATASETS, DETECTORS, NIDS)
 for registry in registries:
     for record in registry.metadata():
         assert getattr(import_module(record.module), record.qualname) is record.component
@@ -240,7 +240,7 @@ print(json.dumps([[(r.name, r.module, r.qualname) for r in registry.metadata()] 
         assert completed.returncode == 0, completed.stderr
         inventories.append(json.loads(completed.stdout))
     assert inventories[0] == inventories[1] == inventories[2]
-    assert [len(registry) for registry in inventories[0]] == [17, 5, 2, 6, 2]
+    assert [len(registry) for registry in inventories[0]] == [17, 4, 2, 6]
 
 
 @pytest.mark.parametrize("flat", [False, True])

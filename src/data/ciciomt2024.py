@@ -18,7 +18,8 @@ from .base import BaseDataset, NormalizationStats
 from .ciciomt2024_source import CuratedSource, RawSourceView, RegisteredData
 
 
-from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
+from core.packet_schema import (CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES,
+                                validate_clean_measurements)
 from core.provenance import manifest_hash
 
 _DEFAULT_FIELDS: tuple[str, ...] = CICIOMT2024_FIELDS
@@ -171,6 +172,12 @@ class SequenceParquetDataset(BaseDataset):
         self._raw_cache: np.ndarray | None = None
         self._normalized_cache: np.ndarray | None = None
         if self.registration is not None:
+            # Expose read-only views of the loaded snapshot without copying the
+            # full feature population. Derived arrays must allocate separately.
+            for name in ('_canonical', 'valid_mask', 'lengths'):
+                array = getattr(self, name)
+                array.setflags(write=False)
+                setattr(self, name, array.view())
             if prepare_split:
                 self.registration.prepare_artifacts(self, self._labels)
                 self.normalization_path = self.registration.normalization_path('flat' if self.flatten else 'sequence')
@@ -222,7 +229,7 @@ class SequenceParquetDataset(BaseDataset):
         return (len(self), self._canonical_shape[1], len(self.feature_names))
 
     def raw_arrays(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return cached features and a copy of labels for safe caller use."""
+        """Return cached physical features (read-only for registered data) and copied labels."""
         if self._raw_cache is None:
             if self._canonical is None:
                 raise RuntimeError(
@@ -286,11 +293,17 @@ class SequenceParquetDataset(BaseDataset):
 
         if self.require_explicit_normalization and (valid_mask is None or n_samples >= len(self)):
             raise ValueError("Explicit research normalization requires training membership and its valid_mask")
-        mask_source = self.valid_mask if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+        mask_source = self.valid_mask if valid_mask is None else np.asarray(valid_mask)
+        if self.registration is not None and mask_source.dtype != np.bool_:
+            raise ValueError('Registered normalization requires Boolean packet occupancy')
+        mask_source = mask_source.astype(bool, copy=False)
         if mask_source.shape != (n_samples, sequence_length):
             raise ValueError(
                 f"valid_mask shape {mask_source.shape} does not match data shape {(n_samples, sequence_length)}"
             )
+        if self.registration is not None and (not mask_source.any(axis=1).all() or
+                np.any(mask_source[:, 1:] & ~mask_source[:, :-1])):
+            raise ValueError('Registered normalization requires nonempty prefix occupancy')
         valid = mask_source[..., None]
 
         means = np.zeros(feature_count, dtype=np.float64)
@@ -469,8 +482,12 @@ class SequenceParquetDataset(BaseDataset):
 
         for row_position, (row_index, row) in enumerate(frame.iterrows()):
             row_lengths: list[int] = []
+            registered_values = []
             for feature_position, field in enumerate(self.fields):
-                sequence = self._coerce_sequence(row[field], field=field, row_index=row_index)
+                sequence = self._coerce_sequence(row[field], field=field, row_index=row_index,
+                                                 registered=self.registration is not None)
+                if self.registration is not None:
+                    registered_values.append(sequence)
                 if self.require_explicit_normalization:
                     prefix = sequence[:20]
                     canonical[row_position, :len(prefix), feature_position] = prefix
@@ -483,6 +500,13 @@ class SequenceParquetDataset(BaseDataset):
                     f"{dict(zip(self.fields, row_lengths))}"
                 )
             observed = row_lengths[0]
+            if self.registration is not None:
+                if not 1 <= observed <= 100:
+                    raise ValueError(f'Registered stored packet count outside 1..100 at row {row_index}')
+                try:
+                    validate_clean_measurements(np.asarray(registered_values, dtype=np.float64).T)
+                except ValueError as exc:
+                    raise ValueError(f'Registered row {row_index}: {exc}') from exc
             row_observed_lengths.append(observed)
             if self.require_explicit_normalization:
                 self.lengths[row_position] = min(observed, 20)
@@ -494,10 +518,16 @@ class SequenceParquetDataset(BaseDataset):
                         raise ValueError(f"Missing {self.feat_pad_column} at row {row_index}")
                     declared_lengths.append(None)
                 else:
+                    if self.registration is not None and (isinstance(feat_pad, (bool, np.bool_)) or
+                            not isinstance(feat_pad, (int, float, np.integer, np.floating))):
+                        raise ValueError(f'Malformed registered FEAT_PAD at row {row_index}')
                     number = float(feat_pad)
                     if not np.isfinite(number) or number < 0 or number != np.rint(number):
                         raise ValueError(f"{self.feat_pad_column} must be an exact nonnegative integer at row {row_index}")
-                    declared_lengths.append(observed + int(number))
+                    declared_width = observed + int(number)
+                    if self.registration is not None and declared_width != 100:
+                        raise ValueError(f'Registered FEAT_PAD source width must be 100 at row {row_index}')
+                    declared_lengths.append(declared_width)
             else:
                 declared_lengths.append(None)
 
@@ -547,7 +577,16 @@ class SequenceParquetDataset(BaseDataset):
         return canonical, valid_mask
 
     @staticmethod
-    def _coerce_sequence(value: Any, *, field: str, row_index: Any) -> list[float]:
+    def _coerce_sequence(value: Any, *, field: str, row_index: Any,
+                         registered: bool = False) -> list[float]:
+        if registered:
+            # Registered Parquet contains actual numeric sequence elements, not
+            # null columns, scalar substitutes, strings or Boolean measurements.
+            if (not isinstance(value, (list, tuple, np.ndarray)) or
+                    (isinstance(value, np.ndarray) and value.ndim != 1) or
+                    any(isinstance(v, (bool, np.bool_)) or
+                        not isinstance(v, (int, float, np.integer, np.floating)) for v in value)):
+                raise ValueError(f'Malformed registered packet array {field!r} at row {row_index}')
         if value is None or (isinstance(value, float) and np.isnan(value)):
             return []
         if isinstance(value, str):
@@ -567,11 +606,11 @@ class SequenceParquetDataset(BaseDataset):
             return [scalar]
         try:
             numbers = [float(item) for item in value]
-            if not all(np.isfinite(numbers)):
-                raise ValueError(f"Non-finite packet measurement in {field!r} at row {row_index}")
-            return numbers
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Non-numeric sequence value in field {field!r} at row {row_index}") from exc
+        if not all(np.isfinite(numbers)):
+            raise ValueError(f"Non-finite packet measurement in {field!r} at row {row_index}")
+        return numbers
 
     @staticmethod
     def _load_normalization(path: Path | None) -> NormalizationStats | None:

@@ -10,7 +10,7 @@ The provided defaults are starting points for configuring experiments, not paper
 
 | Parameter | Shipped value | Meaning |
 | :--- | :--- | :--- |
-| `defaults` | `[{"dataset":"ciciomt2024"},{"model":"mlp"},{"attack":"pgd"},{"budget":"research"},{"preprocessing":"sota_extractor"},{"detector":"none"},{"surrogate_model":"jmila_surrogate"},"_self_",{"override hydra/job_logging":"disabled"},{"override hydra/hydra_logging":"disabled"}]` | Hydra group composition order, including the selected component and logging configuration. |
+| `defaults` | `[{"dataset":"ciciomt2024"},{"model":"mlp"},{"attack":"pgd"},{"budget":"research"},{"detector":"none"},{"surrogate_model":"jmila_surrogate"},"_self_",{"override hydra/job_logging":"disabled"},{"override hydra/hydra_logging":"disabled"}]` | Hydra group composition order, including the selected component and logging configuration. |
 | `action` | `evaluate_attack` | Workflow action. Select from the registered workflow actions. |
 | `gpu` | `cpu` | Device requested for each worker (`cpu`, CUDA device selector). |
 | `gpu_partitions` | `["cpu"]` | Device pool used by the worker scheduler. |
@@ -48,16 +48,18 @@ The CICIoMT2024 adapter stores physical `float64` packet fields in the order `(P
 
 Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historical handoff path is required. `params.split_seed` resolves `${seed_roles.split}` and defaults to the worker seed when the role is null. Seeds 1–5 reuse the frozen qualification; additional seeds require an external `params.split_artifact_root` and seed-to-receipt mapping `params.split_receipts`. `flatten` follows the target architecture in ordinary factory configuration; direct model-free library callers set it explicitly. Both layouts bind the same ordered registered membership and separately committed training-only statistics. No model or native operation is authorized; the ordinary workers reject this dataset before artifacts. No workflow automatically prepares a new split. See the dataset contract for the explicit model-free preparation API and receipt reuse.
 
+The retained `clip_ranges` and generic `RuleSet.default()` are active method/calibration operational restrictions, not the registered clean representation contract. Canonical clean views share one checked `CanonicalWindow` constructor using `core.packet_schema.validate_clean_window` with separate decoded applicability and the existing forward32 encoder; no measurement clipping or profile-driven repair is performed. The accepted training-standard-deviation floor is a statistics policy, not measurement clipping. The generic profile still rejects occupied non-TCP WIN/FLG=-1, nine-bit FLG (e.g. 256), and captured PL above 1500 (e.g. 1510). The configured IAT ceiling is also a method bound, not canonical validity. A generic rejection establishes operational incompatibility, not an invalid clean observation. Independent numerical evidence remains required. Production numerical compatibility stays HOLD; no range is broadened.
+
 Registered schema parameters:
 
 | Parameter | Shipped value | Meaning |
 | :--- | :--- | :--- |
 | `name` | `ciciomt2024` | Named dataset configuration profile. |
 | `immutable_features` | `["DIR","FLG"]` | Packet fields that attacks cannot change. The independent gatekeeper checks these fields. |
-| `clip_ranges.WIN` | `[0.0,65535.0]` | Allowed physical TCP-window interval. |
-| `clip_ranges.TTL` | `[0.0,255.0]` | Allowed physical TTL interval. |
-| `clip_ranges.PL` | `[0.0,1500.0]` | Allowed physical packet-length interval (bytes). |
-| `clip_ranges.IAT` | `[0.0, 1.0e6]` | Allowed physical inter-arrival-time interval. |
+| `clip_ranges.WIN` | `[0.0,65535.0]` | Operational TCP-window bound; not a clean/reference constraint. |
+| `clip_ranges.TTL` | `[0.0,255.0]` | Operational TTL interval. |
+| `clip_ranges.PL` | `[0.0,1500.0]` | Operational packet-length interval (bytes), not captured-length validity. |
+| `clip_ranges.IAT` | `[0.0, 1.0e6]` | Operational inter-arrival-time interval, not canonical validity. |
 | `params.collection_root` | `${oc.env:CICIOMT2024_ROOT}` | Absolute accepted immutable production tree; Parquet identity comes from its pinned manifest. |
 | `params.group_column` | `Group_ID` | Registered conversation grouping. |
 | `params.require_explicit_normalization` | `true` | Reuse committed training-only statistics. |
@@ -340,18 +342,11 @@ Mahalanobis detectors fit scoring statistics rather than attack optimizers. The 
 | `attack_overrides.mirage.training.simulator_epochs` | `1` | Reduced attack setting for smoke tests. The `research` profile keeps the attack configuration unchanged. |
 | `attack_overrides.mirage.training.episodes_per_class` | `2` | Reduced attack setting for smoke tests. The `research` profile keeps the attack configuration unchanged. |
 
-## Preprocessing
+## Physical data and offline evidence
 
-The preprocessing profile specifies where packet captures are read and where extracted features are saved. It also controls whether the extraction workflow requests normalization.
+The obsolete standalone aggregate and IPv4 packet-prefix extraction paths, their dataset, and the Hydra preprocessing group have been retired. `action=preprocess` is rejected before output creation for every dataset. The maintained CSV dataset adapters do not depend on these extractors.
 
-### `preprocessing/sota_extractor.yaml`
-
-| Parameter | Shipped value | Meaning |
-| :--- | :--- | :--- |
-| `name` | `sota_extractor` | Registered packet-capture extraction profile. |
-| `params.normalize` | `true` | Whether preprocessor requests normalization of extracted features. |
-| `input` | `data/input.pcap` | Raw preprocessing input path. |
-| `output` | `data/processed_features.npz` | Processed preprocessing output path. |
+For registered CICIoMT2024, `SelectedFlow.canonical_window()` is the read-only clean representation interface. The existing independent `EvaluationEngine.review_ciciomt_attempts()` is the bounded offline review interface, not a way to produce classifier inputs for changed traffic. Ordinary problem-space evaluation is explicitly held; no configured or injected raw-to-classifier adapter remains. No Hydra override releases the operational holds.
 
 ## Reproducibility and evaluation notes
 

@@ -9,7 +9,6 @@ from .rules import (
     RangeRule,
     RuleSet,
     TcpFlagStateRule,
-    validate_tcp_flag_sequence,
 )
 
 __all__ = [
@@ -24,5 +23,4 @@ __all__ = [
     "FlowDurationRule",
     "PacketByteConsistencyRule",
     "TcpFlagStateRule",
-    "validate_tcp_flag_sequence",
 ]

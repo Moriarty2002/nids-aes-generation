@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from ciciomt_evidence.barrier import require_action_release
+from ciciomt_evidence.barrier import require_action_release, require_problem_space_review
 from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.seed_roles import role_seed
@@ -23,10 +23,13 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
     """
     dataset = config.get('dataset') or {}
     require_action_release(dataset.get('name'), action, (dataset.get('params') or {}).get('fields') or ())
-    model = config['model']
     attack = config.get('attack') or {}
     if action in {'evaluate_attack', 'train_attack', 'evaluate_distribution_stress'}:
-        validate_configuration(attack, action=action)
+        capability = validate_configuration(attack, action=action)
+        if action == 'evaluate_attack':
+            require_problem_space_review(capability['budget_mode_effective'] ==
+                                         'unsupported_problem_space_pending_authorization')
+    model = config['model']
     surrogate = config.get('surrogate_model') or {}
     enabled_detector = bool((config.get('detector') or {}).get('enabled', False))
     lee = enabled_detector and config['detector'].get('name') == 'mahalanobis_multilayer_val_calibrated'

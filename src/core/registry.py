@@ -93,7 +93,6 @@ class ComponentRegistry(Generic[T]):
 ATTACKS: ComponentRegistry[Any] = ComponentRegistry("attack")
 NIDS: ComponentRegistry[Any] = ComponentRegistry("nids")
 DATASETS: ComponentRegistry[Any] = ComponentRegistry("dataset")
-PREPROCESSORS: ComponentRegistry[Any] = ComponentRegistry("preprocessor")
 DETECTORS: ComponentRegistry[Any] = ComponentRegistry("detector")
 
 def register_attack(name: str | None = None) -> Callable[[T], T]:
@@ -106,10 +105,6 @@ def register_nids(name: str | None = None) -> Callable[[T], T]:
 
 def register_dataset(name: str | None = None) -> Callable[[T], T]:
     return DATASETS.decorator(name)
-
-
-def register_preprocessor(name: str | None = None) -> Callable[[T], T]:
-    return PREPROCESSORS.decorator(name)
 
 
 def register_detector(name: str | None = None) -> Callable[[T], T]:
@@ -142,7 +137,6 @@ def discover_all() -> tuple[str, ...]:
     return discover_modules(
         (
             "data",
-            "preprocessing",
             "models",
             "attacks",
             "defenses",
@@ -155,7 +149,6 @@ def get_registry(category: str) -> ComponentRegistry[Any]:
         "attack": ATTACKS,
         "nids": NIDS,
         "dataset": DATASETS,
-        "preprocessor": PREPROCESSORS,
         "detector": DETECTORS,
     }
     try:

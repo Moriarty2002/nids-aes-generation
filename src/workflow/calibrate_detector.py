@@ -107,6 +107,7 @@ def _gate(norm, dataset):
 
 
 def _clean_admission(physical, norm, names, mask, dataset, ranges):
+    """Operational Lee eligibility, not canonical clean measurement validity."""
     encoded = encode_normalized32(physical, names, norm.mean, norm.std)
     gate = _gate(norm, dataset).validate(encoded, names, authoritative_physical=physical,
                                        original_physical=physical, valid_mask=mask)

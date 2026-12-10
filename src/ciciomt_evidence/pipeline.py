@@ -129,14 +129,16 @@ def _clock_check(cap):
                     'RAW_CANONICAL_ORDER_CONTRADICTION')
 
 
-def _review(plan, observed, independent, fixture_statistics, consumed, registered_flow):
+def _review(plan, observed, independent, fixture_statistics, consumed, registered_flow,
+            scratch_dir, registered_roots):
     row = _receipt(plan)
     try:
+        scratch = capture.external_scratch(scratch_dir, registered_roots=registered_roots)
         if registered_flow is not None:
             try:
                 statistics_bytes, registration = registered_flow.normalization_binding()
                 statistics_pin = registration['normalization_sha256']
-                selected = selected_capture(registered_flow)
+                selected = selected_capture(registered_flow, scratch_dir=scratch)
                 reference = registered_flow.canonical_window()
             except ConfigurationError as exc:
                 row['reasons'].append(str(exc) or type(exc).__name__)
@@ -159,7 +161,7 @@ def _review(plan, observed, independent, fixture_statistics, consumed, registere
             source = capture.parse(independent.source, plan.source_namespace, 'source')
             row['source'] = capture.reconstruct(source)
             _clock_check(source)
-            capture.compare_frozen(source, row['source'])
+            capture.compare_frozen(source, row['source'], scratch_dir=scratch)
             row['source_audit'] = byte_auditor.audit_ledger(json.loads(canonical(row['source'])))
         if observed is None:
             row['reasons'].append('MISSING_ATTEMPT_RESULT')
@@ -181,7 +183,7 @@ def _review(plan, observed, independent, fixture_statistics, consumed, registere
         row['candidate'] = capture.reconstruct(candidate)
         row['no_op'] = independent.source == independent.candidate
         _clock_check(candidate)
-        capture.compare_frozen(candidate, row['candidate'])
+        capture.compare_frozen(candidate, row['candidate'], scratch_dir=scratch)
         row['candidate_audit'] = byte_auditor.audit_ledger(json.loads(canonical(row['candidate'])))
         policy = _json_pinned(independent.policy_bytes, independent.policy_sha256)
         relation = _json_pinned(independent.relation_bytes, independent.relation_sha256)
@@ -306,7 +308,8 @@ def _review(plan, observed, independent, fixture_statistics, consumed, registere
         return row
 
 
-def review_attempts(planned, results, independent_registry, *, registered_sources=None, fixture_statistics=None):
+def review_attempts(planned, results, independent_registry, *, registered_sources=None,
+                    fixture_statistics=None, scratch_dir=None):
     """Review planned attempts exactly once; no inference, metrics, or native runs.
 
     `results` is a sequence of (attempt ID, ObservedResult) pairs, not a dict,
@@ -314,6 +317,8 @@ def review_attempts(planned, results, independent_registry, *, registered_source
     A malformed batch is rejected before any review. Missing results remain rows.
     Current evaluator calls require registered sources. Explicit independently
     pinned fabricated statistics are only for low-level bounded fixture controls.
+    All frozen sorts use external scratch checked against every registered root
+    in the batch; unsafe scratch leaves the affected attempts held.
     """
     planned = list(planned)
     ids = [p.attempt_id for p in planned]
@@ -332,9 +337,12 @@ def review_attempts(planned, results, independent_registry, *, registered_source
         by_id[key] = result
     if not set(independent_registry) <= set(ids):
         raise ValueError('UNEXPECTED_REGISTRY_ENTRY')
+    registered_roots = () if registered_sources is None else tuple(
+        flow.source.registration.root for flow in registered_sources.values())
     consumed = []  # Bounded, in-process only; no durable replay assurance.
     rows = [_review(p, by_id.get(p.attempt_id), independent_registry.get(p.attempt_id),
-                    fixture_statistics, consumed, None if registered_sources is None else registered_sources[p.attempt_id])
+                    fixture_statistics, consumed, None if registered_sources is None else registered_sources[p.attempt_id],
+                    scratch_dir, registered_roots)
             for p in planned]
     counts = {key: sum(r['outcome'] == key for r in rows) for key in OUTCOMES}
     assert sum(counts.values()) == len(planned)
