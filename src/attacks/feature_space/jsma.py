@@ -10,7 +10,7 @@ inputs; no original repository implementation is copied.
 Unlike image-focused JSMA implementations, this version works in the
 framework's normalized feature space, supports both (N,D) and (N,T,F) inputs,
 and uses a strict endpoint threat model. DIR is always immutable, all features
-on victim-sent packets are frozen, and configured immutable fields are removed
+on original DIR=1 packets are conservatively frozen, and configured immutable fields are removed
 from saliency before a feature or feature pair can be selected. Physical and
 RFC/protocol checks remain in EvaluationEngine after generation.
 
@@ -72,6 +72,20 @@ def _broadcast_bound(value: float | Tensor, x: Tensor) -> Tensor:
         raise ValueError(
             f"Bound shape {tuple(tensor.shape)} cannot broadcast to input shape {tuple(x.shape)}"
         ) from exc
+
+
+def _jsma_pair_budget(flat_dim: int, maximum: int | None, ratio: float) -> int:
+    """Author-method L0 coordinate budget; a pair consumes two coordinates."""
+    if maximum is None:
+        return int(np.floor(flat_dim * float(ratio)))
+    return min(int(maximum), flat_dim)
+
+
+def _jsma_available_pairs(available: Tensor, active: Tensor,
+                          triangular: Tensor) -> Tensor:
+    """Only distinct, currently editable coordinates form a saliency pair."""
+    return (available.unsqueeze(2) & available.unsqueeze(1)
+            & triangular.unsqueeze(0) & active.view(-1, 1, 1))
 
 
 @dataclass
@@ -193,11 +207,8 @@ class JSMAAttack(FeatureSpaceAttack):
 
         batch_size = int(x0.shape[0])
         flat_dim = int(x0[0].numel())
-        if self.max_perturbed_features is None:
-            l0_budget = int(np.floor(flat_dim * float(self.max_perturbation_ratio)))
-        else:
-            l0_budget = min(int(self.max_perturbed_features), flat_dim)
-        l0_budget = min(l0_budget, flat_dim)
+        l0_budget = _jsma_pair_budget(flat_dim, self.max_perturbed_features,
+                                     self.max_perturbation_ratio)
         if l0_budget == 0:
             original_modes = restore_module_modes(model.model)
             try:
@@ -348,12 +359,7 @@ class JSMAAttack(FeatureSpaceAttack):
                         # and excludes i == j, without a Python loop over pairs.
                         alpha = target_gradient.unsqueeze(2) + target_gradient.unsqueeze(1)
                         beta = other_gradient.unsqueeze(2) + other_gradient.unsqueeze(1)
-                        valid_pair = (
-                            available.unsqueeze(2)
-                            & available.unsqueeze(1)
-                            & triangular.unsqueeze(0)
-                            & active.view(-1, 1, 1)
-                        )
+                        valid_pair = _jsma_available_pairs(available, active, triangular)
                         if self.direction in {"auto", "increase"}:
                             valid_inc = (
                                 valid_pair

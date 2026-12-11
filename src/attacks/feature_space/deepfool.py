@@ -2,7 +2,7 @@
 
 Reproduces iterative closest linearized competing-class L2 boundary and overshoot.
 Required NIDS changes: the independently pretrained surrogate is the only
-optimization oracle; immutable/victim/padded coordinates and the physical
+optimization oracle; immutable/original-direction-protected/padded coordinates and the physical
 post-finalizer/gate remain authoritative. The evaluator separately defines
 benign-label success; crossing into another malicious family is not evasion.
 Unverified: original authors' image preprocessing and pixel clipping do not
@@ -25,6 +25,15 @@ from core.registry import register_attack
 from models.wrapper import PyTorchModelWrapper, ensure_gradient_compatible
 from ._optimization_utils import (class_scores, input_predictions, project_box_delta,
                                   resolve_bounds, restore_module_modes, restore_saved_modes)
+
+
+def _eligible_competing_boundary(active: Tensor, original_classes: Tensor,
+                                 klass: int, normal: Tensor,
+                                 gradient_epsilon: float) -> tuple[Tensor, Tensor]:
+    """The unchanged DeepFool boundary eligibility before choosing a step."""
+    normal_norm = normal.reshape(len(normal), -1).norm(p=2, dim=1)
+    eligible = active & original_classes.ne(klass) & (normal_norm > gradient_epsilon)
+    return normal_norm, eligible
 
 
 @dataclass
@@ -107,8 +116,8 @@ class DeepFoolAttack(FeatureSpaceAttack):
                                                          retain_graph=klass < scores.shape[1]-1)[0]
                         normal = (other_grad - base_grad) * mask
                         margin = scores[:, klass] - base_scores
-                        normal_norm = normal.reshape(len(x0), -1).norm(p=2, dim=1)
-                        eligible = active & original_classes.ne(klass) & (normal_norm > self.gradient_epsilon)
+                        normal_norm, eligible = _eligible_competing_boundary(
+                            active, original_classes, klass, normal, self.gradient_epsilon)
                         distance = margin.abs() / normal_norm.clamp_min(self.gradient_epsilon)
                         better = eligible & (distance < best_distance)
                         best_distance = torch.where(better, distance, best_distance)

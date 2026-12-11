@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import inspect
+import json
 import logging
 import warnings
 from time import perf_counter
@@ -16,6 +17,7 @@ from ciciomt_evidence.barrier import require_scoring_release, require_problem_sp
 from data.ciciomt2024_source import RawSourceView, verified_applicability
 from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
+from attacks._linf_utils import immutable_feature_mask
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
 from attacks.budget_mode import (
     attack_receipt,
@@ -208,30 +210,146 @@ def _isolated_attack_mask(authoritative_mask: np.ndarray) -> np.ndarray:
     return method_mask
 
 
-def _incomplete_preflight_disposition(
-    *, selected_count: int, unsupported: list[tuple[int, str, str]]
-) -> None:
-    """Hold an entire selected run before querying; never invent row attempts.
+@dataclass(frozen=True)
+class FeaturePreflightRow:
+    selection_index: int
+    registered_source_id: str
+    method_id: str
+    preflight_disposition: str
+    reason_code: str | None = None
 
-    Unsupported rows are identified by their source IDs and original selection
-    positions. Every other selected row has the explicit incomplete-run status,
-    not an assumed supported attack result or an ASR denominator contribution.
+
+@dataclass(frozen=True)
+class FeaturePreflightLedger:
+    method_id: str
+    rows: tuple[FeaturePreflightRow, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        counts = dict(sorted(Counter(row.preflight_disposition for row in self.rows).items()))
+        return {
+            'schema': 'ciciomt2024-feature-preflight-v1',
+            'method_id': self.method_id,
+            'selected_count': len(self.rows),
+            'attempted': 0,
+            'scored': 0,
+            'feasible_asr': None,
+            'counts': counts,
+            'rows': [asdict(row) for row in self.rows],
+        }
+
+
+def build_feature_preflight_ledger(
+    *, source_ids: Sequence[str], method_id: str,
+    unsupported: Mapping[int, str] | None = None,
+    no_editable: Mapping[int, str] | None = None,
+    canonical_invalid: Mapping[int, str] | None = None,
+    evidence_hold: str | None = None,
+) -> FeaturePreflightLedger:
+    """Record checked preflight knowledge; never count a generation attempt.
+
+    Source IDs are supplied by the registered, ordered source view at the caller.
+    This pure report builder cannot authenticate independently supplied IDs.
     """
-    if not unsupported:
-        return
-    details = '; '.join(
-        f'row={row} id={source_id} reason={reason}'
-        for row, source_id, reason in unsupported
+    ids = tuple(source_ids)
+    if (not method_id or not isinstance(method_id, str) or
+            any(not isinstance(sid, str) or len(sid) != 64 or
+                any(character not in '0123456789abcdef' for character in sid) for sid in ids) or
+            len(ids) != len(set(ids))):
+        raise ValueError('Valid ordered, unique registered source IDs and method ID are required')
+    groups = (
+        ('METHOD_UNSUPPORTED', dict(unsupported or {})),
+        ('NO_EDITABLE_COORDINATES_NOT_ATTEMPTED', dict(no_editable or {})),
+        ('CANONICAL_INVALID', dict(canonical_invalid or {})),
     )
-    raise ConfigurationError(
-        f'METHOD_UNSUPPORTED: INCOMPLETE_RUN selected={selected_count} '
-        f'unsupported={len(unsupported)} '
-        f'not_attempted_other={selected_count - len(unsupported)} '
-        f'attempted=0 scored=0; no ASR. '
-        f'Listed rows are METHOD_UNSUPPORTED; every other selected row is '
-        f'NOT_ATTEMPTED_INCOMPLETE_RUN. Original source order and membership '
-        f'remain unchanged. Unsupported: {details}'
-    )
+    marked: dict[int, tuple[str, str]] = {}
+    for disposition, reasons in groups:
+        for index, reason in reasons.items():
+            if type(index) is not int or index < 0 or index >= len(ids):
+                raise ValueError('Invalid preflight selection index')
+            if index in marked:
+                raise ValueError('Preflight disposition overlap for one selection index')
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError('Concrete preflight reason required')
+            marked[index] = (disposition, reason)
+    if evidence_hold is not None and (not isinstance(evidence_hold, str) or
+                                     not evidence_hold.strip() or marked):
+        raise ValueError('Global evidence HOLD cannot coexist with per-row support claims')
+    incomplete = bool(marked or evidence_hold)
+    rows = []
+    for index, sid in enumerate(ids):
+        if evidence_hold is not None:
+            status, reason = 'EVIDENCE_HOLD', evidence_hold
+        elif index in marked:
+            status, reason = marked[index]
+        else:
+            status, reason = ('NOT_ATTEMPTED_INCOMPLETE_RUN' if incomplete else
+                              'PREFLIGHT_SUPPORTED_NOT_ATTEMPTED'), None
+        rows.append(FeaturePreflightRow(index, sid, method_id, status, reason))
+    return FeaturePreflightLedger(method_id, tuple(rows))
+
+
+def preflight_editable_rows(
+    original_physical: np.ndarray, occupied: np.ndarray, applicable: np.ndarray,
+    feature_names: Sequence[str], immutable_features: Sequence[str],
+) -> np.ndarray:
+    """Read the existing fixed-coordinate threat mask on pristine physical64.
+
+    This reports a proven empty shared edit set, not optimizer success or an
+    independently authenticated packet source.
+    """
+    values = np.asarray(original_physical)
+    real, fields = np.asarray(occupied), np.asarray(applicable)
+    if (values.dtype != np.float64 or
+            values.shape not in ((len(values), 120), (len(values), 20, 6)) or
+            tuple(feature_names) != CICIOMT2024_FIELDS):
+        raise ValueError('Canonical six-field physical64 layout required')
+    if real.dtype != np.bool_ or real.shape != (len(values), 20):
+        raise ValueError('Boolean occupied (N,20) required')
+    if fields.dtype != np.bool_ or fields.shape != (len(values), 20, 6):
+        raise ValueError('Boolean source-applicable (N,20,6) required')
+    packets = values.reshape(len(values), 20, 6)
+    tensor = torch.from_numpy(np.array(packets, copy=True, order="C"))
+    permitted = FeatureSpaceAttack.victim_packet_perturbation_mask(
+        tensor, feature_names, valid_mask=real,
+        source_applicable=np.array(fields, copy=True, order='C'))
+    permitted *= immutable_feature_mask(tensor, feature_names, immutable_features)
+    return permitted.reshape(len(values), 20, 6).any(dim=(1, 2)).numpy()
+
+
+def verified_feature_preflight_chunk(
+    bound_view: RawSourceView, reference_physical: np.ndarray,
+    occupied: np.ndarray, feature_names: Sequence[str],
+    immutable_features: Sequence[str],
+) -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
+    """Check one registered fixed-coordinate chunk before method/model access.
+
+    This is also callable by model-free tests. The source view, rather than a
+    caller-supplied mask or packet-value heuristic, establishes applicability.
+    """
+    if not isinstance(bound_view, RawSourceView) or bound_view.reference_digests is None:
+        raise ConfigurationError('EVIDENCE_HOLD: bound registered source view required')
+    source_ids = tuple(bound_view[index].sample_id for index in range(len(bound_view)))
+    applicable = verified_applicability(bound_view, reference_physical, occupied, source_ids)
+    editable = preflight_editable_rows(
+        reference_physical, occupied, applicable, feature_names, immutable_features)
+    return source_ids, applicable, editable
+
+
+def bound_source_evidence_hold_ledger(
+    bound_view: RawSourceView, *, method_id: str, reason: str,
+) -> FeaturePreflightLedger:
+    """Record a whole-run evidence hold using already-bound selection IDs.
+
+    An unbound view cannot establish ordered identities, so it cannot produce
+    a row-level report. This ledger never claims which individual row failed.
+    """
+    if not isinstance(bound_view, RawSourceView) or bound_view.reference_digests is None:
+        raise ConfigurationError('EVIDENCE_HOLD: bound registered source view required')
+    if not isinstance(reason, str) or not reason.startswith('EVIDENCE_HOLD:'):
+        raise ValueError('EVIDENCE_HOLD reason required for an evidence ledger')
+    ids = tuple(bound_view[index].sample_id for index in range(len(bound_view)))
+    return build_feature_preflight_ledger(source_ids=ids, method_id=method_id,
+                                          evidence_hold=reason)
 
 
 class EvaluationEngine:
@@ -335,6 +453,7 @@ class EvaluationEngine:
             raise ValueError("batch_size must be >= 1")
         self.batch_size = int(batch_size)
         self.logger = logger
+        self.last_preflight_ledger: FeaturePreflightLedger | None = None
 
     @staticmethod
     def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources, scratch_dir=None):
@@ -443,6 +562,8 @@ class EvaluationEngine:
                 effective_attack_kwargs[name] = correct
 
         unsupported_preflight: list[tuple[int, str, str]] = []
+        no_editable_preflight: dict[int, str] = {}
+        ordered_source_ids: list[str] = []
         # The clean target input is also required to originate from the exact
         # physical baseline; otherwise model and oracle already disagree before
         # the attack runs. The check is chunked, no corpus-sized temporary.
@@ -454,11 +575,41 @@ class EvaluationEngine:
             )
             if verified_applicable is not None:
                 source_batch = source_view[verify_start:verify_stop]
-                verified_applicable[verify_start:verify_stop] = verified_applicability(
-                    source_batch, reference_physical,
-                    valid_mask[verify_start:verify_stop],
-                    [source_batch[index].sample_id for index in range(len(source_batch))],
-                )
+                try:
+                    if isinstance(self.attack, FeatureSpaceAttack):
+                        source_ids, source_fields, has_editable = verified_feature_preflight_chunk(
+                            source_batch, reference_physical,
+                            valid_mask[verify_start:verify_stop], feature_names,
+                            self.attack.immutable_features,
+                        )
+                    else:
+                        source_ids = tuple(source_batch[index].sample_id
+                                           for index in range(len(source_batch)))
+                        source_fields = verified_applicability(
+                            source_batch, reference_physical,
+                            valid_mask[verify_start:verify_stop], source_ids,
+                        )
+                except ConfigurationError as exc:
+                    if str(exc).startswith('EVIDENCE_HOLD:'):
+                        # Source IDs were bound before the cache was released;
+                        # the failure does not establish per-row method support.
+                        self.last_preflight_ledger = bound_source_evidence_hold_ledger(
+                            source_view,
+                            method_id=str(getattr(self.attack, 'attack_name',
+                                                  type(self.attack).__name__)),
+                            reason=str(exc),
+                        )
+                        (self.logger or logging.getLogger(__name__)).warning(
+                            'FEATURE_PREFLIGHT_LEDGER %s',
+                            json.dumps(self.last_preflight_ledger.to_dict(), sort_keys=True),
+                        )
+                    raise
+                ordered_source_ids.extend(source_ids)
+                verified_applicable[verify_start:verify_stop] = source_fields
+                if isinstance(self.attack, FeatureSpaceAttack):
+                    for row in np.flatnonzero(~has_editable):
+                        no_editable_preflight[verify_start + int(row)] = 'NO_PERMITTED_COORDINATE'
+
             if isinstance(self.attack, FeatureSpaceAttack):
                 optimizer_input = (reference.reshape(len(reference), *self.surrogate_input_shape)
                                    if self.surrogate_input_shape is not None else reference)
@@ -510,11 +661,32 @@ class EvaluationEngine:
                 if not np.all(source_gate.accepted):
                     raise ValueError('Invalid clean physical source for unbounded evaluation')
 
-        # Inspect the complete selected membership without running an optimizer.
-        # If any row is unsupported, the whole run remains unattempted; splitting
-        # batches here would change the published method's RNG and query behavior.
-        _incomplete_preflight_disposition(
-            selected_count=len(y_np), unsupported=unsupported_preflight)
+        # Report the exact selected membership before any model queries. A held
+        # batch does not become an attack, even for its otherwise supported rows.
+        if verified_applicable is not None:
+            unsupported_reasons = {row: reason for row, _, reason in unsupported_preflight}
+            # A definite no-edit source is not classified as method unsupported.
+            no_editable_reasons = {row: reason for row, reason in no_editable_preflight.items()
+                                   if row not in unsupported_reasons}
+            self.last_preflight_ledger = build_feature_preflight_ledger(
+                source_ids=ordered_source_ids,
+                method_id=str(getattr(self.attack, 'attack_name', type(self.attack).__name__)),
+                unsupported=unsupported_reasons,
+                no_editable=no_editable_reasons,
+            )
+            held = bool(unsupported_reasons or no_editable_reasons)
+            preflight_report = self.last_preflight_ledger.to_dict()
+            (self.logger or logging.getLogger(__name__)).log(
+                logging.WARNING if held else logging.INFO,
+                'FEATURE_PREFLIGHT_LEDGER %s',
+                json.dumps(preflight_report, sort_keys=True),
+            )
+            if held:
+                raise ConfigurationError(
+                    'INCOMPLETE_RUN: feature-space preflight stopped before generation/query; '
+                    f'counts={preflight_report["counts"]}; '
+                    'attempted=0 scored=0; no ASR. See FEATURE_PREFLIGHT_LEDGER.'
+                )
 
         # Fail preflight before querying even the clean evaluation target.
         final_attack_budget = (

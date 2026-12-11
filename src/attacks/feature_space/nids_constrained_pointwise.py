@@ -4,7 +4,7 @@ Original mechanism: obtain a successful decision-query candidate, try reverting
 changed features, then binary-search remaining numeric perturbations (Pointwise
 is a minimizer and cannot initialize its own adversarial example).
 Mandatory NIDS changes: all decisions use the *independently trained surrogate*;
-physical float64 packets, ordered T=20 masks, victim-owned/immutable fields and
+physical float64 packets, ordered T=20 masks, original-DIR/immutable fields and
 canonical forward float32 encoding constrain every proposal. The independent
 post-generation gatekeeper retains final admission authority.
 Unverified: original code's CICIDS flow-feature sampling law does not directly
@@ -29,6 +29,22 @@ from core.registry import register_attack
 from constraints.rules import DirectionalImmutabilityRule, RuleSet
 from core.packet_schema import validate_clean_window
 from models.wrapper import PyTorchModelWrapper
+
+
+def _pointwise_source_candidate_valid(candidate: np.ndarray, reference: np.ndarray,
+                                      occupied: np.ndarray, applicable: np.ndarray,
+                                      feature_names: tuple[str, ...],
+                                      source_rules: RuleSet) -> bool:
+    """Local query prefilter, not independent post-generation admission."""
+    try:
+        validate_clean_window(candidate[0], occupied[0], applicable[0])
+    except ValueError:
+        return False
+    if np.any((candidate.view(np.uint64) != reference.view(np.uint64)) & ~applicable):
+        return False
+    accepted, _ = source_rules.evaluate(candidate, feature_names,
+                                         valid_mask=occupied, original=reference)
+    return bool(accepted[0])
 
 
 @dataclass
@@ -156,16 +172,9 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             # still evaluates all generated candidates after finalization.
             candidate = proposal.reshape(1,t,f)
             reference = original_flat[i].reshape(1,t,f)
-            try:
-                validate_clean_window(candidate[0], mask_np[i], source_applicable[i])
-            except ValueError:
-                return False
-            if np.any((candidate.view(np.uint64) != reference.view(np.uint64))
-                      & ~source_applicable[i:i+1]):
-                return False
-            physical_ok, _ = source_rules.evaluate(candidate, self.feature_names,
-                                                    valid_mask=mask_np[i:i+1], original=reference)
-            if not bool(physical_ok[0]):
+            if not _pointwise_source_candidate_valid(
+                    candidate, reference, mask_np[i:i+1], source_applicable[i:i+1],
+                    self.feature_names, source_rules):
                 return False
             # Surrogate sees exactly the forward-encoded candidate; caller
             # counts this even if it fails or does not improve the attack.

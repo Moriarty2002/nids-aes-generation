@@ -8,7 +8,7 @@ import pytest
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
 from core.dual_representation import encode_normalized32
-from evaluator.engine import _incomplete_preflight_disposition
+from evaluator.engine import build_feature_preflight_ledger
 from workflow.calibrate_detector import _admit_pair, _clean_admission
 from defenses.empirical_at import _run_empirical_at
 
@@ -26,27 +26,29 @@ def clean_udp():
 
 
 def test_incomplete_preflight_records_all_selected_rows_without_false_attempts():
-    with pytest.raises(ConfigurationError, match='INCOMPLETE_RUN') as held:
-        _incomplete_preflight_disposition(
-            selected_count=4,
-            unsupported=[(1, 'source-1', 'physical_range:PL:packet0:allowed=0..50'),
-                         (3, 'source-3', 'normalized_box:WIN:packet0')],
-        )
-    message = str(held.value)
-    assert 'selected=4' in message
-    assert 'unsupported=2' in message
-    assert 'not_attempted_other=2' in message
-    assert 'row=1 id=source-1' in message
-    assert 'row=3 id=source-3' in message
-    assert 'attempted=0' in message
-    assert 'scored=0' in message
-    assert 'no ASR' in message
-    assert 'NOT_ATTEMPTED_INCOMPLETE_RUN' in message
-    assert 'row=0' not in message
+    ids = tuple(f'{i:064x}' for i in range(4))
+    ledger = build_feature_preflight_ledger(
+        source_ids=ids, method_id='fgsm',
+        unsupported={1: 'physical_range:PL:packet0:allowed=0..50',
+                     3: 'normalized_box:WIN:packet0'},
+    )
+    payload = ledger.to_dict()
+    assert payload['selected_count'] == 4
+    assert payload['counts'] == {'METHOD_UNSUPPORTED': 2,
+                                 'NOT_ATTEMPTED_INCOMPLETE_RUN': 2}
+    assert payload['attempted'] == payload['scored'] == 0
+    assert payload['feasible_asr'] is None
+    assert [(row.selection_index, row.registered_source_id)
+            for row in ledger.rows] == list(enumerate(ids))
+    assert ledger.rows[0].preflight_disposition == 'NOT_ATTEMPTED_INCOMPLETE_RUN'
+    assert ledger.rows[1].reason_code == 'physical_range:PL:packet0:allowed=0..50'
 
 
 def test_empty_preflight_does_not_hold():
-    assert _incomplete_preflight_disposition(selected_count=2, unsupported=[]) is None
+    ids = tuple(f'{i:064x}' for i in range(2))
+    ledger = build_feature_preflight_ledger(source_ids=ids, method_id='fgsm')
+    assert all(row.preflight_disposition == 'PREFLIGHT_SUPPORTED_NOT_ATTEMPTED'
+               for row in ledger.rows)
 
 
 def test_lee_clean_admission_missing_mask_is_evidence_hold():

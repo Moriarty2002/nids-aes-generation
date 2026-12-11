@@ -484,6 +484,16 @@ class _NormalizedArrayDataset(Dataset[tuple[Tensor, Tensor, Tensor]]):
         return features, label, packet_mask, torch.tensor(sample_index)
 
 
+def _restore_masked_decoding(decoded: Tensor, pristine: Tensor,
+                             permitted: Tensor) -> Tensor:
+    """Restore excluded coordinates without changing their float32 bits."""
+    if (decoded.shape != pristine.shape or permitted.shape != pristine.shape or
+            decoded.dtype != pristine.dtype or decoded.device != pristine.device or
+            permitted.device != pristine.device or permitted.dtype != torch.bool):
+        raise ValueError('TDTCE decode restoration requires aligned dtype, device and Boolean edit mask')
+    return torch.where(permitted, decoded, pristine)
+
+
 def _expanded_valid_mask(valid_mask: Tensor, reference: Tensor) -> Tensor:
     """Expand a (B,T) packet mask to a tensor used by a TDTCE loss."""
     if valid_mask.ndim != 2 or valid_mask.shape[0] != reference.shape[0]:
@@ -1521,7 +1531,8 @@ class TDTCEAttack(FeatureSpaceAttack):
                 for j, name in enumerate(self.feature_names):
                     if name in set(self.immutable_features) | {'DIR','FLG','FEAT_PAD_MASK'}:
                         allowed[..., j] = False
-                decoded_generator = torch.where(allowed, decoded_generator, x_batch_generator)
+                decoded_generator = _restore_masked_decoding(
+                    decoded_generator, x_batch_generator, allowed)
                 decoded_output = (
                     decoded_generator.reshape(len(x_batch), -1)
                     if is_flattened_sequence
