@@ -3,11 +3,15 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+import hashlib
 import inspect
 import json
 import logging
-import warnings
+import os
+from pathlib import Path
+import tempfile
 from time import perf_counter
+import warnings
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -288,6 +292,151 @@ def build_feature_preflight_ledger(
     return FeaturePreflightLedger(method_id, tuple(rows))
 
 
+def _validate_feature_preflight_payload(data: dict[str, Any]) -> None:
+    """Reject receipts that imply observations, calls or support never established."""
+    if (data.get('schema') != 'ciciomt2024-feature-preflight-v1' or
+            type(data.get('selected_count')) is not int or data['selected_count'] < 0 or
+            data.get('attempted') != 0 or data.get('scored') != 0 or
+            data.get('feasible_asr', False) is not None):
+        raise ValueError('Invalid feature preflight receipt contract')
+    method = data.get('method_id')
+    if not isinstance(method, str) or not method:
+        raise ValueError('Invalid feature preflight method')
+    if 'registered_context' in data:
+        identity = data['registered_context']
+        if (not isinstance(identity, dict) or
+                set(identity) - {'experiment_id', 'execution_seed', 'split_seed'} or
+                any(type(value) not in (str, int) for value in identity.values())):
+            raise ValueError('Invalid registered preflight context')
+    allowed_keys = {'schema', 'method_id', 'selected_count', 'attempted',
+                    'scored', 'feasible_asr', 'counts', 'rows', 'registered_context'}
+    if set(data) - allowed_keys:
+        raise ValueError('Unexpected feature preflight receipt fields')
+    rows = data.get('rows')
+    if not isinstance(rows, list) or len(rows) != data['selected_count']:
+        raise ValueError('Invalid feature preflight coverage length')
+    unsupported, no_editable, canonical_invalid = {}, {}, {}
+    global_reasons = set()
+    ids = []
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict) or type(row.get('selection_index')) is not int or
+                row['selection_index'] != index or row.get('method_id') != method):
+            raise ValueError('Invalid feature preflight row order')
+        ids.append(row.get('registered_source_id'))
+        status, reason = row.get('preflight_disposition'), row.get('reason_code')
+        if status in ('METHOD_UNSUPPORTED', 'NO_EDITABLE_COORDINATES_NOT_ATTEMPTED',
+                      'CANONICAL_INVALID'):
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError('Missing preflight classification reason')
+            mapping = {'METHOD_UNSUPPORTED': unsupported,
+                       'NO_EDITABLE_COORDINATES_NOT_ATTEMPTED': no_editable,
+                       'CANONICAL_INVALID': canonical_invalid}[status]
+            mapping[index] = reason
+        elif status == 'EVIDENCE_HOLD':
+            if not isinstance(reason, str) or not reason.startswith('EVIDENCE_HOLD:'):
+                raise ValueError('Invalid source-evidence HOLD')
+            global_reasons.add(reason)
+        elif status not in ('NOT_ATTEMPTED_INCOMPLETE_RUN',
+                            'PREFLIGHT_SUPPORTED_NOT_ATTEMPTED') or reason is not None:
+            raise ValueError('Unexecuted preflight cannot claim attack outcome')
+    if global_reasons and len(global_reasons) != 1:
+        raise ValueError('Conflicting evidence HOLD classifications')
+    if global_reasons and any(row['preflight_disposition'] != 'EVIDENCE_HOLD' for row in rows):
+        raise ValueError('Global evidence HOLD cannot blame selected individuals')
+    rebuilt = build_feature_preflight_ledger(
+        source_ids=ids, method_id=method, unsupported=unsupported,
+        no_editable=no_editable, canonical_invalid=canonical_invalid,
+        evidence_hold=next(iter(global_reasons)) if global_reasons else None).to_dict()
+    if any(data.get(key) != rebuilt[key] for key in rebuilt):
+        raise ValueError('Feature preflight counts or statuses disagree with ordered rows')
+
+
+def _preflight_receipt_bytes(payload: dict[str, Any]) -> bytes:
+    _validate_feature_preflight_payload(payload)
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                           allow_nan=False).encode('utf-8')
+    document = {**payload, 'payload_sha256': hashlib.sha256(canonical).hexdigest()}
+    return (json.dumps(document, indent=2, sort_keys=True,
+                       allow_nan=False) + '\n').encode('utf-8')
+
+
+def _write_preflight_bytes(path: str | Path, payload: dict[str, Any]) -> None:
+    """Atomically create a new report without overwriting existing evidence."""
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='wb', prefix='.preflight-',
+                                         suffix='.tmp', dir=destination.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(_preflight_receipt_bytes(payload))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, destination)  # O_EXCL semantics: do not replace older evidence
+        directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_feature_preflight_receipt(
+    path: str | Path, ledger: FeaturePreflightLedger, *,
+    bound_source_view: RawSourceView,
+    context: Mapping[str, str | int] | None = None,
+) -> None:
+    """Persist ordered source-bound preflight knowledge, never an attack result.
+
+    Callers must separately verify source physical64 and applicability. This
+    writer checks the bound selection identity, not PCAP source authenticity.
+    """
+    if not isinstance(bound_source_view, RawSourceView) or bound_source_view.reference_digests is None:
+        raise ConfigurationError('EVIDENCE_HOLD: registered bound source IDs required')
+    bound_ids = tuple(bound_source_view[index].sample_id for index in range(len(bound_source_view)))
+    if bound_ids != tuple(row.registered_source_id for row in ledger.rows):
+        raise ValueError('Preflight source ID order disagrees with bound selection')
+    payload = ledger.to_dict()
+    if context is not None:
+        if (not isinstance(context, Mapping) or
+                set(context) - {'experiment_id', 'execution_seed', 'split_seed'} or
+                any(type(value) not in (str, int) for value in context.values())):
+            raise ValueError('Invalid registered preflight context')
+        payload['registered_context'] = dict(context)
+    _write_preflight_bytes(path, payload)
+
+
+def read_feature_preflight_receipt(path: str | Path) -> dict[str, Any]:
+    """Check receipt bytes, stage semantics and original source order."""
+    payload = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(payload, dict) or not isinstance(payload.get('payload_sha256'), str):
+        raise ValueError('Missing feature preflight receipt checksum')
+    checksum = payload.pop('payload_sha256')
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                           allow_nan=False).encode('utf-8')
+    if hashlib.sha256(canonical).hexdigest() != checksum:
+        raise ValueError('Feature preflight receipt checksum integrity mismatch')
+    _validate_feature_preflight_payload(payload)
+    payload['payload_sha256'] = checksum
+    return payload
+
+
+def _require_bound_ciciomt_source(
+    source_view: RawSourceView | None, *, selected_count: int,
+    valid_mask: np.ndarray | None,
+) -> None:
+    """Existing mandatory ordered-source preflight, without a fallback receipt."""
+    if (not isinstance(source_view, RawSourceView) or
+            source_view.reference_digests is None or
+            len(source_view) != selected_count or valid_mask is None):
+        raise ConfigurationError(
+            'EVIDENCE_HOLD: bound ordered CICIoMT source and occupancy required'
+        )
+
+
 def preflight_editable_rows(
     original_physical: np.ndarray, occupied: np.ndarray, applicable: np.ndarray,
     feature_names: Sequence[str], immutable_features: Sequence[str],
@@ -384,6 +533,8 @@ class EvaluationEngine:
         max_samples: int | None = None,
         logger: logging.Logger | None = None,
         dataset_name: str | None = None,
+        preflight_receipt_path: str | Path | None = None,
+        preflight_context: Mapping[str, str | int] | None = None,
     ) -> None:
         require_scoring_release(dataset_name=dataset_name)
         require_problem_space_review(isinstance(attack, ProblemSpaceAttack))
@@ -454,6 +605,22 @@ class EvaluationEngine:
         self.batch_size = int(batch_size)
         self.logger = logger
         self.last_preflight_ledger: FeaturePreflightLedger | None = None
+        self.preflight_receipt_path = preflight_receipt_path
+        self.preflight_context = preflight_context
+
+    def _record_preflight(self, ledger: FeaturePreflightLedger,
+                          source_view: RawSourceView, *, held: bool) -> None:
+        self.last_preflight_ledger = ledger
+        if self.preflight_receipt_path is not None:
+            write_feature_preflight_receipt(
+                self.preflight_receipt_path, ledger, bound_source_view=source_view,
+                context=self.preflight_context)
+        (self.logger or logging.getLogger(__name__)).log(
+            logging.WARNING if held else logging.INFO,
+            'FEATURE_PREFLIGHT_LEDGER %s',
+            json.dumps(ledger.to_dict(), sort_keys=True),
+        )
+
 
     @staticmethod
     def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources, scratch_dir=None):
@@ -510,9 +677,12 @@ class EvaluationEngine:
                 raise ValueError("Clean valid_mask must contain a contiguous real-packet prefix")
         fixed_ciciomt = tuple(feature_names) == CICIOMT2024_FIELDS
         if fixed_ciciomt:
-            if (not isinstance(source_view, RawSourceView) or source_view.reference_digests is None
-                    or len(source_view) != len(y_np) or valid_mask is None):
-                raise ValueError('EVIDENCE_HOLD: bound ordered CICIoMT source and occupancy required')
+            try:
+                _require_bound_ciciomt_source(
+                    source_view, selected_count=len(y_np), valid_mask=valid_mask)
+            except ConfigurationError as exc:
+                (self.logger or logging.getLogger(__name__)).error('%s', exc)
+                raise
             verified_applicable = np.empty((len(y_np), 20, 6), dtype=np.bool_)
         else:
             if source_view is not None:
@@ -593,16 +763,13 @@ class EvaluationEngine:
                     if str(exc).startswith('EVIDENCE_HOLD:'):
                         # Source IDs were bound before the cache was released;
                         # the failure does not establish per-row method support.
-                        self.last_preflight_ledger = bound_source_evidence_hold_ledger(
-                            source_view,
-                            method_id=str(getattr(self.attack, 'attack_name',
-                                                  type(self.attack).__name__)),
-                            reason=str(exc),
-                        )
-                        (self.logger or logging.getLogger(__name__)).warning(
-                            'FEATURE_PREFLIGHT_LEDGER %s',
-                            json.dumps(self.last_preflight_ledger.to_dict(), sort_keys=True),
-                        )
+                        self._record_preflight(
+                            bound_source_evidence_hold_ledger(
+                                source_view,
+                                method_id=str(getattr(self.attack, 'attack_name',
+                                                      type(self.attack).__name__)),
+                                reason=str(exc)),
+                            source_view, held=True)
                     raise
                 ordered_source_ids.extend(source_ids)
                 verified_applicable[verify_start:verify_stop] = source_fields
@@ -668,19 +835,15 @@ class EvaluationEngine:
             # A definite no-edit source is not classified as method unsupported.
             no_editable_reasons = {row: reason for row, reason in no_editable_preflight.items()
                                    if row not in unsupported_reasons}
-            self.last_preflight_ledger = build_feature_preflight_ledger(
+            ledger = build_feature_preflight_ledger(
                 source_ids=ordered_source_ids,
                 method_id=str(getattr(self.attack, 'attack_name', type(self.attack).__name__)),
                 unsupported=unsupported_reasons,
                 no_editable=no_editable_reasons,
             )
             held = bool(unsupported_reasons or no_editable_reasons)
-            preflight_report = self.last_preflight_ledger.to_dict()
-            (self.logger or logging.getLogger(__name__)).log(
-                logging.WARNING if held else logging.INFO,
-                'FEATURE_PREFLIGHT_LEDGER %s',
-                json.dumps(preflight_report, sort_keys=True),
-            )
+            self._record_preflight(ledger, source_view, held=held)
+            preflight_report = ledger.to_dict()
             if held:
                 raise ConfigurationError(
                     'INCOMPLETE_RUN: feature-space preflight stopped before generation/query; '

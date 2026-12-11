@@ -45,6 +45,25 @@ from runtime.factory import _build_model, _cfg, _inject_dynamic_dataset_shape, _
 from .calibrate_detector import _editable_mask
 from .lee_registration import load_registered_lee_detector
 
+def _bind_ciciomt_source_selection(dataset, indices, clean_physical, logger):
+    """Bind the original selected rows before any model can be constructed."""
+    if dataset.raw_traffic is None:
+        reason = 'EVIDENCE_HOLD: registered source view unavailable'
+        if logger is not None:
+            logger.error('%s', reason)
+        raise ConfigurationError(reason)
+    try:
+        return dataset.raw_traffic.select(indices).bind_reference(
+            clean_physical, np.asarray(dataset.valid_mask)[indices],
+            [dataset.sample_ids[int(i)] for i in indices],
+        )
+    except ValueError as exc:
+        reason = f'EVIDENCE_HOLD: registered source binding failed: {exc}'
+        if logger is not None:
+            logger.error('%s', reason)
+        raise ConfigurationError(reason) from exc
+
+
 def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                          logger: logging.Logger | None = None,
                          progress: ProgressCallback | None = None) -> Mapping[str, float]:
@@ -159,12 +178,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     feature_names = tuple(dataset.feature_names)
     selected_source_view = None
     if str(cfg['dataset']['name']) == 'ciciomt2024':
-        if dataset.raw_traffic is None:
-            raise ConfigurationError('EVIDENCE_HOLD: registered source view unavailable')
-        selected_source_view = dataset.raw_traffic.select(sample_indices).bind_reference(
-            x_raw, np.asarray(dataset.valid_mask)[sample_indices],
-            [dataset.sample_ids[int(i)] for i in sample_indices],
-        )
+        selected_source_view = _bind_ciciomt_source_selection(
+            dataset, sample_indices, x_raw, logger)
     if logger:
         logger.info(
             "evaluate.start seed=%d device=%s dataset=%s samples=%d features=%d attack=%s "
@@ -524,6 +539,16 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         batch_size=int(evaluation_cfg.get("batch_size", 256)),
         max_samples=max_samples,
         logger=logger,
+        preflight_receipt_path=(
+            Path(cfg.get('output_dir', '../runs')) / 'per_seed' /
+            f'feature_preflight_seed{seed}.json'
+            if selected_source_view is not None else None
+        ),
+        preflight_context=(
+            {'experiment_id': store.read()['experiment_id'],
+             'execution_seed': int(seed), 'split_seed': int(target_split_seed)}
+            if selected_source_view is not None else None
+        ),
     )
 
     valid_mask = getattr(dataset, "valid_mask", None)
