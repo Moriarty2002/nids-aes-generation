@@ -29,6 +29,7 @@ from .forward import forward_model
 TrainingBatch = (
     tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 )
 
 
@@ -38,6 +39,7 @@ def _batch_packet_mask(
     *,
     base_mask_fn: PerturbationMaskFn | None,
     packet_valid_mask: torch.Tensor,
+    packet_applicable_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Intersect the endpoint edit set with true (unpadded) packet positions.
 
@@ -47,7 +49,10 @@ def _batch_packet_mask(
     """
     if x.ndim not in (2, 3):
         raise ValueError("Packet masking requires (B,T*F) or (B,T,F) input")
-    valid = torch.as_tensor(packet_valid_mask, device=x.device, dtype=torch.bool)
+    raw_valid = torch.as_tensor(packet_valid_mask, device=x.device)
+    if raw_valid.dtype != torch.bool and not bool(((raw_valid == 0) | (raw_valid == 1)).all()):
+        raise ValueError("packet_valid_mask must be exact binary")
+    valid = raw_valid.to(torch.bool)
     if valid.ndim != 2 or valid.shape[0] != x.shape[0]:
         raise ValueError("packet_valid_mask must have shape (B,T)")
     t = valid.shape[1]
@@ -67,7 +72,15 @@ def _batch_packet_mask(
         full_mask = _resolve_perturbation_mask(x, y, base_mask_fn)
         assert full_mask is not None
     with torch.no_grad():
-        return full_mask * valid.unsqueeze(-1).expand(-1, -1, f).reshape_as(x)
+        permitted = valid.unsqueeze(-1).expand(-1, -1, f)
+        if packet_applicable_mask is not None:
+            applicable = torch.as_tensor(packet_applicable_mask, device=x.device)
+            if applicable.dtype != torch.bool or applicable.shape != (len(x), t, f):
+                raise ValueError("packet_applicable_mask must be boolean (B,T,F)")
+            if torch.any(applicable & ~valid.unsqueeze(-1)):
+                raise ValueError("Applicability cannot include padded packets")
+            permitted = permitted & applicable
+        return full_mask * permitted.reshape_as(x)
 
 
 
@@ -367,10 +380,13 @@ def train_classifier(
             progress(train_phase, completed=0, total=len(train_loader),
                      unit='batches', epoch=epoch, epochs=epochs)
         for train_batch_number, train_batch in enumerate(train_loader, start=1):
-            if not isinstance(train_batch, (tuple, list)) or len(train_batch) not in (2, 3):
-                raise ValueError("Training batches must be (x,y) or (x,y,packet_valid_mask)")
+            if not isinstance(train_batch, (tuple, list)) or len(train_batch) not in (2, 3, 4):
+                raise ValueError("Training batches must be (x,y[,occupied[,applicable]])")
             x, y = train_batch[:2]
-            batch_valid_mask = train_batch[2] if len(train_batch) == 3 else None
+            batch_valid_mask = train_batch[2] if len(train_batch) >= 3 else None
+            batch_applicable = train_batch[3] if len(train_batch) == 4 else None
+            if batch_applicable is not None and mode not in {"pgd", "trades"}:
+                raise ValueError("Field applicability belongs only to robust training")
             x = x.to(
                 wrapper.device,
                 dtype=torch.float32,
@@ -392,6 +408,7 @@ def train_classifier(
                     _batch_packet_mask,
                     base_mask_fn=perturbation_mask_fn,
                     packet_valid_mask=batch_valid_mask,
+                    packet_applicable_mask=batch_applicable,
                 )
 
             loss, logits = step_fn(model, x, y, batch_mask_fn, batch_valid_mask)

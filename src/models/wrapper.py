@@ -100,7 +100,9 @@ class PyTorchModelWrapper(ModelWrapper):
         mask = self._active_valid_mask if valid_mask is None else valid_mask
         if mask is None:
             raise ValueError("Sequence models require a real-packet valid_mask")
-        mask = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+        mask = (mask.to(device=self.device, dtype=torch.bool)
+                if isinstance(mask, torch.Tensor)
+                else torch.tensor(mask, dtype=torch.bool, device=self.device))
         if tuple(mask.shape) != (len(tensor), tensor.shape[1]):
             raise ValueError("Sequence-model valid_mask does not match input topology")
         return self.model(tensor, valid_mask=mask)

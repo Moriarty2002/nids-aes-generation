@@ -1,4 +1,3 @@
-"""G2-P1 controlled numerical and finalization contracts; no genuine payloads."""
 import numpy as np
 import pytest
 

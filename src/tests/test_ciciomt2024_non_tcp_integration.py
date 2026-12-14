@@ -108,9 +108,6 @@ def test_contradictory_detached_applicability_is_a_hold_not_source_invalidity():
 def test_held_adversarial_defense_entry_precedes_device_or_model(monkeypatch, defense_mode):
     import workflow.train as training
 
-    # Test-only release stub reaches the *additional* applicability guard. If
-    # that guard regresses, the sentinel stops before any device/model work.
-    monkeypatch.setattr(training, 'require_config_release', lambda cfg: None)
     monkeypatch.setattr(training, 'configure_process_device',
                         lambda gpu: pytest.fail('DEVICE_OR_MODEL_ENTRY_REACHED'))
     config = {'dataset': {'name': 'ciciomt2024'},
@@ -122,10 +119,9 @@ def test_held_adversarial_defense_entry_precedes_device_or_model(monkeypatch, de
 def test_held_lee_entry_precedes_device_or_model(monkeypatch):
     import workflow.calibrate_detector as calibration
 
-    monkeypatch.setattr(calibration, 'require_config_release', lambda cfg: None)
     monkeypatch.setattr(calibration, 'configure_process_device',
                         lambda gpu: pytest.fail('DEVICE_OR_MODEL_ENTRY_REACHED'))
-    with pytest.raises(ConfigurationError, match='EVIDENCE_HOLD.*applicability'):
+    with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
         calibration.calibrate_detector_seed(
             config={'dataset': {'name': 'ciciomt2024'}}, seed=1, gpu='cpu')
 

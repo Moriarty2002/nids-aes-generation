@@ -99,7 +99,8 @@ def _write_summary(output_dir: Path, seed_rows: list[dict[str, Any]], baseline_r
 
 def _action(cfg: DictConfig) -> None:
     require_action_release(cfg.dataset.get("name"), str(cfg.action),
-                           (cfg.dataset.get("params") or {}).get("fields") or ())
+                           (cfg.dataset.get("params") or {}).get("fields") or (),
+                           attack_name=(cfg.get("attack") or {}).get("name"))
     discover_all()
     apply_budget(cfg)
     action = str(cfg.action)

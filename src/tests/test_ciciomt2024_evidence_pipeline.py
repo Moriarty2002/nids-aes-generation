@@ -16,7 +16,7 @@ import pytest
 from attacks.result import AttackResult
 from ciciomt_evidence import pipeline
 from ciciomt_evidence.pipeline import AttemptPlan, IndependentEvidence, ObservedResult
-from ciciomt_evidence.barrier import require_scoring_release, require_action_release
+from ciciomt_evidence.barrier import require_action_release
 from core.exceptions import ConfigurationError
 from evaluator.engine import EvaluationEngine
 
@@ -272,38 +272,37 @@ def test_attempt_ledger_and_replay():
         pipeline.review_attempts(planned,results+[('fixture:unexpected',a[1])],registry,fixture_statistics=(STATS, STATS_PIN))
 
 
-def test_evaluator_hold_before_any_access():
-    class Forbidden:
-        def __getattr__(self,name):
-            raise AssertionError('Unexpected model/attack access: '+name)
-    with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
-        EvaluationEngine(Forbidden(),Forbidden(),Forbidden(),dataset_name='ciciomt2024')
-    # Direct legacy call: no initialized evaluator, tensor or attack available.
-    engine=object.__new__(EvaluationEngine)
-    with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
-        engine.run(Forbidden(),Forbidden(),feature_names=('TTL','PL','DIR','FLG','IAT','WIN','FEAT_PAD_MASK'))
-    require_scoring_release(dataset_name='ciciot2023',feature_names=('x','y'))
-    for action in ('evaluate_attack','evaluate_distribution_stress','calibrate_detector','train_attack'):
-        with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
-            require_action_release('CICIoMT2024',action)
+def test_evaluator_keeps_surrogate_separate_from_frozen_target():
+    from types import SimpleNamespace
+    from constraints.gatekeeper import UniversalConstraintGatekeeper
+    target = object()
+    attack = SimpleNamespace(requires_gradients=False, query_based=False)
+    with pytest.raises(ValueError, match='never bind the target model'):
+        EvaluationEngine(target, attack, UniversalConstraintGatekeeper(),
+                         attack_model=target, dataset_name='ciciomt2024')
+    for action in ('train_nids', 'train_attack', 'evaluate_attack'):
+        require_action_release('CICIoMT2024', action)
+    for action in ('evaluate_distribution_stress', 'calibrate_detector'):
+        with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
+            require_action_release('CICIoMT2024', action)
     with pytest.raises(ConfigurationError, match='REGISTERED_PHYSICAL_PREPROCESSING_HOLD'):
-        require_action_release('ciciomt2024','preprocess')
+        require_action_release('ciciomt2024', 'preprocess')
 
 
-@pytest.mark.parametrize('module,func',[('workflow.evaluate','evaluate_attack_seed'),
-    ('workflow.distribution_stress','distribution_stress_seed'),('workflow.calibrate_detector','calibrate_detector_seed'),
-    ('workflow.train','train_attack_seed')])
-def test_direct_worker_bypass(module,func):
-    target=getattr(importlib.import_module(module),func)
-    # No config/artifacts/model/attack exists. Guard must be first.
-    with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
-        target(config={'dataset':{'name':'ciciomt2024'},'evaluation':{'strict_constraints':False}},seed=0,gpu='forbidden')
+@pytest.mark.parametrize('module,func,expected', [
+    ('workflow.distribution_stress', 'distribution_stress_seed', 'DEFERRED_WORKSTREAM'),
+    ('workflow.calibrate_detector', 'calibrate_detector_seed', 'DEFERRED_WORKSTREAM'),
+])
+def test_direct_deferred_workers_are_not_admitted(module, func, expected):
+    target = getattr(importlib.import_module(module), func)
+    with pytest.raises(ConfigurationError, match=expected):
+        target(config={'dataset': {'name': 'ciciomt2024'}}, seed=0, gpu='forbidden')
 
 
-def test_preflight_bypass():
+def test_preflight_requires_a_real_model_configuration():
     from workflow.preflight import preflight_action
-    with pytest.raises(ConfigurationError,match='CNN_SCORING_NOT_AUTHORIZED'):
-        preflight_action(None,{'dataset':{'name':'ciciomt2024'}},'evaluate_attack',[1])
+    with pytest.raises(KeyError, match='model'):
+        preflight_action(None, {'dataset': {'name': 'ciciomt2024'}}, 'evaluate_attack', [1])
 
 
 def test_native_object_observation_is_byte_bound():

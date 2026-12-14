@@ -16,7 +16,6 @@ from constraints.ciciomt2024_numerical import canonical, qualify_numerical_contr
 from core.exceptions import ConfigurationError
 from . import capture, interfaces, byte_auditor
 from .authority_contract import assess_evidence_authority
-from .barrier import REAL_ADMISSION, CNN_SCORING
 from .source_view import build_source_view, canonical_window
 from .clean_input import selected_capture
 from data.ciciomt2024_source import SelectedFlow
@@ -24,7 +23,8 @@ from data.ciciomt2024_source import SelectedFlow
 METHODS = frozenset(('DeepRed', 'Mirage', 'TANTRA', 'DummyPCAPMutator'))
 OUTCOMES = ('NATIVE_FAILED', 'UNAUTHORIZED', 'NUMERICAL_INVALID', 'EVIDENCE_HOLD',
             'NO_OP', 'VALID_BUT_UNSCORABLE', 'ELIGIBLE_BUT_UNSCORED')
-HOLDS = dict(real_admission=REAL_ADMISSION, cnn_scoring=CNN_SCORING,
+# This receipt covers postponed native/PCAP evidence, not feature-space model training.
+HOLDS = dict(real_admission='REAL_ADMISSION_HOLD', cnn_scoring='CNN_SCORING_NOT_AUTHORIZED',
              native_T30='NOT_RUN', physical='HOLD', actual_context='HOLD',
              production_authentication='NOT_CERTIFIED',
              production_numerical='COMPATIBILITY_HOLD', aggregate='DEFERRED_ORCHESTRATOR',

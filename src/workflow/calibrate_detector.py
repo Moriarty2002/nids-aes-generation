@@ -23,7 +23,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from ciciomt_evidence.barrier import require_config_release, require_scoring_release
+from ciciomt_evidence.barrier import require_action_release
+from core.packet_schema import CICIOMT2024_FIELDS
 from attacks.feature_space.fgsm import FGSMAttack
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.dual_representation import encode_normalized32, _restore_target_physical_protected_inplace
@@ -40,7 +41,7 @@ from defenses.lee_contract import (
     POLICIES, PREDICATES, array_digest, batch_content,
     summarize, terminal_reason, validate_config, validate_receipt,
 )
-from defenses.empirical_at import _validated_packet_mask
+from defenses.empirical_at import _validated_packet_mask, _registered_applicability_for_indices
 from models.wrapper import PyTorchModelWrapper
 from orchestrator.device import configure_process_device
 from orchestrator.runner import seed_everything
@@ -84,15 +85,25 @@ def _ordered_indices(dataset: Any, ordered_ids: Sequence[str]) -> np.ndarray:
     return np.asarray([positions[str(k)] for k in ordered_ids], dtype=np.int64)
 
 
+def _check_applicable(applicable: np.ndarray | None, count: int) -> np.ndarray:
+    if (not isinstance(applicable, np.ndarray) or applicable.dtype != np.bool_
+            or applicable.shape != (count, 20, 6)):
+        raise ConfigurationError('EVIDENCE_HOLD: Lee requires verified Boolean (N,20,6) applicability')
+    return applicable
+
+
 def _editable_mask(x: np.ndarray, norm: Any, names: tuple[str, ...], valid: np.ndarray,
-                   immutable: Sequence[str]) -> np.ndarray:
+                   immutable: Sequence[str], applicable: np.ndarray | None = None) -> np.ndarray:
     # Reuse exactly the attack's directional packet-ownership rules for Lee's
     # optional virtual score perturbation; no physical data is mutated.
     candidate = FGSMAttack(epsilon=0., feature_names=names, immutable_features=tuple(immutable))
     editable = candidate.victim_packet_perturbation_mask(
         torch.as_tensor(x), names, normalization_mean=norm.mean,
         normalization_std=norm.std, valid_mask=valid,
+        source_applicable=applicable,
     ).cpu().numpy().astype(bool)
+    if tuple(names) == CICIOMT2024_FIELDS:
+        _check_applicable(applicable, x.shape[0])
     for idx, name in enumerate(names):
         if name.upper() in {str(v).upper() for v in immutable} | {'DIR', 'FLG'}:
             editable.reshape(len(x), -1, len(names))[:, :, idx] = False
@@ -106,28 +117,34 @@ def _gate(norm, dataset):
                                if getattr(dataset, 'include_padding_indicator', False) else None))
 
 
-def _clean_admission(physical, norm, names, mask, dataset, ranges):
+def _clean_admission(physical, norm, names, mask, dataset, ranges, applicable=None):
     """Operational Lee eligibility, not canonical clean measurement validity."""
+    if tuple(names) == CICIOMT2024_FIELDS:
+        applicable = _check_applicable(applicable, len(physical))
     encoded = encode_normalized32(physical, names, norm.mean, norm.std)
     gate = _gate(norm, dataset).validate(encoded, names, authoritative_physical=physical,
-                                       original_physical=physical, valid_mask=mask)
+        original_physical=physical, valid_mask=mask, source_applicable=applicable)
     rules = sorted({v.rule for v in gate.violations})
     view = physical.reshape(len(physical),20,len(names))
     for name, (lo, hi) in ranges.items():
-        if np.any(((view[..., names.index(name)] < lo) | (view[..., names.index(name)] > hi)) & mask):
+        is_applicable = mask if applicable is None else mask & applicable[..., names.index(name)]
+        if np.any(((view[..., names.index(name)] < lo) | (view[..., names.index(name)] > hi)) & is_applicable):
             rules.append('declared_range_'+name)
     return bool(gate.accepted.all() and not rules), sorted(set(rules))
 
 
-def _structurally_potential(physical, mask, names, immutable, ranges):
+def _structurally_potential(physical, mask, names, immutable, ranges, applicable=None):
     view = physical.reshape(20, len(names))
     owned = mask.reshape(20) & (view[:,names.index('DIR')] == 0.)
+    if tuple(names) == CICIOMT2024_FIELDS:
+        applicable = _check_applicable(applicable, 1).reshape(20, len(names))
     for j, name in enumerate(names):
         if name in {'PL','IAT','WIN','TTL'} - set(immutable):
             lo, hi = ranges[name]
             hi = min(hi, {'PL':1500, 'WIN':65535, 'TTL':255}.get(name, hi))
             if name != 'IAT': lo, hi = np.ceil(lo), np.floor(hi)
-            if np.any(owned & ((view[:,j] > lo) | (view[:,j] < hi))):
+            permitted = owned if applicable is None else owned & applicable[:, j]
+            if np.any(permitted & ((view[:,j] > lo) | (view[:,j] < hi))):
                 return True
     return False
 
@@ -143,7 +160,10 @@ def _validate_target_ownership_domain(norm, names, shape, immutable):
     physical.reshape(2,20,len(names))[1,:,names.index('DIR')] = 1.
     encoded = encode_normalized32(physical,names,norm.mean,norm.std)
     mask = np.ones((2,20),dtype=bool)
-    actual = _editable_mask(encoded,norm,names,mask,immutable).reshape(2,20,len(names))
+    # This normalizer-only test has no actual source occurrences: use an
+    # explicit all-applicable synthetic domain, never a production fallback.
+    applicable = np.ones((2,20,len(names)), dtype=np.bool_)
+    actual = _editable_mask(encoded,norm,names,mask,immutable,applicable).reshape(2,20,len(names))
     expected = np.zeros_like(actual);expected[0] = True
     for name in set(immutable) | {'DIR','FLG'}:
         expected[:,:,names.index(name)] = False
@@ -158,10 +178,12 @@ def _save_receipt(cfg, receipt, status, error=None, defender_work=None):
 
 
 def _admit_pair(pristine, proposed, source_shape, source_norm, target_norm, names,
-                mask, dataset, immutable, ranges, budget):
+                mask, dataset, immutable, ranges, budget, applicable=None):
     """Independent final admission and numerical P/S/Q; no model/query interface."""
     if proposed.dtype != np.float64 or pristine.dtype != np.float64 or proposed.shape != pristine.shape:
         raise ValueError('Pair admission requires aligned authoritative physical64')
+    if tuple(names) == CICIOMT2024_FIELDS:
+        applicable = _check_applicable(applicable, len(pristine))
     physical = np.array(proposed, copy=True)
     _restore_target_physical_protected_inplace(physical, pristine, names,
         immutable_features=immutable, valid_mask=mask)
@@ -178,9 +200,16 @@ def _admit_pair(pristine, proposed, source_shape, source_norm, target_norm, name
     try:
         gate = _gate(target_norm, dataset).validate(encoded, names,
             authoritative_physical=physical, original_physical=pristine, valid_mask=mask,
+            source_applicable=applicable,
+            method_ranges=ranges if applicable is not None else None,
             attack_budget=budget, budget_normalization_mean=source_norm.mean,
             budget_normalization_std=source_norm.std)
-        _, declared_rules = _clean_admission(physical,target_norm,names,mask,dataset,ranges)
+        # Gate-rejected candidates are recorded as rejections. Never reinterpret
+        # a malformed candidate as a malformed registered source measurement.
+        declared_rules = []
+        if bool(gate.accepted[0]):
+            _, declared_rules = _clean_admission(
+                physical, target_norm, names, mask, dataset, ranges, applicable)
         rules = sorted({v.rule for v in gate.violations} | set(declared_rules))
         observation.update(G=bool(gate.accepted[0] and not rules), gate_rules=rules)
     except ConfigurationError:
@@ -204,12 +233,7 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     classifier checkpoint. This is a detector-only experiment action.
     """
     cfg = _cfg(config)
-    require_config_release(cfg)
-    if str(cfg.get('dataset', {}).get('name', '')).lower() == 'ciciomt2024':
-        raise ConfigurationError(
-            'EVIDENCE_HOLD: CICIoMT2024 Lee calibration requires bound source '
-            'applicability for clean admission, virtual edits and final gate checks'
-        )
+    require_action_release(cfg['dataset']['name'], 'calibrate_detector')
     detector_cfg = dict(cfg.get('detector') or {})
     if not detector_cfg.get('enabled') or detector_cfg.get('name') != LeeMultilayerMahalanobis.REGISTRY_NAME:
         raise ConfigurationError('calibrate_detector requires enabled Lee multilayer detector')
@@ -224,7 +248,6 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     seed_everything(role_seed(cfg, 'detector', target_seed))
     _inject_dynamic_dataset_shape(cfg)
     dataset = _instantiate_dataset(cfg, seed)
-    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, labels = dataset.raw_arrays()
     if not isinstance(x_raw, np.ndarray):
         raise ConfigurationError('Lee requires an authoritative physical64 NumPy array')
@@ -307,6 +330,12 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     train_ids, val_ids, test_ids = (context[k] for k in ('train_ids', 'validation_ids', 'test_ids'))
     tr = _ordered_indices(dataset, train_ids)
     va = _ordered_indices(dataset, val_ids)
+    applicable_train = applicable_val = None
+    if str(cfg['dataset']['name']).lower() == 'ciciomt2024':
+        applicable_train = _registered_applicability_for_indices(
+            dataset.raw_traffic, x_raw, mask, dataset.sample_ids, tr)
+        applicable_val = _registered_applicability_for_indices(
+            dataset.raw_traffic, x_raw, mask, dataset.sample_ids, va)
     classes = sorted(context['class_mapping'].values())
     if len(classes) < 2 or classes != list(range(len(classes))):
         raise ConfigurationError('Lee requires the complete registered native class schema')
@@ -325,8 +354,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                           batch_size=batch_size, shuffle=False, num_workers=0)
     norm_train = encode(x_raw[tr], target_norm, target_shape)
     norm_val = encode(x_raw[va], target_norm, target_shape)
-    allowed_train = _editable_mask(norm_train, target_norm, names, mask[tr], immutable)
-    allowed_val = _editable_mask(norm_val, target_norm, names, mask[va], immutable)
+    allowed_train = _editable_mask(norm_train, target_norm, names, mask[tr], immutable, applicable_train)
+    allowed_val = _editable_mask(norm_val, target_norm, names, mask[va], immutable, applicable_val)
     # Retain even invalid TRAIN content in refusal diagnostics; successful core
     # fitting independently checks its finite observed inputs against this list.
     train_content = [dict(id=train_ids[j], label=int(labels[index]),
@@ -334,10 +363,11 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         allowed_sha256=array_digest(allowed_train[j])) for j,index in enumerate(tr)]
     attempts = []
     train_errors = []
-    for index in tr:
+    for j, index in enumerate(tr):
         try:
             ok, rules = _clean_admission(x_raw[index:index+1], source_norm, names,
-                                         mask[index:index+1], dataset, ranges)
+                                         mask[index:index+1], dataset, ranges,
+                                         None if applicable_train is None else applicable_train[j:j+1])
         except ConfigurationError:
             raise  # Evidence HOLD must not become invalid clean traffic.
         except (ValueError, TypeError, RuntimeError) as exc:
@@ -349,14 +379,16 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         vm = mask[index:index+1]
         source_clean = encode(pristine, source_norm, source_shape)
         try:
-            clean, clean_rules = _clean_admission(pristine, source_norm, names, vm, dataset, ranges)
+            clean, clean_rules = _clean_admission(pristine, source_norm, names, vm, dataset, ranges,
+                None if applicable_val is None else applicable_val[j:j+1])
         except ConfigurationError:
             raise
         except (ValueError, TypeError, RuntimeError) as exc:
             clean, clean_rules = False, [str(exc)]
         attempts.append(dict(id=val_ids[j], label=int(labels[index]),
             C=clean, D=False, G=False, P=False, S=False, Q=False, attempted=False,
-            structurally_potential=bool(clean and _structurally_potential(pristine, vm, names, immutable, ranges)),
+            structurally_potential=bool(clean and _structurally_potential(pristine, vm, names,
+                immutable, ranges, None if applicable_val is None else applicable_val[j:j+1])),
             reason='not_attempted', error=None, clean_rules=clean_rules, gate_rules=[],
             plugin_queries=None, inference_records=0, gradient_forward_records=0, normalized_linf=None,
             clean_physical_sha256=array_digest(pristine.reshape(1,*target_shape)[0]),
@@ -406,7 +438,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                     with source.attack_mask_context(vm):
                         result = attack.generate(source_input, labels[index:index+1],
                             normalization_mean=source_norm.mean, normalization_std=source_norm.std,
-                            valid_mask=vm, _clean_authoritative_physical=pristine)
+                            valid_mask=vm, _clean_authoritative_physical=pristine,
+                            _source_applicable=(None if applicable_val is None else applicable_val[j:j+1]))
                     query = np.asarray(result.queries)
                     if query.shape != (1,) or query.dtype.kind not in 'iu' or query[0] < 0:
                         raise ValueError('Malformed per-record plugin query cost')
@@ -422,7 +455,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                         raise ValueError('Source result differs from canonical forward encoding')
                     observation, physical, encoded = _admit_pair(pristine_target,
                         raw.reshape(1,*target_shape), source_shape, source_norm, target_norm,
-                        names, vm, dataset, immutable, ranges, attack.final_budget_contract())
+                        names, vm, dataset, immutable, ranges, attack.final_budget_contract(),
+                        None if applicable_val is None else applicable_val[j:j+1])
                     row.update(observation)
                     if all(row[k] for k in PREDICATES):
                         selected.append(j)

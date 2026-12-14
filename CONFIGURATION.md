@@ -2,7 +2,7 @@
 
 The tables describe the default values in `src/configs/`. Choose a Hydra group with options such as `model=mlp`, `attack=pgd`, `detector=lee_multilayer` or `budget=smoke`. Individual settings can be overridden with `group.field=value`. For training-specific configurations, use `model/training=trades_at` or `model/training=empirical_at`. Hydra resolves expressions such as `${experiment_dir}` when the command runs.
 
-The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack contracts](src/attacks/README_ATTACKS.md).
+The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack parameter reference](ATTACK_PARAMETERS.md).
 
 ## Global runtime and evaluation parameters
 
@@ -341,12 +341,6 @@ Mahalanobis detectors fit scoring statistics rather than attack optimizers. The 
 | `attack_overrides.deepred.gan_epochs` | `1` | Reduced attack setting for smoke tests. The `research` profile keeps the attack configuration unchanged. |
 | `attack_overrides.mirage.training.simulator_epochs` | `1` | Reduced attack setting for smoke tests. The `research` profile keeps the attack configuration unchanged. |
 | `attack_overrides.mirage.training.episodes_per_class` | `2` | Reduced attack setting for smoke tests. The `research` profile keeps the attack configuration unchanged. |
-
-## Physical data and offline evidence
-
-The obsolete standalone aggregate and IPv4 packet-prefix extraction paths, their dataset, and the Hydra preprocessing group have been retired. `action=preprocess` is rejected before output creation for every dataset. The maintained CSV dataset adapters do not depend on these extractors.
-
-For registered CICIoMT2024, `SelectedFlow.canonical_window()` is the read-only clean representation interface. The existing independent `EvaluationEngine.review_ciciomt_attempts()` is the bounded offline review interface, not a way to produce classifier inputs for changed traffic. Ordinary problem-space evaluation is explicitly held; no configured or injected raw-to-classifier adapter remains. No Hydra override releases the operational holds.
 
 ## Reproducibility and evaluation notes
 

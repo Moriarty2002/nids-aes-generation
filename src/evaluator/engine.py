@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 import torch
 
-from ciciomt_evidence.barrier import require_scoring_release, require_problem_space_review
+from ciciomt_evidence.barrier import require_problem_space_review
 from data.ciciomt2024_source import RawSourceView, verified_applicability
 from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
@@ -72,6 +72,7 @@ class EvaluationOutput:
     detector_adversarial_scores: np.ndarray | None = None
     defended_predictions: np.ndarray | None = None
     normalized_perturbations: dict[str, np.ndarray] | None = None
+    physical_noop_mask: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -168,16 +169,23 @@ def _batched_detector_score(
     x: Any,
     batch_size: int,
     valid_mask: Any = None,
+    score_perturbation_mask: Any = None,
 ) -> np.ndarray:
-    """Score inputs through the detector in bounded batches to prevent OOM."""
+    """Score inputs and source-attested virtual edit masks in aligned batches."""
     n_samples = len(x)
     scores: list[np.ndarray] = []
     for start in range(0, n_samples, batch_size):
         kwargs = {}
-        if "valid_mask" in inspect.signature(detector.score).parameters:
+        signature = inspect.signature(detector.score).parameters
+        if "valid_mask" in signature:
             kwargs["valid_mask"] = (
                 None if valid_mask is None else _slice_batch(valid_mask, start, min(start + batch_size, n_samples))
             )
+        if score_perturbation_mask is not None:
+            if 'score_perturbation_mask' not in signature:
+                raise ValueError('Detector cannot consume registered virtual score mask')
+            kwargs['score_perturbation_mask'] = _slice_batch(
+                score_perturbation_mask, start, min(start + batch_size, n_samples))
         batch_scores = detector.score(
             _slice_batch(x, start, min(start + batch_size, n_samples)), model, **kwargs,
         )
@@ -290,6 +298,63 @@ def build_feature_preflight_ledger(
                               'PREFLIGHT_SUPPORTED_NOT_ATTEMPTED'), None
         rows.append(FeaturePreflightRow(index, sid, method_id, status, reason))
     return FeaturePreflightLedger(method_id, tuple(rows))
+
+
+def completed_feature_outcome_columns(
+    preflight: FeaturePreflightLedger, *, source_ids: Sequence[str],
+    accepted: np.ndarray, scored: np.ndarray, physical_noop: np.ndarray,
+    inference_queries: np.ndarray | None, strict_constraints: bool,
+) -> dict[str, np.ndarray]:
+    """Align *completed* evaluator observations with its original preflight.
+
+    This is a reporting adapter for the existing matched-outcomes NPZ, not a
+    scheduler or evidence source. The caller must pass independently observed
+    gate/score masks after a successful complete EvaluationEngine.run().
+    It must never be invoked on a held preflight or a partial generation run.
+    """
+    if not isinstance(preflight, FeaturePreflightLedger) or not preflight.rows:
+        raise ValueError('Completed execution requires a nonempty bound preflight')
+    if any(row.preflight_disposition != 'PREFLIGHT_SUPPORTED_NOT_ATTEMPTED'
+           for row in preflight.rows):
+        raise ValueError('A held or unsupported preflight cannot claim completed execution')
+    ids = tuple(source_ids)
+    if ids != tuple(row.registered_source_id for row in preflight.rows):
+        raise ValueError('Completed execution source identity/order differs from preflight')
+    n = len(ids)
+    for name, mask in (('accepted', accepted), ('scored', scored),
+                       ('physical_noop', physical_noop)):
+        if not isinstance(mask, np.ndarray) or mask.dtype != np.bool_ or mask.shape != (n,):
+            raise ValueError(f'{name} mask must be a boolean array of shape ({n},)')
+    if strict_constraints and not np.array_equal(scored, accepted):
+        raise ValueError('Strict completed scoring must exactly match independent gate admission')
+    if not strict_constraints and not np.all(scored):
+        raise ValueError('Non-strict diagnostic completed scoring must cover every generated row')
+    if inference_queries is None:
+        # Unknown per-record attribution is NOT zero model usage. The separate
+        # metered totals in EvaluationOutput remain authoritative.
+        queries = np.full(n, -1, dtype=np.int64)
+    else:
+        if (not isinstance(inference_queries, np.ndarray) or
+                inference_queries.shape != (n,) or
+                inference_queries.dtype.kind not in 'iu' or
+                np.any(inference_queries < 0)):
+            raise ValueError('Inference queries must be shape-aligned nonnegative integers')
+        queries = np.array(inference_queries, dtype=np.int64, copy=True)
+    stages = []
+    for gate_ok, was_scored, noop in zip(accepted, scored, physical_noop):
+        stage = 'GENERATED_' + ('NOOP_' if noop else '')
+        stage += 'GATE_ACCEPTED' if gate_ok else 'GATE_REJECTED'
+        stage += ('_DIAGNOSTIC_SCORED' if not gate_ok and was_scored else
+                  '_SCORED' if was_scored else '_UNSCORED')
+        stages.append(stage)
+    return {
+        'selection_index': np.arange(n, dtype=np.int64),
+        'registered_source_id': np.asarray(ids, dtype='U64'),
+        'generation_attempted_mask': np.ones(n, dtype=np.bool_),
+        'generation_physical_noop_mask': np.array(physical_noop, copy=True),
+        'per_flow_execution_stage': np.asarray(stages, dtype='U64'),
+        'surrogate_inference_queries_per_sample': queries,
+    }
 
 
 def _validate_feature_preflight_payload(data: dict[str, Any]) -> None:
@@ -536,7 +601,6 @@ class EvaluationEngine:
         preflight_receipt_path: str | Path | None = None,
         preflight_context: Mapping[str, str | int] | None = None,
     ) -> None:
-        require_scoring_release(dataset_name=dataset_name)
         require_problem_space_review(isinstance(attack, ProblemSpaceAttack))
         self.target_model = target_model
         # Enforce the benchmark-wide target-isolation policy even when the
@@ -658,8 +722,6 @@ class EvaluationEngine:
         each target-normalized batch to surrogate-normalized space on demand,
         without retaining a second normalized copy of the entire dataset.
         """
-        require_scoring_release(dataset_name=('ciciomt2024' if isinstance(source_view, RawSourceView) or isinstance(raw_traffic, RawSourceView) or isinstance(attack_input, RawSourceView) else None),
-                                feature_names=feature_names)
         require_problem_space_review(raw_traffic is not None or isinstance(self.attack, ProblemSpaceAttack))
         y_np = _as_numpy(y).astype(np.int64, copy=False)
         mode_contract = validate_attack(self.attack)
@@ -918,8 +980,11 @@ class EvaluationEngine:
         success_available: bool | None = None
         queries_available: bool | None = None
         first_metadata: dict[str, Any] = {}
+        # Additive, method-owned diagnostics across atomic source batches.
+        method_diagnostic_counts: Counter[str] = Counter()
         projection_metadata: dict[str, Any] | None = None
         physical_noop_count = 0
+        physical_noop_batches: list[np.ndarray] = []
         stage_counts: Counter[str] = Counter()
         stage_available = True
         stage_normalizer = None
@@ -1069,6 +1134,13 @@ class EvaluationEngine:
 
             if not first_metadata:
                 first_metadata = dict(batch_result.metadata)
+            method_counts = batch_result.metadata.get('method_diagnostics')
+            if method_counts is not None:
+                if (not isinstance(method_counts, dict) or
+                        any(not isinstance(key, str) or type(count) is not int or count < 0
+                            for key, count in method_counts.items())):
+                    raise ValueError('Method diagnostics require named nonnegative integer counts')
+                method_diagnostic_counts.update(method_counts)
             receipt = batch_result.metadata.get('physical_projection')
             if receipt is not None:
                 if projection_metadata is None:
@@ -1146,7 +1218,9 @@ class EvaluationEngine:
                 x_adv_physical.reshape(expected_batch_size, -1).view(np.uint64)
                 == batch_context.clean_physical_batch.reshape(expected_batch_size, -1).view(np.uint64)
             )
-            physical_noop_count += int(np.count_nonzero(np.all(same_bits, axis=1)))
+            batch_noops = np.all(same_bits, axis=1)
+            physical_noop_batches.append(batch_noops)
+            physical_noop_count += int(np.count_nonzero(batch_noops))
 
             if final_attack_budget is not None:
                 # This is the actual gate input, including evaluator restoration.
@@ -1268,10 +1342,21 @@ class EvaluationEngine:
                 accepted_batch if self.strict_constraints else np.ones(expected_batch_size, dtype=bool)
             )
             if self.detector is not None:
+                virtual_mask = None
+                if getattr(self.detector, 'preprocessing_magnitude', 0):
+                    if verified_applicable is not None:
+                        if self.detector.scoring_mask_builder is None:
+                            raise ValueError('Lee registered scoring policy is unavailable')
+                        virtual_mask = self.detector.scoring_mask_builder(
+                            x_clean_batch, batch_context.valid_mask_batch,
+                            verified_applicable[start:stop])
+                    elif getattr(self.detector, 'REGISTRY_NAME', '') == 'mahalanobis_multilayer_val_calibrated':
+                        raise ValueError('EVIDENCE_HOLD: Lee gradient scores require source applicability')
                 with ModelQueryMeter(self.target_model) as detector_clean_meter:
                     clean_scores = _batched_detector_score(
                         self.detector, self.target_model, x_clean_batch, self.batch_size,
                         valid_mask=batch_context.valid_mask_batch,
+                        score_perturbation_mask=virtual_mask,
                     )
                 target_detector_clean_counts.add(detector_clean_meter.counts)
                 adversarial_scores = np.full(expected_batch_size, np.nan, dtype=np.float64)
@@ -1282,6 +1367,8 @@ class EvaluationEngine:
                             x_adv_batch[score_mask_batch], self.batch_size,
                             valid_mask=(None if gate_valid_mask_batch is None
                                         else gate_valid_mask_batch[score_mask_batch]),
+                            score_perturbation_mask=(None if virtual_mask is None
+                                                     else virtual_mask[score_mask_batch]),
                         )
                     target_detector_adv_counts.add(detector_adv_meter.counts)
                 if len(clean_scores) != expected_batch_size:
@@ -1364,6 +1451,8 @@ class EvaluationEngine:
         if projection_metadata is not None:
             projection_metadata['independent_gate_rejected_count'] = int(np.count_nonzero(~accepted))
             first_metadata['physical_projection'] = projection_metadata
+        if method_diagnostic_counts:
+            first_metadata['method_diagnostics'] = dict(method_diagnostic_counts)
         stage_diagnostics = dict(applicable=final_attack_budget is not None, attempted_count=n_samples)
         if final_attack_budget is not None:
             stage_diagnostics.update(available=stage_available, norm=final_attack_budget.norm,
@@ -1619,4 +1708,5 @@ class EvaluationEngine:
             detector_adversarial_scores=detector_adversarial_scores,
             defended_predictions=defended_predictions,
             normalized_perturbations=perturbations,
+            physical_noop_mask=np.concatenate(physical_noop_batches),
         )

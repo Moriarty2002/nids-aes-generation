@@ -480,7 +480,7 @@ class _NormalizedArrayDataset(Dataset[tuple[Tensor, Tensor, Tensor]]):
         if self.valid_mask is None:
             packet_mask = torch.ones(features.shape[-2] if features.ndim == 3 else 1, dtype=torch.bool)
         else:
-            packet_mask = torch.as_tensor(self.valid_mask[sample_index], dtype=torch.bool)
+            packet_mask = torch.tensor(self.valid_mask[sample_index], dtype=torch.bool)
         return features, label, packet_mask, torch.tensor(sample_index)
 
 
@@ -1447,7 +1447,8 @@ class TDTCEAttack(FeatureSpaceAttack):
             stop = min(start + self.batch_size, len(x_array))
             x_batch = torch.as_tensor(x_array[start:stop], device=device, dtype=torch.float32)
             labels_batch = torch.as_tensor(y_array[start:stop], device=device, dtype=torch.long)
-            valid_batch = torch.as_tensor(
+            # Authoritative occupancy may be backed by read-only NumPy storage.
+            valid_batch = torch.tensor(
                 valid_mask_array[start:stop],
                 device=device,
                 dtype=torch.bool,

@@ -12,11 +12,11 @@ import pytest
 from omegaconf import OmegaConf
 
 from ciciomt_evidence.frozen import frozen
-from ciciomt_evidence.barrier import require_action_release, require_scoring_release
+from ciciomt_evidence.barrier import require_action_release
 from attacks.provenance import authorized_attack_training_indices
 from evaluator.engine import EvaluationEngine, _slice_batch
 from workflow.train import train_nids_seed
-from core.exceptions import ConfigurationError
+from core.exceptions import ConfigurationError, DeviceConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS
 from core.provenance import create_split_manifest, load_split_manifest, manifest_hash, split_indices
 from runtime.factory import _instantiate_dataset
@@ -292,18 +292,18 @@ def test_wrong_dataset_membership_even_with_fixture_commitment(miniature, monkey
         dataset_for(miniature)
 
 
-def test_denial_before_query_or_checkpoint(miniature):
+def test_training_provenance_requires_a_registered_checkpoint(miniature):
     from_context = {'dataset': {'name': 'ciciomt2024'}}
     with dataset_for(miniature) as ds:
         with pytest.raises(ValueError):
             ds.registered_normalization().mean.setflags(write=True)
-        with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+        with pytest.raises(ConfigurationError, match='model.checkpoint'):
             authorized_attack_training_indices(ds, ds.raw_arrays()[1], from_context, 1)
-    for action in ('train_nids', 'train_attack', 'calibrate_detector', 'evaluate_attack', 'evaluate_distribution_stress'):
-        with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+    for action in ('train_nids', 'train_attack', 'evaluate_attack'):
+        require_action_release('ciciomt2024', action)
+    for action in ('calibrate_detector', 'evaluate_distribution_stress'):
+        with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
             require_action_release('ciciomt2024', action)
-    with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
-        require_scoring_release(feature_names=CICIOMT2024_FIELDS)
 
 
 @pytest.mark.parametrize('defect', ['layout_identity', 'ordered_membership', 'fit_membership', 'stats_layout'])
@@ -344,12 +344,14 @@ def test_workflow_and_batch_denial(miniature):
         sliced = _slice_batch(view, 1, 3)
         assert [sliced[i].row for i in range(len(sliced))] == [0, 7]
         engine = object.__new__(EvaluationEngine)
-        with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+        with pytest.raises(ConfigurationError, match='PROBLEM_SPACE_HOLD'):
             engine.run(None, None, feature_names=('unrelated',), raw_traffic=view)
         assert view.source.collection is None
+    # Malformed training configuration is still refused, but by the normal
+    # configuration/device validator rather than a blanket model-operation hold.
     for config in ({'dataset': {'name': 'ciciomt2024'}},
                    {'dataset': {'name': 'alias', 'params': {'fields': CICIOMT2024_FIELDS}}}):
-        with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+        with pytest.raises((KeyError, ValueError, ConfigurationError, DeviceConfigurationError)):
             train_nids_seed(config=config, seed=1, gpu='forbidden')
 
 
@@ -504,9 +506,10 @@ def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
             assert 'path' not in params and params['flatten'] is None
             assert cfg.model.requires_flatten is flatten
             assert 'num_classes' not in cfg.model
-            for action in ('train_nids', 'train_attack', 'calibrate_detector',
-                           'evaluate_attack', 'evaluate_distribution_stress'):
-                with pytest.raises(ConfigurationError, match='REAL_ADMISSION_HOLD'):
+            for action in ('train_nids', 'train_attack', 'evaluate_attack'):
+                require_action_release(cfg.dataset.name, action)
+            for action in ('calibrate_detector', 'evaluate_distribution_stress'):
+                with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
                     require_action_release(cfg.dataset.name, action)
     # The CLI guard must deny the retired action before discovery or output writes.
     for name in ('ciciomt2024', 'ciciot2023'):

@@ -1,13 +1,9 @@
-"""Owner-selected NP01–NP06, bounded CICIoMT2024 numerical qualification v2.
-
+"""
 Frozen physical measurements/forward encoding are preserved. Unlike the legacy
 scalar gate, representation, benchmark eligibility and independently evidenced
 method feasibility are separate. Trusted ledger/receipt bytes enter separately
 from proposals; the bounded fixture caller must establish their provenance.
 This API authenticates no producer and never grants real admission.
-P5-B7 preserves the accepted chronological natural-descendant selection. Unlike
-the B6 omission, bounded feasibility is bound to that exact assessed descendant
-and its complete occurrence membership, not merely the whole candidate ledger.
 """
 from __future__ import annotations
 
@@ -20,7 +16,7 @@ import numpy as np
 from core.dual_representation import encode_normalized32
 from core.packet_schema import CICIOMT2024_FIELDS as FIELDS, CICIOMT2024_PAD_VALUES
 
-VERSION = 'ciciomt2024_np01_np06_bounded_v2'
+VERSION = 'ciciomt2024_bounded_v2'
 PAD = np.array([CICIOMT2024_PAD_VALUES[n] for n in FIELDS], dtype=np.float64)
 
 
@@ -97,7 +93,7 @@ def _slice_context(receipt: Mapping, links: dict, new: set) -> bool:
 
 
 def _selected_flow(receipt: Mapping, assessed: Mapping, links: dict, new: set, reasons: list) -> str | None:
-    """Reconstruct B4's chronological selection; no favorable descendant fallback."""
+    """Reconstruct chronological selection; no favorable descendant fallback."""
     def refuse(code, status):
         reasons.append(_reason(code))
         return status

@@ -76,7 +76,7 @@ def test_tdtce_registered_synthetic_train_reload_and_strict_evaluation(trained_a
     assert outcome['target_adversarial_scored_inference_records'] == outcome['scored_sample_count']
 
 
-def test_nidsgan_registered_synthetic_train_reload_and_strict_evaluation(trained_active_pair):
+def test_nidsgan_unregistered_synthetic_fixture_holds_before_generator_fit(trained_active_pair):
     from workflow.train import train_attack_seed
     from workflow.evaluate import evaluate_attack_seed
     from runtime.experiment import ExperimentStore
@@ -96,13 +96,12 @@ def test_nidsgan_registered_synthetic_train_reload_and_strict_evaluation(trained
         }, 'immutable_features': ['DIR','FLG'], 'physical_finalizer': 'continuous',
     }
     run['output_dir'] = str(directory / 'nidsgan_fit')
-    fit = train_attack_seed(config=run, seed=4, gpu='cpu')
-    assert fit['training_steps'] > 0
-    store.require('generator', store.generator_path('nids_gan','source_smoke_e1_h16',4), seed=4)
-    run['output_dir'] = str(directory / 'nidsgan_eval')
-    outcome = evaluate_attack_seed(config=run, seed=4, gpu='cpu')
-    assert outcome['full_test_sample_count'] == 8
-    assert outcome['target_adversarial_scored_inference_records'] == outcome['scored_sample_count']
+    # This fixture has no registered raw_traffic source and therefore cannot
+    # authorize non-TCP field applicability. No generator may be published.
+    from core.exceptions import ConfigurationError
+    with pytest.raises(ConfigurationError, match='EVIDENCE_HOLD: registered NIDSGAN source view required'):
+        train_attack_seed(config=run, seed=4, gpu='cpu')
+    assert not store.generator_path('nids_gan', 'source_smoke_e1_h16', 4).exists()
 
 
 def test_amd_gan_distributional_sampling_and_tstr_never_calls_the_target(monkeypatch):

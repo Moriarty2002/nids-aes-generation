@@ -276,15 +276,12 @@ def test_receipt_rejects_an_unbound_selection(tmp_path):
             pass
 
 
-def test_scoring_release_barrier_still_blocks_engine_creation():
+def test_engine_never_exposes_frozen_target_for_attack_feedback():
+    from types import SimpleNamespace
     from evaluator.engine import EvaluationEngine
     from constraints.gatekeeper import UniversalConstraintGatekeeper
-    class ForbiddenModel:
-        def predict(self, *args, **kwargs):
-            raise AssertionError('UNAUTHORIZED_TARGET_QUERY')
-    class ForbiddenAttack:
-        def generate(self, *args, **kwargs):
-            raise AssertionError('UNAUTHORIZED_ATTACK_GENERATION')
-    with pytest.raises(Exception, match='HOLD|held|release|authorization|scoring'):
-        EvaluationEngine(ForbiddenModel(), ForbiddenAttack(),
-                         UniversalConstraintGatekeeper(), dataset_name='ciciomt2024')
+    target = object()
+    attack = SimpleNamespace(requires_gradients=False, query_based=False)
+    with pytest.raises(ValueError, match='never bind the target model'):
+        EvaluationEngine(target, attack, UniversalConstraintGatekeeper(),
+                         attack_model=target, dataset_name='ciciomt2024')

@@ -354,7 +354,7 @@ def _corrupt_mask_factory(original, corruption):
 
 
 def test_corrections_review_registered_pgd_refuses_nonprefix(trained_active_pair, monkeypatch):
-    """Reconstructed registered B1; no reviewer-owned probe file was supplied."""
+    """Reconstructed registered control; no reviewer-owned probe file was supplied."""
     import workflow.train as workflow
     from core.exceptions import ConfigurationError
     cfg, _, directory = trained_active_pair
@@ -368,7 +368,7 @@ def test_corrections_review_registered_pgd_refuses_nonprefix(trained_active_pair
 
 
 def test_corrections_review_registered_lee_refuses_integer_two(trained_active_pair, monkeypatch):
-    """Reconstructed B2 integer-to-bool laundering control."""
+    """Reconstructed integer-to-bool laundering control."""
     import workflow.calibrate_detector as workflow
     from runtime.experiment import ExperimentStore
     from core.exceptions import ConfigurationError

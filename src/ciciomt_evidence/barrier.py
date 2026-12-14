@@ -1,45 +1,42 @@
-"""Non-configurable model-operation hold at ordinary evaluator entry points."""
+"""Keep genuinely postponed research actions separate from normal NIDS operation."""
+
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS
 
-REAL_ADMISSION = 'REAL_ADMISSION_HOLD'
-CNN_SCORING = 'CNN_SCORING_NOT_AUTHORIZED'
+_DEFERRED_ACTIONS = frozenset({'evaluate_distribution_stress'})
+_DEFERRED_ATTACKS = frozenset({
+    'amd_gan', 'transformer_gan',
+    'deepred', 'mirage', 'tantra', 'problem_space_dummy',
+})
 
 
-def require_scoring_release(*, dataset_name=None, feature_names=()):
-    """No production release mechanism exists for this evidence scope. Other schemas are unchanged.
+def require_action_release(dataset_name, action, feature_names=(), *, attack_name=None):
+    """Admit normal offline training and feature-space evaluation.
 
-    Dataset identity must be supplied by the workflow; the canonical signature
-    also catches direct engine calls with the six fields (or extra fields).
-    This is not an authentication or arbitrary-Python security boundary.
+    This is a research-workstream boundary, not a second dataset validator.
+    Physical-source binding, split provenance and the independent final gate
+    remain enforced by the ordinary workflows.
     """
-    if (str(dataset_name).strip().casefold() == 'ciciomt2024' or
-            set(CICIOMT2024_FIELDS) <= {str(n).strip().upper() for n in feature_names}):
-        raise ConfigurationError(f'{REAL_ADMISSION}: {CNN_SCORING}; use model-free evidence review')
-
-
-# Attack-generation training and detector calibration can themselves invoke a
-# source model. Classifier fitting is also held in this model-free scope.
-HELD_ACTIONS = frozenset(('evaluate_attack', 'evaluate_distribution_stress',
-                          'calibrate_detector', 'train_attack', 'train_nids'))
-
-def require_action_release(dataset_name, action, feature_names=()):
-    if action == "preprocess":
-        raise ConfigurationError("REGISTERED_PHYSICAL_PREPROCESSING_HOLD: standalone extraction retired; "
-                                 "use SelectedFlow.canonical_window and independent model-free evidence review")
-    if action in HELD_ACTIONS:
-        require_scoring_release(dataset_name=dataset_name, feature_names=feature_names)
+    if action == 'preprocess':
+        raise ConfigurationError(
+            'REGISTERED_PHYSICAL_PREPROCESSING_HOLD: standalone extraction retired; '
+            'use the registered SelectedFlow.canonical_window'
+        )
+    is_ciciomt = (str(dataset_name).strip().casefold() == 'ciciomt2024' or
+                  set(CICIOMT2024_FIELDS) <= {
+                      str(name).strip().upper() for name in feature_names
+                  })
+    if not is_ciciomt:
+        return
+    if action in _DEFERRED_ACTIONS:
+        raise ConfigurationError(f'DEFERRED_WORKSTREAM: {action} is postponed for CICIoMT2024')
+    if (action in {'evaluate_attack', 'train_attack'}
+            and str(attack_name or '').strip().lower() in _DEFERRED_ATTACKS):
+        raise ConfigurationError(
+            f'DEFERRED_WORKSTREAM: {attack_name} is postponed for CICIoMT2024'
+        )
 
 
 def require_problem_space_review(problem_space: bool):
-    """Ordinary raw-capture evaluation has no maintained operational adapter."""
     if problem_space:
-        raise ConfigurationError(f'{REAL_ADMISSION}: no maintained operational raw-capture adapter; '
-                                 'use independent model-free evidence review')
-
-
-def require_config_release(config):
-    """Reject the registered name or explicitly declared canonical fields before artifacts."""
-    dataset = config.get('dataset') or {}
-    require_scoring_release(dataset_name=dataset.get('name'),
-                            feature_names=(dataset.get('params') or {}).get('fields') or ())
+        raise ConfigurationError('PROBLEM_SPACE_HOLD: no maintained operational raw-capture adapter')

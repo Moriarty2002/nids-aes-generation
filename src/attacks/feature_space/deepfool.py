@@ -1,6 +1,7 @@
-"""Original untargeted DeepFool nearest-boundary search (Moosavi-Dezfooli et al., CVPR 2016).
+"""Untargeted DeepFool nearest-boundary search (Moosavi-Dezfooli et al., CVPR 2016).
 
-Reproduces iterative closest linearized competing-class L2 boundary and overshoot.
+Accumulates the original Algorithm 2 linearized L2 steps without overshoot,
+then applies the paper's final overshoot to the total displacement.
 Required NIDS changes: the independently pretrained surrogate is the only
 optimization oracle; immutable/original-direction-protected/padded coordinates and the physical
 post-finalizer/gate remain authoritative. The evaluator separately defines
@@ -88,6 +89,9 @@ class DeepFoolAttack(FeatureSpaceAttack):
         lower, upper = resolve_bounds(x0, self.feature_names, self.clip_min, self.clip_max)
         saved_modes = restore_module_modes(model.model)
         current = x0.detach().clone()
+        # Algorithm 2 searches with unscaled boundary steps. Overshoot is
+        # applied only to the accumulated displacement returned at the end.
+        accumulated = torch.zeros_like(x0)
         original_classes = None
         iterations = 0
         try:
@@ -127,13 +131,21 @@ class DeepFoolAttack(FeatureSpaceAttack):
                     if not bool(usable.any()):
                         break
                     norm_sq = best_normal.reshape(len(x0), -1).square().sum(dim=1)
-                    # Source hyperplane displacement plus overshoot; no benign-class preference.
+                    # The paper's closest linearized-boundary step has no
+                    # per-iteration overshoot. The small positive numerical
+                    # guard avoids landing exactly on a tied class boundary.
                     magnitude = ((-best_margin).clamp_min(0.0) + 1e-5) / norm_sq.clamp_min(self.gradient_epsilon)
-                    delta = magnitude.reshape((-1,) + (1,)*(x0.ndim-1)) * best_normal * (1 + self.overshoot)
-                    proposed = torch.where(usable.reshape((-1,) + (1,)*(x0.ndim-1)), candidate + delta, candidate)
+                    step = magnitude.reshape((-1,) + (1,)*(x0.ndim-1)) * best_normal
                     with torch.no_grad():
-                        total = project_box_delta(x0, (proposed - x0) * mask, mask, lower, upper)
-                        current = (x0 + total * mask).detach()
+                        accumulated = torch.where(
+                            usable.reshape((-1,) + (1,)*(x0.ndim-1)),
+                            accumulated + step * mask,
+                            accumulated,
+                        ).detach()
+                        # Required NIDS adaptation: constrain the next surrogate
+                        # query to the allowed editable-coordinate/box region.
+                        search_delta = project_box_delta(x0, accumulated, mask, lower, upper)
+                        current = (x0 + search_delta * mask).detach()
                         
                         candidate = candidate.detach()
                         scores = scores.detach()
@@ -141,6 +153,12 @@ class DeepFoolAttack(FeatureSpaceAttack):
                         del candidate, scores, base_scores, base_grad
                         
             with torch.no_grad():
+                # Separate the original paper's post-search overshoot from its
+                # unscaled iterative boundary search. Physical lattice rounding
+                # and the independent gate remain downstream responsibilities.
+                final_delta = project_box_delta(
+                    x0, accumulated * (1.0 + self.overshoot), mask, lower, upper)
+                current = (x0 + final_delta * mask).detach()
                 final_predictions = input_predictions(model.forward_differentiable(
                     current, valid_mask=kwargs.get('valid_mask')))
                 if original_classes is None:
@@ -158,6 +176,8 @@ class DeepFoolAttack(FeatureSpaceAttack):
             feature_names=self.feature_names or None,
             metadata={'attack': self.attack_name, 'algorithm': 'untargeted_nearest_boundary',
                       'evaluation_benign_label': self.target_label,
-                      'overshoot': float(self.overshoot), 'iterations_executed': iterations,
+                      'overshoot': float(self.overshoot),
+                      'recurrence': 'algorithm2_unscaled_boundary_steps_then_final_overshoot',
+                      'iterations_executed': iterations,
                       'mean_l2_perturbation': float(distance.mean().detach().cpu())},
         )

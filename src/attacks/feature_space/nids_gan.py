@@ -19,6 +19,7 @@ Topology: flat (B,T*F) or masked sequence (B,T,F) via the local wrapper.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
 from uuid import uuid4
@@ -30,8 +31,14 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from attacks.base import FeatureSpaceAttack
+from attacks.budget_mode import encoded_budget_failures, finalizer_receipt
+from constraints.budget import check_final_budget
+from core.dual_representation import decode_physical64
 from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32
+from core.exceptions import ConfigurationError
+from core.packet_schema import CICIOMT2024_FIELDS
+from data.ciciomt2024_source import verified_applicability
 from attacks.provenance import (
     authorized_attack_training_indices,
     trained_generator_provenance,
@@ -111,6 +118,71 @@ def _gradient_penalty(
     return penalty
 
 
+def _training_class_envelopes(
+    physical: np.ndarray,
+    occupied: np.ndarray,
+    applicable: np.ndarray,
+    labels: np.ndarray,
+    feature_names: tuple[str, ...],
+    clip_ranges: Mapping[str, Sequence[float]],
+    normalization_mean: Any,
+    normalization_std: Any,
+    output_shape: tuple[int, ...],
+) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], dict[int, torch.Tensor]]:
+    """E2 class extrema over *applicable occupied TRAIN* values only.
+
+    An unsupported class-feature has no learned interval and is permanently
+    frozen by its explicit support bit. Zero bounds there are unused numeric
+    placeholders for the shape-stable normalized checkpoint, not measurements.
+    """
+    packets = np.asarray(physical)
+    real = np.asarray(occupied)
+    fields = np.asarray(applicable)
+    y = np.asarray(labels)
+    if (packets.ndim != 3 or packets.dtype != np.float64 or
+            packets.shape[2] != len(feature_names) or
+            real.shape != packets.shape[:2] or real.dtype != np.bool_ or
+            fields.shape != packets.shape or fields.dtype != np.bool_ or
+            y.shape != (len(packets),) or
+            int(np.prod(output_shape)) != int(np.prod(packets.shape[1:]))):
+        raise ValueError('NIDSGAN TRAIN source/occupancy/applicability shape or dtype mismatch')
+    if np.any(fields & ~real[..., None]):
+        raise ConfigurationError('EVIDENCE_HOLD: applicable padding is contradictory')
+
+    bounds: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    support_by_class: dict[int, torch.Tensor] = {}
+    for label in np.unique(y):
+        selected = y == label
+        usable = fields[selected] & real[selected, :, None]
+        lower = np.zeros(len(feature_names), dtype=np.float64)
+        upper = np.zeros(len(feature_names), dtype=np.float64)
+        supported = np.zeros(len(feature_names), dtype=np.bool_)
+        for column, name in enumerate(feature_names):
+            observations = packets[selected, :, column][usable[:, :, column]]
+            if not len(observations):
+                continue
+            supported[column] = True
+            low, high = float(observations.min()), float(observations.max())
+            if name in clip_ranges:
+                floor, ceiling = map(float, clip_ranges[name])
+                if not np.isfinite([floor, ceiling]).all() or floor > ceiling:
+                    raise ValueError('Invalid declared physical range')
+                low, high = max(low, floor), min(high, ceiling)
+            if not np.isfinite([low, high]).all() or low > high:
+                raise ValueError(f'Empty/nonfinite applicable class range for {name}')
+            lower[column], upper[column] = low, high
+
+        def normalized_bound(values: np.ndarray) -> torch.Tensor:
+            tiled = np.broadcast_to(values, (1, *packets.shape[1:])).copy()
+            encoded = encode_normalized32(
+                tiled, feature_names, normalization_mean, normalization_std)
+            return torch.from_numpy(encoded[0].reshape(output_shape).copy())
+
+        bounds[int(label)] = (normalized_bound(lower), normalized_bound(upper))
+        support_by_class[int(label)] = torch.tensor(supported, dtype=torch.bool)
+    return bounds, support_by_class
+
+
 @register_attack("nids_gan")
 @dataclass(kw_only=True)
 class NIDSGANAttack(FeatureSpaceAttack):
@@ -149,6 +221,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
     surrogate_requires_flatten: bool | None = None
 
     _class_bounds: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict, init=False, repr=False)
+    _class_field_support: dict[int, torch.Tensor] = field(default_factory=dict, init=False, repr=False)
     _generator: _Generator | None = field(default=None, init=False, repr=False)
     _loaded_seed: int | None = field(default=None, init=False, repr=False)
     _input_shape: tuple[int, ...] | None = field(default=None, init=False, repr=False)
@@ -192,6 +265,8 @@ class NIDSGANAttack(FeatureSpaceAttack):
         normalization_mean: Any,
         normalization_std: Any,
         valid_mask: Any = None,
+        source_applicable: Any = None,
+        labels: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Refine the *native* mask; never derive ownership from zero padding.
 
@@ -202,12 +277,15 @@ class NIDSGANAttack(FeatureSpaceAttack):
         if normalization_mean is None or normalization_std is None:
             raise ValueError("nids_gan requires surrogate normalization statistics")
         names = tuple(str(name).upper() for name in feature_names)
+        if names == CICIOMT2024_FIELDS and (valid_mask is None or source_applicable is None):
+            raise ConfigurationError('EVIDENCE_HOLD: NIDSGAN requires trusted occupancy and applicability')
         native = self.victim_packet_perturbation_mask(
             x,
             names,
             normalization_mean=normalization_mean,
             normalization_std=normalization_std,
             valid_mask=valid_mask,
+            source_applicable=source_applicable,
         )
         extra_protected = set(self.immutable_features) | ({"FLG"} & set(names))
         unknown = extra_protected.difference(names)
@@ -217,7 +295,36 @@ class NIDSGANAttack(FeatureSpaceAttack):
             packet_view = native.reshape(x.shape[0], -1, len(names))
             for name in extra_protected:
                 packet_view[..., names.index(name)] = 0.0
+        if self._class_field_support:
+            if labels is None:
+                raise ValueError('NIDSGAN labels required for class envelopes')
+            native = native * self._supported_coordinates(native, labels)
         return native
+
+    def _supported_coordinates(self, x: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        if not self._class_field_support:
+            return torch.ones_like(x)
+        names = tuple(self.feature_names)
+        if x.ndim not in (2, 3) or not names or int(np.prod(x.shape[1:])) % len(names):
+            raise ValueError('NIDSGAN support layout invalid')
+        if len(x) == 0:
+            return torch.zeros_like(x)
+        try:
+            # Target-class (benign) rows are deliberately absent from the
+            # malicious TRAIN envelopes. Their generation mask must be empty.
+            # An unseen *attack* class remains a strict error, not a fallback.
+            empty = torch.zeros(len(names), dtype=torch.bool, device=x.device)
+            rows = torch.stack([
+                empty if int(label) == self.target_label
+                else self._class_field_support[int(label)].to(device=x.device)
+                for label in labels
+            ])
+        except KeyError as exc:
+            raise ValueError('Unknown NIDSGAN class field support') from exc
+        if rows.shape != (len(x), len(names)) or rows.dtype != torch.bool:
+            raise ValueError('NIDSGAN support feature shape or dtype mismatch')
+        time_steps = int(np.prod(x.shape[1:])) // len(names)
+        return rows[:, None, :].expand(len(x), time_steps, len(names)).reshape_as(x).to(x.dtype)
 
     def _surrogate_logits(
         self, adversarial: torch.Tensor, valid_mask: torch.Tensor | None,
@@ -247,6 +354,8 @@ class NIDSGANAttack(FeatureSpaceAttack):
     def _constrained_candidate(self, x: torch.Tensor, delta: torch.Tensor,
                                mask: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """Eq4 E1 then source E2; the L2 hinge is not a radial projection."""
+        if self._class_field_support:
+            mask = mask * self._supported_coordinates(x, labels)
         proposal = x + delta * mask
         lower = torch.stack([self._class_bounds[int(label)][0].to(x) for label in labels])
         upper = torch.stack([self._class_bounds[int(label)][1].to(x) for label in labels])
@@ -385,13 +494,28 @@ class NIDSGANAttack(FeatureSpaceAttack):
         normalized = encode_normalized32(x_physical, feature_names, normalization.mean, normalization.std)
         x_tensor = torch.from_numpy(np.ascontiguousarray(normalized))
         valid = getattr(dataset, "valid_mask", None)
-        valid_tensor = None if valid is None else torch.as_tensor(np.asarray(valid)[malicious_indices], dtype=torch.bool)
-        if valid_tensor is not None:
-            if valid_tensor.shape[0] != len(x_tensor) or valid_tensor.ndim != 2:
-                raise ValueError("dataset.valid_mask must be a (N,T) packet mask")
-            training_samples = TensorDataset(x_tensor, torch.from_numpy(training_labels), torch.arange(len(x_tensor)), valid_tensor)
+        if valid is None:
+            raise ConfigurationError('EVIDENCE_HOLD: NIDSGAN requires authoritative occupancy')
+        selected_occupied = np.asarray(valid)[malicious_indices]
+        valid_tensor = torch.tensor(selected_occupied, dtype=torch.bool)
+        if valid_tensor.shape != (len(x_tensor), 20):
+            raise ValueError('dataset.valid_mask must be Boolean (N,20)')
+        if str(dataset_cfg['name']).lower() == 'ciciomt2024':
+            view = getattr(dataset, 'raw_traffic', None)
+            if view is None:
+                raise ConfigurationError('EVIDENCE_HOLD: registered NIDSGAN source view required')
+            bound = view.select(malicious_indices).bind_reference(
+                x_physical, selected_occupied, training_ids)
+            applicable = verified_applicability(
+                bound, x_physical, selected_occupied, training_ids)
         else:
-            training_samples = TensorDataset(x_tensor, torch.from_numpy(training_labels), torch.arange(len(x_tensor)))
+            # Unregistered legacy datasets have no protocol-applicability policy.
+            applicable = np.broadcast_to(selected_occupied[..., None],
+                                         (len(x_tensor), 20, len(feature_names))).copy()
+        applicable_tensor = torch.tensor(applicable, dtype=torch.bool)
+        training_samples = TensorDataset(
+            x_tensor, torch.from_numpy(training_labels), torch.arange(len(x_tensor)),
+            valid_tensor, applicable_tensor)
         attack_params = cls._configured_parameters(cfg)
         attack_params["feature_names"] = feature_names
         attack_params["surrogate_requires_flatten"] = factory._model_requires_flatten(surrogate_cfg)
@@ -401,26 +525,14 @@ class NIDSGANAttack(FeatureSpaceAttack):
             raise ValueError('NIDSGAN requires authoritative packet occupancy')
         if packet_truth.shape[1] > 20:
             raise ValueError('NIDSGAN supports the first 20 packets')
-        class_bounds = {}
-        for label in np.unique(training_labels):
-            selected = training_labels == label
-            observations = packet_truth[selected][np.asarray(valid)[malicious_indices][selected]]
-            if not len(observations):
-                raise ValueError('NIDSGAN class lacks real TRAIN packet support')
-            lower, upper = observations.min(0), observations.max(0)
-            for j, name in enumerate(feature_names):
-                if name in attack.clip_ranges:
-                    lo, hi = map(float, attack.clip_ranges[name])
-                    if not np.isfinite([lo, hi]).all() or lo > hi:
-                        raise ValueError('Invalid declared physical range')
-                    lower[j], upper[j] = max(lower[j], lo), min(upper[j], hi)
-            if not np.isfinite([lower, upper]).all() or np.any(lower > upper):
-                raise ValueError('Empty or nonfinite class/physical range intersection')
-            def encode_bound(bound):
-                physical = np.broadcast_to(bound, packet_truth[:1].shape).copy().reshape(x_physical[:1].shape)
-                return torch.from_numpy(encode_normalized32(physical, feature_names, normalization.mean, normalization.std)[0])
-            class_bounds[int(label)] = (encode_bound(lower), encode_bound(upper))
+        class_bounds, class_field_support = _training_class_envelopes(
+            packet_truth, selected_occupied, applicable, training_labels,
+            feature_names, attack.clip_ranges, normalization.mean, normalization.std,
+            tuple(x_physical.shape[1:]),
+        )
         attack._class_bounds = class_bounds
+        attack._class_field_support = class_field_support
+        applicability_sha256 = hashlib.sha256(np.ascontiguousarray(applicable).tobytes()).hexdigest()
         num_classes = int(surrogate_metadata["num_classes"])
         if not 0 <= attack.target_label < num_classes:
             raise ValueError("NIDSGAN target_label is outside surrogate class indices")
@@ -453,10 +565,12 @@ class NIDSGANAttack(FeatureSpaceAttack):
         )
         # The original authoritative x_physical remains solely in the dataset.
         # There is no data-dependent physical reconstruction in this trainer.
-        del x_physical, normalized, labels
+        del x_physical, normalized, labels, applicable
         release = getattr(dataset, "release_raw_features", None)
         if callable(release):
             release()
+        if callable(getattr(dataset, 'close', None)):
+            dataset.close()
         del dataset
 
         training_loader = DataLoader(
@@ -492,12 +606,15 @@ class NIDSGANAttack(FeatureSpaceAttack):
                 x = sample[0].to(device=device, dtype=torch.float32, non_blocking=True)
                 batch_labels = sample[1].to(device)
                 record_indices = sample[2].numpy()
-                batch_valid = None if len(sample) == 3 else sample[3].to(device, non_blocking=True)
+                batch_valid = sample[3].to(device, non_blocking=True)
+                batch_applicable = sample[4].to(device, non_blocking=True)
                 mask = attack._mask(
                     x, feature_names,
                     normalization_mean=normalization.mean,
                     normalization_std=normalization.std,
                     valid_mask=batch_valid,
+                    source_applicable=batch_applicable,
+                    labels=batch_labels,
                 )
                 critic.requires_grad_(True)
                 for _ in range(attack.critic_steps):
@@ -517,7 +634,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
                 steps += 1
                 gradient_costs[record_indices] += 1
                 # Keep no live graph, logits or batch on the attack object.
-                del x, batch_valid, mask, critic_value, losses, sample
+                del x, batch_valid, batch_applicable, mask, critic_value, losses, sample
                 generator_optimizer.zero_grad(set_to_none=True)
                 critic_optimizer.zero_grad(set_to_none=True)
             critic.requires_grad_(True)
@@ -531,7 +648,9 @@ class NIDSGANAttack(FeatureSpaceAttack):
                     occupancy = valid_tensor[start:stop].to(device)
                     cls_labels = torch.from_numpy(training_labels[start:stop]).to(device)
                     allowed = attack._mask(clean, feature_names, normalization_mean=normalization.mean,
-                                           normalization_std=normalization.std, valid_mask=occupancy)
+                                           normalization_std=normalization.std, valid_mask=occupancy,
+                                           source_applicable=applicable_tensor[start:stop].to(device),
+                                           labels=cls_labels)
                     candidate = attack._constrained_candidate(clean, generator(clean), allowed, cls_labels)
                     logits = attack._surrogate_logits(candidate, occupancy)
                     prediction = ((logits.reshape(-1) >= 0).long() if logits.shape[-1] == 1 else logits.argmax(1))
@@ -548,8 +667,10 @@ class NIDSGANAttack(FeatureSpaceAttack):
         payload = {
             "artifact_provenance": artifact_provenance,
             "attack_name": cls.attack_name,
-            "format_version": 2,
+            "format_version": 3,
             "class_bounds": class_bounds,
+            "class_field_support": class_field_support,
+            "training_applicability_sha256": applicability_sha256,
             "training_sample_ids": training_ids,
             "surrogate_gradient_forward_costs": gradient_costs.tolist(),
             "surrogate_inference_costs": inference_costs.tolist(),
@@ -591,9 +712,17 @@ class NIDSGANAttack(FeatureSpaceAttack):
         if not checkpoint.is_file():
             raise FileNotFoundError(f"NIDSGAN generator checkpoint not found: {checkpoint}")
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        if payload.get("format_version") != 2 or payload.get("attack_name") != self.attack_name or int(payload.get("seed", -1)) != seed:
-            raise ValueError("NIDSGAN checkpoint attack or seed mismatch")
         verify_generator_artifact_provenance(payload, getattr(self, 'expected_provenance', None))
+        if payload.get("format_version") != 3 or payload.get("attack_name") != self.attack_name or int(payload.get("seed", -1)) != seed:
+            raise ValueError('NIDSGAN checkpoint version/attack/seed mismatch; retrain legacy generator')
+        supports = payload.get('class_field_support')
+        bounds = payload.get('class_bounds')
+        if (not isinstance(supports, dict) or not isinstance(bounds, dict) or
+                set(supports) != set(bounds) or not isinstance(payload.get('training_applicability_sha256'), str) or
+                len(payload['training_applicability_sha256']) != 64 or
+                any(not isinstance(value, torch.Tensor) or value.dtype != torch.bool or
+                    tuple(value.shape) != (len(self.feature_names),) for value in supports.values())):
+            raise ValueError('NIDSGAN class envelope applicability checkpoint is incomplete')
         if tuple(payload["feature_names"]) != tuple(self.feature_names):
             raise ValueError("NIDSGAN checkpoint feature schema mismatch")
         stored_shape = tuple(int(d) for d in payload["input_shape"])
@@ -611,10 +740,116 @@ class NIDSGANAttack(FeatureSpaceAttack):
         generator.to(device=device, dtype=torch.float32).eval()
         generator.requires_grad_(False)
         self._class_bounds = payload["class_bounds"]
+        self._class_field_support = supports
         self._generator = generator
         self._loaded_seed = seed
         self._input_shape = shape
         return generator
+
+    def _project_native_l2(
+        self, physical: np.ndarray | torch.Tensor,
+        clean_physical: np.ndarray | torch.Tensor,
+        clean: np.ndarray | torch.Tensor, proposal: np.ndarray | torch.Tensor,
+        names: tuple[str, ...], *, normalization_mean: Any,
+        normalization_std: Any, valid_mask: Any, source_applicable: Any,
+    ) -> dict[str, Any]:
+        """Feasible post-inference proposal using the framework physical projector.
+
+        The trained GAN and its soft L2 hinge are unchanged. Only the native
+        evaluation proposal is shortened along the original generated ray.
+        Every trial follows the *existing* range, lattice, bit-preserving and
+        immutable-source finalizer, then the independent normalized32 L2 check.
+        No candidate is accepted here on target-model feedback.
+        """
+        if self.budget_mode != 'native':
+            return {'policy': 'none_unbounded', 'projected': 0}
+        if clean_physical is None or valid_mask is None or source_applicable is None:
+            raise ConfigurationError('EVIDENCE_HOLD: NIDSGAN L2 projection requires trusted physical, occupancy and applicability')
+        def numpy(value: Any) -> np.ndarray:
+            return (value.detach().cpu().numpy() if isinstance(value, torch.Tensor)
+                    else np.asarray(value))
+        clean_norm = numpy(clean)
+        raw_norm = numpy(proposal)
+        pristine = numpy(clean_physical)
+        valid = numpy(valid_mask)
+        applicable = numpy(source_applicable)
+        if (pristine.dtype != np.float64 or pristine.shape != clean_norm.shape or
+                clean_norm.dtype != np.float32 or raw_norm.dtype != np.float32 or
+                valid.dtype != np.bool_ or applicable.dtype != np.bool_ or
+                applicable.shape != (len(clean), 20, len(names)) or
+                valid.shape != (len(clean), 20)):
+            raise ConfigurationError('EVIDENCE_HOLD: NIDSGAN L2 projector source layout/dtype mismatch')
+        if not np.isfinite(raw_norm).all() or not np.isfinite(clean_norm).all():
+            raise ValueError('NIDSGAN generator produced nonfinite coordinates')
+        if not np.array_equal(
+            encode_normalized32(pristine, names, normalization_mean, normalization_std).view(np.uint32),
+            clean_norm.view(np.uint32),
+        ):
+            raise ConfigurationError('EVIDENCE_HOLD: NIDSGAN clean source normalization mismatch')
+        budget = self.final_budget_contract()
+        if budget is None or budget.norm != 'l2':
+            raise ValueError('NIDSGAN native projection requires registered L2 budget')
+        finalizer_mode = finalizer_receipt(self)['effective']
+        if finalizer_mode not in ('lattice', 'continuous'):
+            raise ConfigurationError('EVIDENCE_HOLD: unsupported NIDSGAN native physical finalizer')
+
+        # All interpolation is done against the originally generated E2 proposal.
+        # Bisection is bounded and deterministic; a lattice may leave no
+        # nonzero feasible edit, in which case we return the pristine proposal.
+        displacement = raw_norm.astype(np.float64) - clean_norm.astype(np.float64)
+
+        def physical_at(scale: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            weights = scale.reshape((len(scale),) + (1,) * (clean_norm.ndim - 1))
+            candidate = (clean_norm.astype(np.float64) + weights * displacement).astype(np.float32)
+            physical = decode_physical64(candidate, names, normalization_mean, normalization_std)
+            self._apply_range_clipping(physical, names, clip_ranges=self.clip_ranges,
+                                       source_applicable=applicable, clean_reference=pristine)
+            if finalizer_mode == 'lattice':
+                self._apply_discrete_lattice_projection(physical, names,
+                                                        source_applicable=applicable, clean_reference=pristine)
+            # This matches FeatureSpaceAttack's float32-bit preservation before
+            # protected source restoration. Float32 inverse decoding is never
+            # treated as the authoritative pristine float64 value.
+            np.copyto(physical, pristine, where=candidate.view(np.uint32) == clean_norm.view(np.uint32))
+            self._restore_protected_values(physical, pristine, names,
+                                           valid_mask=valid, source_applicable=applicable)
+            return candidate, physical, check_final_budget(
+                physical, pristine, names, budget, normalization_mean, normalization_std)
+
+        full = np.ones(len(clean_norm), dtype=np.float64)
+        _, _, feasible = physical_at(full)
+        too_large = ~feasible
+        low = np.zeros(len(clean_norm), dtype=np.float64)
+        high = full.copy()
+        if too_large.any():
+            for _ in range(20):
+                midpoint = (low + high) / 2.0
+                _, _, accepted = physical_at(np.where(too_large, midpoint, full))
+                low = np.where(too_large & accepted, midpoint, low)
+                high = np.where(too_large & ~accepted, midpoint, high)
+        scale = np.where(too_large, low, full)
+        projected, resolved, accepted = physical_at(scale)
+        if not accepted.all():
+            raise RuntimeError('NIDSGAN projected output exceeds independent L2 budget')
+        native_over = encoded_budget_failures(raw_norm, clean_norm, budget)
+        # No successful attack is implied by a changed, budget-feasible output.
+        report = {
+            'policy': 'native_l2_ray_to_shared_physical_finalizer_v1',
+            'physical_finalizer': finalizer_mode,
+            'raw_optimizer_over_budget': int(native_over.sum()),
+            'raw_finalized_over_budget': int(too_large.sum()),
+            'ray_projected': int(too_large.sum()),
+            'budget_feasible_after_projection': int(accepted.sum()),
+            'normalized_noop_after_projection': int(np.all(projected == clean_norm, axis=tuple(range(1, clean_norm.ndim))).sum()),
+            'bisection_steps': 20,
+        }
+        # The base finalizer has already run; update only its owned physical
+        # output, before the one canonical normalized32 forward encoding.
+        if isinstance(physical, torch.Tensor):
+            physical.copy_(torch.tensor(resolved, device=physical.device, dtype=torch.float64))
+        else:
+            np.copyto(physical, resolved)
+        return report
 
     def generate(self, x: Any, y: Any, **kwargs: Any) -> AttackResult:
         """Deterministic inference in float32; base class handles float64 finality."""
@@ -634,16 +869,19 @@ class NIDSGANAttack(FeatureSpaceAttack):
             raise ValueError("NIDSGAN expects normalized (B,F) or (B,T,F) features")
         generator = self._load_generator_once(worker_seed, tuple(normalized.shape[1:]), device)
         names = tuple(kwargs.get("feature_names") or self.feature_names)
+        labels = torch.as_tensor(y, device=device, dtype=torch.long).reshape(-1)
+        if len(labels) != len(normalized):
+            raise ValueError('NIDSGAN label shape mismatch')
         with torch.no_grad():
             mask = self._mask(
                 normalized, names,
                 normalization_mean=kwargs.get("normalization_mean"),
                 normalization_std=kwargs.get("normalization_std"),
                 valid_mask=kwargs.get("valid_mask"),
+                source_applicable=kwargs.get('_source_applicable'),
+                labels=labels,
             )
             delta = generator(normalized) * mask
-            labels = torch.as_tensor(y, device=device, dtype=torch.long).reshape(-1)
-            if len(labels) != len(normalized): raise ValueError("NIDSGAN label shape mismatch")
             # Benign rows are ineligible and remain clean; unknown attack classes fail closed.
             adversarial = normalized.clone()
             active = labels != self.target_label

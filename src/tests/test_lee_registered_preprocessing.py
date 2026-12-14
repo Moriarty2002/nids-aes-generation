@@ -108,3 +108,28 @@ def test_lee_unmasked_preprocessing_zero_matches_unprocessed_scores():
     det.preprocessing_magnitude=.02
     masked=det.raw_layer_scores(x[:3],wrapper,score_perturbation_mask=torch.zeros_like(x[:3],dtype=torch.bool))
     np.testing.assert_allclose(clean,masked,rtol=1e-8,atol=1e-8)
+
+
+def test_lee_source_locator_prefers_registered_collection(monkeypatch, tmp_path):
+    """Production-v2 uses collection_root, not an unregistered caller path."""
+    import pytest
+    from core.exceptions import ConfigurationError
+    from workflow import lee_registration
+
+    parquet = tmp_path / 'registered.parquet'
+    observed = []
+
+    class Registration:
+        def __init__(self, collection_root, split_seed):
+            observed.append((collection_root, split_seed))
+            self.parquet = parquet
+
+    monkeypatch.setattr(lee_registration, 'RegisteredData', Registration)
+    params = {'collection_root': str(tmp_path)}
+    assert lee_registration._declared_source_path(params, 1) == parquet
+    assert observed == [(str(tmp_path), 1)]
+    with pytest.raises(ConfigurationError, match='explicit path differs'):
+        lee_registration._declared_source_path({**params, 'path': str(tmp_path / 'wrong.parquet')}, 1)
+    assert lee_registration._declared_source_path({'path': str(parquet)}, 1) == parquet
+    with pytest.raises(ConfigurationError, match='collection_root or dataset path'):
+        lee_registration._declared_source_path({}, 1)

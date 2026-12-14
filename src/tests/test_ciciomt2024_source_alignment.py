@@ -1,4 +1,4 @@
-"""Model-free source and native-result contracts using accepted B4 controls."""
+"""Model-free source and native-result contracts using accepted controls."""
 from dataclasses import replace
 import json
 

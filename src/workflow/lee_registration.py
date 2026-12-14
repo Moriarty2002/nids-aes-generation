@@ -21,6 +21,7 @@ from core.provenance import (
     validate_registered_split_protocol,
 )
 from core.seed_roles import role_seed
+from data.ciciomt2024_source import RegisteredData
 from defenses.lee_contract import PRODUCER, digest, logistic_fit_contract, validate_config
 from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
 from models.wrapper import PyTorchModelWrapper
@@ -43,6 +44,18 @@ class _LeePopulationEvidence:
         if authority is not _LEE_WORKFLOW_AUTHORITY:
             raise ConfigurationError('Lee publication requires verified workflow population evidence')
         self.receipt_sha256 = digest(receipt)
+
+
+def _declared_source_path(params: Mapping[str, Any], split_seed: int) -> Path:
+    """Use the already registered collection's pinned Parquet as source authority."""
+    if params.get('collection_root') is not None:
+        source = RegisteredData(params['collection_root'], split_seed).parquet
+        if params.get('path') is not None and Path(params['path']).resolve() != source:
+            raise ConfigurationError('Lee explicit path differs from registered collection')
+        return source
+    if params.get('path') is None:
+        raise ConfigurationError('Lee requires a registered collection_root or dataset path')
+    return Path(params['path'])
 
 
 def _registered_lee_context(store: ExperimentStore, target_path: Path,
@@ -108,7 +121,8 @@ def _registered_lee_context(store: ExperimentStore, target_path: Path,
         declared_names.append(declared.get('padding_indicator_name', 'FEAT_PAD_MASK'))
     if (declared_names != records['target']['feature_names'] or declared.get('max_length',20) != 20
             or declared.get('truncate',True) is not True
-            or _file_sha256(Path(declared.get('path',''))) != manifests['target']['identity']['source_sha256']):
+            or _file_sha256(_declared_source_path(declared, role_seed(config, 'split', seed)))
+               != manifests['target']['identity']['source_sha256']):
         raise ConfigurationError('Lee dataset bytes/schema differ from registered training identity')
     if (store._canonical_split(manifests['source']) != store._canonical_split(manifests['target'])
             or records['source']['model_state_sha256'] == records['target']['model_state_sha256']

@@ -10,8 +10,7 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 
-from ciciomt_evidence.barrier import (require_config_release, require_scoring_release,
-                                     require_problem_space_review)
+from ciciomt_evidence.barrier import require_action_release, require_problem_space_review
 from attacks.base import BaseAttack, FeatureSpaceAttack, ProblemSpaceAttack
 from attacks.budget_mode import attack_receipt, validate_configuration
 from attacks.provenance import generator_artifact_provenance
@@ -31,7 +30,7 @@ from core.provenance import (
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
 from defenses.lee_contract import validate_config
-from evaluator.engine import EvaluationEngine
+from evaluator.engine import EvaluationEngine, completed_feature_outcome_columns
 from evaluator.logger import ExperimentReporter
 from evaluator.metrics import classification_metrics, classification_support, CLASSIFICATION_METRIC_POLICY_VERSION
 from models.base import ModelWrapper
@@ -74,7 +73,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     evaluation path.
     """
     cfg = _cfg(config)
-    require_config_release(cfg)
+    require_action_release(cfg['dataset']['name'], 'evaluate_attack',
+                           (cfg['dataset'].get('params') or {}).get('fields') or (),
+                           attack_name=cfg['attack']['name'])
     capability = validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
     require_problem_space_review(issubclass(ATTACKS.get(cfg["attack"]["name"]), ProblemSpaceAttack))
     finalizer_revision = (source_revision_sha256()
@@ -91,7 +92,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('load_dataset')
     dataset = _instantiate_dataset(cfg, seed)
-    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, y_np = dataset.raw_arrays()
     y_np = np.asarray(y_np, dtype=np.int64)
     # CICIoMT2024 fixes benign=0 in the encoded class mapping. A nonzero
@@ -303,9 +303,9 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 # edits. This callback is never exposed to attack generation.
 
                 immutable_for_detector = tuple(cfg['dataset'].get('immutable_features', ('DIR','FLG')))
-                detector.scoring_mask_builder = lambda data, valid: _editable_mask(
+                detector.scoring_mask_builder = lambda data, valid, applicable=None: _editable_mask(
                     np.asarray(data), target_norm, feature_names, np.asarray(valid),
-                    immutable_for_detector)
+                    immutable_for_detector, applicable)
             fitted_params = {'covariance_ridge': detector.covariance_ridge,
                              'preprocessing_magnitude': detector.preprocessing_magnitude,
                              'layers': tuple(detector.layers_)}
@@ -586,6 +586,22 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     metrics = dict(output.metrics)
     output_run = Path(cfg.get("output_dir", "../runs")) / "per_seed"
     output_run.mkdir(parents=True, exist_ok=True)
+    # These fields are published only after the entire evaluator returned.
+    # A held preflight never enters this report or acquires synthetic attempts.
+    observed_outcomes = {}
+    if selected_source_view is not None:
+        if engine.last_preflight_ledger is None or output.physical_noop_mask is None:
+            raise RuntimeError('Registered per-flow result lacks completed execution evidence')
+        observed_outcomes = completed_feature_outcome_columns(
+            engine.last_preflight_ledger,
+            source_ids=tuple(str(dataset.sample_ids[i]) for i in sample_indices),
+            accepted=output.accepted_mask,
+            scored=output.scored_mask,
+            physical_noop=output.physical_noop_mask,
+            inference_queries=(np.asarray(output.attack_result.queries)
+                               if output.attack_result.queries is not None else None),
+            strict_constraints=strict_constraints,
+        )
     np.savez_compressed(
         output_run / f"matched_outcomes_seed{seed}.npz",
         sample_ids=np.asarray(dataset.sample_ids, dtype=str)[sample_indices],
@@ -604,6 +620,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             if output.attack_result.queries is not None else
             np.full(len(y_np), -1, dtype=np.int64)
         ),
+        **{key: value for key, value in observed_outcomes.items()
+           if key not in ('surrogate_inference_queries_per_sample',)},
         **({f'normalized_perturbation_{key}': value
             for key, value in output.normalized_perturbations.items()}
            if output.normalized_perturbations is not None else {}),
@@ -737,6 +755,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             "class_support_by_population": class_support,
             "physical_finalizer": output.attack_result.metadata.get('physical_finalizer'),
             "budget_stage_diagnostics": output.attack_result.metadata.get('budget_stage_diagnostics'),
+            **({'method_diagnostics': output.attack_result.metadata['method_diagnostics']}
+               if 'method_diagnostics' in output.attack_result.metadata else {}),
             **({'normalized_perturbation_summary': output.attack_result.metadata['normalized_perturbation_summary']}
                if 'normalized_perturbation_summary' in output.attack_result.metadata else {}),
             **({'physical_projection': output.attack_result.metadata['physical_projection']}

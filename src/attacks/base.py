@@ -212,11 +212,10 @@ class FeatureSpaceAttack(BaseAttack):
                 )
 
             if isinstance(physical, torch.Tensor):
-                clean_physical = torch.as_tensor(
-                    clean_authoritative,
-                    dtype=torch.float64,
-                    device=physical.device,
-                )
+                clean_physical = (clean_authoritative.to(dtype=torch.float64, device=physical.device)
+                                  if isinstance(clean_authoritative, torch.Tensor)
+                                  else torch.tensor(clean_authoritative, dtype=torch.float64,
+                                                    device=physical.device))
             else:
                 clean_physical = np.asarray(
                     clean_authoritative,
@@ -276,6 +275,17 @@ class FeatureSpaceAttack(BaseAttack):
                 if isinstance(physical, torch.Tensor):
                     invalid = torch.as_tensor(invalid, device=physical.device)
                 physical[invalid] = clean_physical[invalid]
+
+            # NIDSGAN retains its trained soft-L2 hinge. Its native evaluation
+            # proposal must additionally satisfy the independent hard-L2
+            # acceptance contract after this shared physical lattice/range step.
+            if getattr(self, 'attack_name', None) == 'nids_gan' and self.budget_mode == 'native':
+                result.metadata['nidsgan_native_l2_projection'] = self._project_native_l2(
+                    physical, clean_physical, original, source, names,
+                    normalization_mean=mean, normalization_std=std,
+                    valid_mask=call_kwargs.get('valid_mask'),
+                    source_applicable=source_applicable,
+                )
 
             result.authoritative_physical = physical
 
@@ -360,12 +370,16 @@ class FeatureSpaceAttack(BaseAttack):
         if immutable - set(names):
             raise ValueError(f"Unknown immutable features: {sorted(immutable - set(names))}")
         if isinstance(x_adv, torch.Tensor):
-            clean = torch.as_tensor(x_orig, dtype=torch.float64, device=x_adv.device).reshape(b,t,f)
+            clean = (x_orig.to(dtype=torch.float64, device=x_adv.device)
+                     if isinstance(x_orig, torch.Tensor)
+                     else torch.tensor(x_orig, dtype=torch.float64, device=x_adv.device)).reshape(b,t,f)
             adv = x_adv.reshape(b,t,f)
             if valid_mask is None:
                 valid = None
             else:
-                valid = torch.as_tensor(valid_mask, dtype=torch.bool, device=x_adv.device)
+                valid = (valid_mask.to(device=x_adv.device, dtype=torch.bool)
+                         if isinstance(valid_mask, torch.Tensor)
+                         else torch.tensor(valid_mask, dtype=torch.bool, device=x_adv.device))
                 if tuple(valid.shape) != (b,t):
                     raise ValueError("Invalid valid_mask shape")
             with torch.no_grad():
@@ -435,7 +449,10 @@ class FeatureSpaceAttack(BaseAttack):
         if applicable is not None:
             if clean_reference is None:
                 raise ValueError("Applicability-aware clipping requires authoritative clean physical64")
-            clean = torch.as_tensor(clean_reference, dtype=torch.float64, device=view.device).reshape(b,t,f) if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f)
+            clean = ((clean_reference.to(dtype=torch.float64, device=view.device)
+                      if isinstance(clean_reference, torch.Tensor)
+                      else torch.tensor(clean_reference, dtype=torch.float64, device=view.device)).reshape(b,t,f)
+                     if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f))
             if clean.dtype != view.dtype:
                 raise TypeError("Authoritative clean clipping reference must be float64")
         if clip_ranges:
@@ -456,7 +473,7 @@ class FeatureSpaceAttack(BaseAttack):
                         else:
                             column = view[...,j]
                             changed = column.view(torch.int64) != clean[...,j].view(torch.int64)
-                            allowed = torch.as_tensor(applicable[...,j], device=view.device) & changed
+                            allowed = torch.tensor(applicable[...,j], device=view.device, dtype=torch.bool) & changed
                             torch.where(allowed,
                                         column.clamp(min=lower, max=upper), column, out=column)
                 else:
@@ -492,7 +509,10 @@ class FeatureSpaceAttack(BaseAttack):
         if applicable is not None:
             if clean_reference is None:
                 raise ValueError("Applicability-aware lattice projection requires authoritative clean physical64")
-            clean = torch.as_tensor(clean_reference, dtype=torch.float64, device=view.device).reshape(b,t,f) if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f)
+            clean = ((clean_reference.to(dtype=torch.float64, device=view.device)
+                      if isinstance(clean_reference, torch.Tensor)
+                      else torch.tensor(clean_reference, dtype=torch.float64, device=view.device)).reshape(b,t,f)
+                     if isinstance(view, torch.Tensor) else np.asarray(clean_reference).reshape(b,t,f))
             if clean.dtype != view.dtype:
                 raise TypeError("Authoritative clean lattice reference must be float64")
         for j, name in enumerate(feature_names):
@@ -505,7 +525,7 @@ class FeatureSpaceAttack(BaseAttack):
                     else:
                         column = view[...,j]
                         changed = column.view(torch.int64) != clean[...,j].view(torch.int64)
-                        allowed = torch.as_tensor(applicable[...,j], device=view.device) & changed
+                        allowed = torch.tensor(applicable[...,j], device=view.device, dtype=torch.bool) & changed
                         torch.where(allowed,
                                     column.round(), column, out=column)
             else:
@@ -569,7 +589,10 @@ class FeatureSpaceAttack(BaseAttack):
         batch_size = int(x.shape[0])
         valid: torch.Tensor | None = None
         if valid_mask is not None:
-            valid = torch.as_tensor(valid_mask, dtype=torch.bool, device=x.device)
+            # Registered NumPy masks can be read-only; torch.tensor owns safe storage.
+            valid = (valid_mask.to(device=x.device, dtype=torch.bool)
+                     if isinstance(valid_mask, torch.Tensor)
+                     else torch.tensor(valid_mask, dtype=torch.bool, device=x.device))
             if valid.ndim != 2 or valid.shape[0] != batch_size:
                 raise ValueError(
                     "valid_mask must have shape (B, T) with B equal to x.shape[0]"
@@ -623,8 +646,12 @@ class FeatureSpaceAttack(BaseAttack):
         if normalization_mean is not None or normalization_std is not None:
             if normalization_mean is None or normalization_std is None:
                 raise ValueError("normalization_mean and normalization_std must be supplied together")
-            mean = torch.as_tensor(normalization_mean, device=x.device, dtype=x.dtype).reshape(-1)
-            std = torch.as_tensor(normalization_std, device=x.device, dtype=x.dtype).reshape(-1)
+            mean = (normalization_mean.to(device=x.device, dtype=x.dtype)
+                if isinstance(normalization_mean, torch.Tensor)
+                else torch.tensor(normalization_mean, device=x.device, dtype=x.dtype)).reshape(-1)
+            std = (normalization_std.to(device=x.device, dtype=x.dtype)
+               if isinstance(normalization_std, torch.Tensor)
+               else torch.tensor(normalization_std, device=x.device, dtype=x.dtype)).reshape(-1)
             if mean.numel() == feature_count and std.numel() == feature_count:
                 direction_mean = mean[direction_index]
                 direction_std = std[direction_index]
@@ -651,7 +678,8 @@ class FeatureSpaceAttack(BaseAttack):
             if (applicable.dtype != np.bool_ or
                     applicable.shape != (batch_size, time_steps, feature_count)):
                 raise ValueError('Source applicability must be Boolean (B,T,F)')
-            packet_mask &= torch.as_tensor(applicable, device=x.device, dtype=torch.bool)
+            # Avoid a tensor alias to the immutable source applicability view.
+            packet_mask &= torch.tensor(applicable, device=x.device, dtype=torch.bool)
         return packet_mask.reshape_as(x).to(dtype=x.dtype)
 
 

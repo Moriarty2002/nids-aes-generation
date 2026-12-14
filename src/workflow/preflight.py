@@ -22,7 +22,9 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
     split, physical-source, model-state and generator-provenance validation.
     """
     dataset = config.get('dataset') or {}
-    require_action_release(dataset.get('name'), action, (dataset.get('params') or {}).get('fields') or ())
+    require_action_release(dataset.get('name'), action,
+                           (dataset.get('params') or {}).get('fields') or (),
+                           attack_name=(config.get('attack') or {}).get('name'))
     attack = config.get('attack') or {}
     if action in {'evaluate_attack', 'train_attack', 'evaluate_distribution_stress'}:
         capability = validate_configuration(attack, action=action)

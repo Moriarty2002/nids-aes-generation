@@ -68,6 +68,9 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
     init_queries: int = 10
     binary_steps: int = 10
     target_label: int = 0
+    # Experimental Brockmann-inspired packet adaptation. None preserves the
+    # existing native and full-legal-support treatments unchanged.
+    relative_init_fraction: float | None = None
     feature_names: tuple[str, ...] = ()
     immutable_features: tuple[str, ...] = ()
 
@@ -109,6 +112,13 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             raise ValueError('Pointwise requires positive epsilon, init_queries and query limit')
         if self.binary_steps < 0:
             raise ValueError('Pointwise binary_steps must be nonnegative')
+        relative_fraction = self.relative_init_fraction
+        if relative_fraction is not None:
+            if (self.budget_mode != 'unbounded' or isinstance(relative_fraction, bool)
+                    or not isinstance(relative_fraction, (int, float))
+                    or not np.isfinite(relative_fraction)
+                    or not 0 < relative_fraction <= 1):
+                raise ValueError('Packet-relative Pointwise requires unbounded mode and 0 < fraction <= 1')
         if kwargs.get('normalization_mean') is None or kwargs.get('normalization_std') is None:
             raise ValueError('Pointwise requires the authoritative surrogate normalization domain')
         mean, std = kwargs['normalization_mean'], kwargs['normalization_std']
@@ -130,6 +140,9 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         calls = np.zeros(n, dtype=np.int64)
         success = np.zeros(n, dtype=bool)
         attempted = np.zeros(n, dtype=bool)
+        clean_surrogate_benign = np.zeros(n, dtype=bool)
+        initializer_nonzero_draws = np.zeros(n, dtype=np.int64)
+        initializer_surrogate_queries = np.zeros(n, dtype=np.int64)
         rng = np.random.default_rng(int(kwargs.get('seed', 0)))
         labels = np.asarray(y.detach().cpu().numpy() if isinstance(y, torch.Tensor) else y).reshape(-1)
         if labels.size != n:
@@ -140,6 +153,10 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         original_flat = original.reshape(n,-1)
         adv_flat = adv.reshape(n,-1)
         bound_flat = bound.reshape(n,-1)
+        # For a source value of zero, a purely relative cap permits no change.
+        # This is intentional and prevents inventing an absolute exception.
+        relative_flat = (np.abs(original_flat) * float(relative_fraction)
+                         if relative_fraction is not None else None)
         # Clipping is an attack proposal restriction; authoritative lattice,
         # restoration and final canonical encoding remain owned by the finalizer.
         ranges = {str(k).upper(): tuple(v) for k,v in self.clip_ranges.items()}
@@ -160,6 +177,10 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             if not np.isfinite(candidate_value):
                 return None
             if self.budget_mode == 'native' and abs(candidate_value - original_flat[i,j]) > bound_flat[i,j] + 1e-12 * max(1.,bound_flat[i,j]):
+                return None
+            # Enforce the relative cap *after* discrete rounding, on the actual
+            # packet value that will be passed to the surrogate and finalizer.
+            if relative_flat is not None and abs(candidate_value - original_flat[i,j]) > relative_flat[i,j]:
                 return None
             new[j] = candidate_value
             if new[j] == base[j]:
@@ -196,7 +217,9 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         for i in range(n):
             baseline_decision = ask(i, original_flat[i])
             if baseline_decision:
-                success[i] = True
+                # No changed candidate was generated: a clean sample already
+                # benign to the surrogate is NOT a successful Pointwise attack.
+                clean_surrogate_benign[i] = True
                 continue
             if labels[i] == self.target_label:
                 continue  # benign is not eligible for benign-target attack
@@ -219,10 +242,14 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                     low = float(original_flat[i,j] - bound_flat[i,j])
                     high = float(original_flat[i,j] + bound_flat[i,j])
                     if self.budget_mode == 'unbounded':
-                        # Same continuous uniform/rounding law on full declared
-                        # legal packet support; this is a NIDS radius ablation.
+                        # Existing legal packet support; optionally intersect
+                        # it with the per-source, per-coordinate relative cap.
                         low, high = map(float, ranges[key])
                         high = min(high, {'PL':1500., 'WIN':65535., 'TTL':255., 'IAT':np.inf}[key])
+                        if relative_flat is not None:
+                            center = float(original_flat[i,j])
+                            radius = float(relative_flat[i,j])
+                            low, high = max(low, center - radius), min(high, center + radius)
                     if key in ranges:
                         low = max(low, float(ranges[key][0]))
                         high = min(high, float(ranges[key][1]))
@@ -235,7 +262,11 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                         proposal = candidate
                 if np.array_equal(proposal.view(np.uint64), original_flat[i].view(np.uint64)):
                     continue
-                if ask(i, proposal):
+                initializer_nonzero_draws[i] += 1
+                before_queries = calls[i]
+                initialized = ask(i, proposal)
+                initializer_surrogate_queries[i] += calls[i] - before_queries
+                if initialized:
                     adv_flat[i] = proposal
                     success[i] = True
                     break
@@ -290,12 +321,39 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                 'method': 'constrained_random_init_plus_pointwise',
                 'initialization_cap': int(self.init_queries),
                 'initialization_distribution': ('uniform_physical_and_native_epsilon_intersection'
-                    if self.budget_mode == 'native' else 'uniform_declared_legal_physical_support_then_round'),
+                    if self.budget_mode == 'native' else 'uniform_packet_source_relative_then_round'
+                    if relative_flat is not None else 'uniform_declared_legal_physical_support_then_round'),
+                'packet_relative_init_fraction': (None if relative_fraction is None else float(relative_fraction)),
+                'relative_bound_semantics': ('abs(value - clean) <= fraction * abs(clean); zero-valued source frozen'
+                    if relative_flat is not None else None),
                 'total_query_budget': int(self.max_queries),
                 'targeted': True,
                 'target_label': int(self.target_label),
                 'pointwise_refinement_attempted': bool(np.any(attempted)),
                 'initialization_success_count': int(np.count_nonzero(attempted)),
+                'clean_surrogate_benign_count': int(np.count_nonzero(clean_surrogate_benign)),
+                'initialization_nonzero_draw_count': int(initializer_nonzero_draws.sum()),
+                'initialization_surrogate_query_count': int(initializer_surrogate_queries.sum()),
+                'initialization_failed_count': int(np.count_nonzero(
+                    (labels != self.target_label) & ~attempted & ~clean_surrogate_benign)),
+                # Additive per-batch counters for the evaluator's generic
+                # method-diagnostic aggregation. These distinguish a valid
+                # unchanged result from failure of the initializer/refinement.
+                'method_diagnostics': {
+                    'source_count': int(n),
+                    'clean_surrogate_benign_count': int(clean_surrogate_benign.sum()),
+                    'initialization_nonzero_draw_count': int(initializer_nonzero_draws.sum()),
+                    'initialization_surrogate_query_count': int(initializer_surrogate_queries.sum()),
+                    'initialization_success_count': int(attempted.sum()),
+                    'initialization_failed_count': int(np.count_nonzero(
+                        (labels != self.target_label) & ~attempted & ~clean_surrogate_benign)),
+                    'refinement_entered_count': int(attempted.sum()),
+                    'raw_final_changed_count': int(np.count_nonzero(np.any(
+                        adv_flat.view(np.uint64) != original_flat.view(np.uint64), axis=1))),
+                    'relative_bound_raw_violation_count': int(np.count_nonzero(np.any(
+                        np.abs(adv_flat - original_flat) > relative_flat, axis=1)))
+                        if relative_flat is not None else 0,
+                },
                 'source_oracle': 'independently_pretrained_surrogate',
                 'physical_proposal_topology': 'flat' if source.ndim == 2 else 'sequence',
             },

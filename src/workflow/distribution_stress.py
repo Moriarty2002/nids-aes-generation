@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from ciciomt_evidence.barrier import require_config_release, require_scoring_release
+from ciciomt_evidence.barrier import require_action_release
 from attacks.budget_mode import validate_configuration
 from attacks.feature_space.amd_gan import ciciomt_scenarios, plan_class_populations
 from attacks.provenance import generator_artifact_provenance
@@ -46,7 +46,7 @@ def distribution_stress_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     produces TSTR diagnostic metrics, not feasible-ASR or target scores.
     """
     cfg = _cfg(config)
-    require_config_release(cfg)
+    require_action_release(cfg['dataset']['name'], 'evaluate_distribution_stress')
     validate_configuration(cfg['attack'], action='evaluate_distribution_stress')
     if cfg.get('attack', {}).get('name') != 'amd_gan':
         raise ConfigurationError('Distribution stress requires the AMD-GAN class-specific recipe')
@@ -59,7 +59,6 @@ def distribution_stress_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('load_registered_distribution_source')
     dataset = _instantiate_dataset(cfg, seed)
-    require_scoring_release(feature_names=dataset.feature_names)
     physical, labels = dataset.raw_arrays()
     physical = np.asarray(physical)
     labels = np.asarray(labels, dtype=np.int64)

@@ -14,7 +14,7 @@ from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from ciciomt_evidence.barrier import require_config_release, require_scoring_release
+from ciciomt_evidence.barrier import require_action_release
 from attacks.budget_mode import validate_configuration
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
@@ -22,7 +22,11 @@ from core.progress import ProgressCallback
 from core.provenance import create_split_manifest, validate_research_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
-from defenses.empirical_at import _make_endpoint_perturbation_mask_fn, _run_empirical_at, _validated_packet_mask
+from defenses.empirical_at import (
+    _make_endpoint_perturbation_mask_fn, _registered_applicability_for_indices,
+    _run_empirical_at, _validated_packet_mask,
+)
+from core.packet_schema import CICIOMT2024_FIELDS
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
 from orchestrator.device import configure_process_device
 from orchestrator.runner import seed_everything
@@ -56,16 +60,10 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     while sklearn estimators use ``fit`` directly and never enter a torch optimizer.
     """
     cfg = _cfg(config)
-    require_config_release(cfg)
     training = cfg.get('model', {}).get('training', {}) or {}
     defense_mode = str(training.get('defense_mode', 'none')).lower()
-    if (str(cfg.get('dataset', {}).get('name', '')).lower() == 'ciciomt2024'
-            and (defense_mode in {'empirical_at', 'pgd', 'trades'}
-                 or bool(training.get('adversarial_training', False)))):
-        raise ConfigurationError(
-            'EVIDENCE_HOLD: CICIoMT2024 adversarial defense training requires '
-            'registered field applicability in its training and admission paths'
-        )
+    # Source applicability is attached after verifying the registered TRAIN
+    # membership, not inferred from the normalized packet values.
     device_info = configure_process_device(gpu)
     seed_everything(seed)
     _inject_dynamic_dataset_shape(cfg)
@@ -78,7 +76,6 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('load_dataset')  # Opaque I/O: no invented percentage.
     dataset = _instantiate_dataset(cfg, seed)
-    require_scoring_release(feature_names=dataset.feature_names)
     x_raw, y_np = dataset.raw_arrays()
     y_np = np.asarray(y_np, dtype=np.int64)
     if logger:
@@ -193,7 +190,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     pin = device_info.torch_device.type == "cuda"
     packet_mask_for_model = (
         (checked_packet_mask if checked_packet_mask is not None
-         else torch.as_tensor(dataset.valid_mask, dtype=torch.bool))
+         else torch.tensor(dataset.valid_mask, dtype=torch.bool))
         if isinstance(wrapper, PyTorchModelWrapper) and getattr(wrapper, "_supports_valid_mask", False)
         else None
     )
@@ -206,11 +203,24 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         and (configured_mode in {"pgd", "trades"} or bool(tcfg.get("adversarial_training", False)))
     )
     train_defense_ds = train_ds
-    if robust_training and packet_mask_for_model is None:
+    if robust_training:
         assert checked_packet_mask is not None
-        train_defense_ds = TensorDataset(
-            train_ds.tensors[0], train_ds.tensors[1], checked_packet_mask[train_idx]
-        )
+        if str(cfg['dataset']['name']).lower() == 'ciciomt2024':
+            if tuple(dataset.feature_names) != CICIOMT2024_FIELDS:
+                raise ConfigurationError('EVIDENCE_HOLD: unexpected registered CICIoMT feature schema')
+            applicable = _registered_applicability_for_indices(
+                getattr(dataset, 'raw_traffic', None),
+                x_raw, np.asarray(dataset.valid_mask, dtype=np.bool_),
+                dataset.sample_ids, train_idx,
+            )
+            train_defense_ds = TensorDataset(
+                x_tensor[train_idx], y_tensor[train_idx], checked_packet_mask[train_idx],
+                torch.from_numpy(np.array(applicable, copy=True)),
+            )
+        else:
+            train_defense_ds = TensorDataset(
+                x_tensor[train_idx], y_tensor[train_idx], checked_packet_mask[train_idx],
+            )
 
     train_loader = cast(
         DataLoader[Any],
@@ -268,6 +278,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         adversarial_x, adversarial_y, eat_stats = _run_empirical_at(
             eat_cfg=eat_cfg, x_tensor=x_tensor, y_np=y_np, train_idx=train_idx, val_idx=val_idx,
             valid_mask_full=checked_packet_mask.cpu().numpy(),
+            raw_traffic=getattr(dataset, 'raw_traffic', None),
             feature_names=tuple(dataset.feature_names), normalization=normalization,
             num_classes=num_classes, device=device_info.torch_device, seed=seed,
             checkpoint_dir=checkpoint_dir, logger=logger, x_physical=x_raw,
@@ -465,8 +476,10 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('generator_preflight')
     cfg = _cfg(config)
-    require_config_release(cfg)
     attack_name = str(cfg["attack"]["name"])
+    require_action_release(cfg['dataset']['name'], 'train_attack',
+                           (cfg['dataset'].get('params') or {}).get('fields') or (),
+                           attack_name=attack_name)
 
     validate_configuration(cfg['attack'], action='train_attack')
     attack_cls = ATTACKS.get(attack_name)

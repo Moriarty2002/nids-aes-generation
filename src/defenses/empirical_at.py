@@ -15,6 +15,7 @@ from attacks.base import FeatureSpaceAttack
 from attacks.budget_mode import finalizer_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.packet_schema import CICIOMT2024_FIELDS
+from data.ciciomt2024_source import verified_applicability
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings, _file_sha256, manifest_hash, frozen_model_state_sha256
 from core.query_meter import ModelQueryMeter, ModelQueryCounts
@@ -104,7 +105,10 @@ def _validated_packet_mask(
     """
     if value is None:
         raise _PacketMaskError('Authoritative dataset.valid_mask is required')
-    raw_mask = torch.as_tensor(value)
+    # Registered NumPy occupancy can be read-only. PyTorch must not share
+    # that storage, even when the subsequent operation only reads the mask.
+    raw_mask = (torch.from_numpy(np.array(value, copy=True))
+                if isinstance(value, np.ndarray) else torch.as_tensor(value))
     if not bool(((raw_mask == 0) | (raw_mask == 1)).all()):
         raise _PacketMaskError('dataset.valid_mask must be binary')
     if len(input_shape) not in (2, 3):
@@ -134,6 +138,34 @@ def _validated_packet_mask(
     return raw_mask.bool()
 
 
+def _registered_applicability_for_indices(
+    raw_traffic: Any,
+    physical: np.ndarray,
+    occupied: np.ndarray,
+    sample_ids: Sequence[str],
+    indices: np.ndarray,
+) -> np.ndarray:
+    """Bind only selected registered source rows before computing applicability.
+
+    This is the existing source authority, not a feature-value heuristic.
+    Returning selected rows in requested order keeps shuffled training batches
+    aligned with their corresponding masks.
+    """
+    if raw_traffic is None:
+        raise ConfigurationError('EVIDENCE_HOLD: registered source view is unavailable')
+    if np.asarray(physical).dtype != np.float64 or np.asarray(occupied).dtype != np.bool_:
+        raise ConfigurationError('EVIDENCE_HOLD: pristine physical64 and boolean occupancy required')
+    selected = np.asarray(indices)
+    if selected.ndim != 1 or selected.dtype.kind not in 'iu':
+        raise ConfigurationError('EVIDENCE_HOLD: source indices must be integers')
+    source_view = raw_traffic.select(selected)
+    physical_rows = np.asarray(physical[selected], dtype=np.float64)
+    occupancy_rows = np.asarray(occupied[selected], dtype=np.bool_)
+    ids = tuple(str(sample_ids[int(i)]) for i in selected)
+    bound = source_view.bind_reference(physical_rows, occupancy_rows, ids)
+    return verified_applicability(bound, physical_rows, occupancy_rows, ids)
+
+
 def _run_empirical_at(
     *,
     eat_cfg: Mapping[str, Any],
@@ -142,6 +174,7 @@ def _run_empirical_at(
     train_idx: np.ndarray,
     val_idx: np.ndarray,
     valid_mask_full: np.ndarray | None,
+    raw_traffic: Any = None,
     feature_names: tuple[str, ...],
     normalization: Any,
     num_classes: int,
@@ -166,14 +199,10 @@ def _run_empirical_at(
     layout. Normalization statistics are unchanged (F or T*F entries), and
     attack batches remain bounded at most 256 samples for memory safety.
     """
-    # EAT currently lacks a bound original-occurrence applicability source.
-    # Hold before fitting a surrogate or generating augmentation, never falling
-    # back to an all-applicable mask at the independent gatekeeper.
-    if tuple(feature_names) == CICIOMT2024_FIELDS:
-        raise ConfigurationError(
-            'EVIDENCE_HOLD: CICIoMT2024 empirical AT is deferred until registered '
-            'source applicability is bound through EAT training and final admission'
-        )
+    # Canonical CICIoMT never infers field applicability from WIN/FLG values.
+    canonical = tuple(feature_names) == CICIOMT2024_FIELDS
+    if canonical and raw_traffic is None:
+        raise ConfigurationError('EVIDENCE_HOLD: EAT requires registered source authority')
     # Custom TRAIN-only augmentation, not the TRADES defender objective. Bind
     # observed rows to the existing manifest before fitting or querying a source.
     ids = tuple(map(str, sample_ids))
@@ -251,8 +280,12 @@ def _run_empirical_at(
         raise ConfigurationError("empirical_at.surrogate.training.batch_size must be >= 1")
     pin = device.type == "cuda"
     generator = torch.Generator().manual_seed(source_seed)
-    surrogate_train_x = surrogate_input[train_idx]
-    surrogate_val_x = surrogate_input[val_idx]
+    # Registered partition indices may be read-only NumPy views. Give PyTorch
+    # owned long indices so it never borrows a non-writable NumPy buffer.
+    train_torch_idx = torch.from_numpy(np.array(train_idx, dtype=np.int64, copy=True))
+    val_torch_idx = torch.from_numpy(np.array(val_idx, dtype=np.int64, copy=True))
+    surrogate_train_x = surrogate_input[train_torch_idx]
+    surrogate_val_x = surrogate_input[val_torch_idx]
     surrogate_train_y = torch.as_tensor(y_np[train_idx], dtype=torch.long)
     surrogate_train_ds = TensorDataset(surrogate_train_x, surrogate_train_y)
     if valid_mask_full is not None:
@@ -262,11 +295,11 @@ def _run_empirical_at(
         )
         # Keep validity aligned with examples when the loader shuffles.
         surrogate_train_ds = TensorDataset(
-            surrogate_train_x, surrogate_train_y, surrogate_packet_mask[train_idx]
+            surrogate_train_x, surrogate_train_y, surrogate_packet_mask[train_torch_idx]
         )
     surrogate_val_y = torch.as_tensor(y_np[val_idx], dtype=torch.long)
     surrogate_val_ds = (
-        TensorDataset(surrogate_val_x, surrogate_val_y, surrogate_packet_mask[val_idx])
+        TensorDataset(surrogate_val_x, surrogate_val_y, surrogate_packet_mask[val_torch_idx])
         if valid_mask_full is not None and surrogate_wrapper._supports_valid_mask
         else TensorDataset(surrogate_val_x, surrogate_val_y)
     )
@@ -373,6 +406,13 @@ def _run_empirical_at(
         if requested_count else np.empty((0,), dtype=np.int64)
     )
 
+    selected_applicable = (
+        _registered_applicability_for_indices(
+            raw_traffic, x_physical, np.asarray(valid_mask_full, dtype=np.bool_),
+            ids, selected_idx,
+        ) if canonical else None
+    )
+
     attack_cfg = eat_cfg.get("attack", {"name": "pgd", "params": {}})
     if not isinstance(attack_cfg, Mapping):
         raise ConfigurationError("empirical_at.attack must be a mapping with a registered attack name")
@@ -386,6 +426,10 @@ def _run_empirical_at(
     if getattr(attack_cls, "requires_gradients", False) and not surrogate_wrapper.capabilities.differentiable:
         raise ConfigurationError(f"EAT attack {attack_cls.__name__} requires a differentiable surrogate")
     attack = attack_cls(**attack_params).bind_model(surrogate_wrapper)
+    if getattr(attack, 'attack_name', None) == 'pgd':
+        # PGD makes a singleton target-class probe. A one-row EAT batch
+        # guarantees exact source attribution even for duplicate clean flows.
+        attack_batch_size = 1
     if isinstance(attack, FeatureSpaceAttack):
         discrete_fields = {"PL", "TTL", "WIN"}
         immutable_features = {
@@ -412,6 +456,7 @@ def _run_empirical_at(
     generated = 0
     accepted_count = 0
     attack_success_count = 0
+    unchanged_count = 0
     violation_counts: dict[str, int] = {}
     generation_counts = ModelQueryCounts()
     inference_costs: list[int] = []
@@ -424,6 +469,11 @@ def _run_empirical_at(
             seed, surrogate_name, attack_cls.__name__, len(selected_idx),
             attack_batch_size, benign_label,
         )
+
+    # The registered normalization is immutable; external torch attack code
+    # must receive writable, value-identical statistics instead of its views.
+    attack_mean = np.array(normalization.mean, copy=True)
+    attack_std = np.array(normalization.std, copy=True)
 
     for b_start in range(0, len(selected_idx), attack_batch_size):
         batch_indices = selected_idx[b_start : b_start + attack_batch_size]
@@ -446,8 +496,8 @@ def _run_empirical_at(
         batch_kwargs: dict[str, Any] = {
             "seed": int(attack_seed + b_start),
             "target_label": benign_label,
-            "normalization_mean": normalization.mean,
-            "normalization_std": normalization.std,
+            "normalization_mean": attack_mean,
+            "normalization_std": attack_std,
             # The gate's pristine reference is never lent to an attack. This
             # bounded physical64 copy prevents a plugin redefining clean truth.
             "_clean_authoritative_physical": x_attack_phys.copy(),
@@ -456,6 +506,12 @@ def _run_empirical_at(
         if valid_mask_full is not None:
             batch_valid_mask = np.asarray(valid_mask_full, dtype=bool)[batch_indices]
             batch_kwargs["valid_mask"] = batch_valid_mask
+        batch_applicable = (
+            selected_applicable[b_start:b_start + len(batch_indices)]
+            if selected_applicable is not None else None
+        )
+        if batch_applicable is not None:
+            batch_kwargs["_source_applicable"] = batch_applicable
             
         # for feature space attacks that works on raw physical features, we need to pass the physical features to the attack
         physical_feature_attack = bool(getattr(attack, "operates_on_physical_features", False))
@@ -470,24 +526,42 @@ def _run_empirical_at(
             else x_attack
         )    
         
-        observed_sizes: list[int] = []
-        handle = surrogate_wrapper.model.register_forward_pre_hook(
-            lambda _module, args: observed_sizes.append(len(args[0])))
+        # Attribute each observed model forward to registered source rows.
+        # Full forwards charge every row. Smaller probes must exactly match
+        # unique pristine rows; otherwise ID attribution is not established.
+        inference_per_row = np.zeros(len(batch_indices), dtype=np.int64)
+        gradient_per_row = np.zeros(len(batch_indices), dtype=np.int64)
+
+        def observe_forward(_module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+            inp = args[0]
+            if not isinstance(inp, torch.Tensor) or inp.ndim != x_attack.ndim:
+                raise ConfigurationError('EAT model query has incompatible input topology')
+            if len(inp) == len(batch_indices):
+                rows = np.arange(len(batch_indices), dtype=np.int64)
+            else:
+                probes = inp.detach().cpu().numpy().reshape(len(inp), -1)
+                clean_rows = x_attack.reshape(len(batch_indices), -1)
+                matches = (probes[:, None, :] == clean_rows[None, :, :]).all(axis=-1)
+                if not np.all(matches.sum(axis=1) == 1):
+                    raise ConfigurationError('EAT cannot attribute adaptive model queries to unique source IDs')
+                rows = np.argmax(matches, axis=1)
+            costs = (gradient_per_row if torch.is_grad_enabled() and inp.requires_grad
+                     else inference_per_row)
+            np.add.at(costs, rows, 1)
+
+        handle = surrogate_wrapper.model.register_forward_pre_hook(observe_forward)
         try:
             with ModelQueryMeter(surrogate_wrapper) as meter, surrogate_wrapper.attack_mask_context(batch_valid_mask):
                 result = attack.generate(attack_generation_input, y_clean, **batch_kwargs)
         finally:
             handle.remove()
-        # Full-population forwards have an observed equal cost for every row.
-        # Adaptive sub-batch queries lack an ID association here: reject rather
-        # than fabricate per-record accounting from an attack's own telemetry.
-        if (any(size != len(batch_indices) for size in observed_sizes)
-                or sum(observed_sizes) != meter.counts.inference_records + meter.counts.gradient_forward_records
+        if (int(inference_per_row.sum()) != meter.counts.inference_records
+                or int(gradient_per_row.sum()) != meter.counts.gradient_forward_records
                 or meter.counts.feature_records):
-            raise ConfigurationError('EAT cannot attribute adaptive sub-batch source costs to registered records')
+            raise ConfigurationError('EAT source-attributed costs differ from observed model forwards')
         generation_counts.add(meter.counts)
-        inference_costs.extend([meter.counts.inference_records // len(batch_indices)] * len(batch_indices))
-        gradient_costs.extend([meter.counts.gradient_forward_records // len(batch_indices)] * len(batch_indices))
+        inference_costs.extend(inference_per_row.tolist())
+        gradient_costs.extend(gradient_per_row.tolist())
         if result.adversarial is None or result.raw_adversarial is not None:
             raise ConfigurationError("EAT feature-space attack must return result.adversarial")
         x_adv = _as_numpy(result.adversarial).astype(np.float32, copy=False)
@@ -504,6 +578,7 @@ def _run_empirical_at(
             x_adv,
             feature_names,
             valid_mask=batch_valid_mask,
+            source_applicable=batch_applicable,
             authoritative_physical=result.authoritative_physical,   # From AttackResult
             original_physical=x_attack_phys,                       # Pristine baseline in surrogate layout
             attack_budget=attack.final_budget_contract(),
@@ -511,6 +586,21 @@ def _run_empirical_at(
             budget_normalization_std=np.asarray(normalization.std, dtype=np.float32),
         )
         accepted = np.asarray(gate.accepted, dtype=bool).copy()
+        # Do not silently augment sklearn TRAIN with an accepted clean no-op.
+        physical_candidate = result.authoritative_physical
+        if canonical and physical_candidate is None:
+            raise ConfigurationError('EVIDENCE_HOLD: EAT missing finalized physical64 candidate')
+        if physical_candidate is not None:
+            candidate = _as_numpy(physical_candidate)
+            if candidate.shape != x_attack_phys.shape or candidate.dtype != np.float64:
+                raise ConfigurationError('EAT finalized physical64 candidate layout mismatch')
+            changed = np.any(candidate.reshape(len(x_clean), -1) !=
+                             x_attack_phys.reshape(len(x_clean), -1), axis=1)
+        else:
+            changed = np.any(x_adv.reshape(len(x_clean), -1) !=
+                             x_attack.reshape(len(x_clean), -1), axis=1)
+        unchanged_count += int((accepted & ~changed).sum())
+        accepted &= changed
         if result.intrinsic_feasible_mask is not None:
             intrinsic = np.asarray(result.intrinsic_feasible_mask)
             if intrinsic.dtype != np.bool_ or intrinsic.shape != accepted.shape:
@@ -562,6 +652,7 @@ def _run_empirical_at(
         "eat_samples_selected": float(len(selected_idx)),
         "eat_samples_generated": float(generated),
         "eat_samples_realizable": float(accepted_count),
+        "eat_samples_accepted_unchanged": float(unchanged_count),
         "eat_realizability_rate": float(accepted_count / generated) if generated else 1.0,
         "eat_surrogate_attack_success_count": float(attack_success_count),
         "eat_surrogate_fit_loss": float(surrogate_summary.train_loss),
