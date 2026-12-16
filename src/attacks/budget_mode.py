@@ -31,6 +31,7 @@ TREATMENTS = {
     'tdtce': ('linf', 'tdtce_no_linf_clip_adaptation', 'implemented'),
     **{name: (None, 'native_no_hard_lp_norm', 'natively_no_hard_norm')
        for name in ('cw', 'deepfool', 'jsma', 'a2pm')},
+    'benign_centroid_drift': (None, 'native_centroid_interpolation', 'natively_no_hard_norm'),
     'amd_gan': (None, 'not_per_flow_evasion', 'not_applicable'),
     'trades': ('linf', 'defense_primitive_not_applicable', 'not_applicable'),
     'transformer_gan': (None, 'placeholder_not_certified', 'blocked'),
@@ -40,7 +41,7 @@ TREATMENTS = {
        for name in ('deepred', 'mirage', 'tantra')},
     'problem_space_dummy': (None, 'diagnostic_only_not_a_native_attack', 'blocked'),
 }
-_REUSABLE_GENERATORS = frozenset({'nids_gan', 'tdtce', 'a2pm'})
+_REUSABLE_GENERATORS = frozenset({'nids_gan', 'tdtce', 'a2pm', 'benign_centroid_drift'})
 FINALIZER_VERSION = 'hard_linf_budget_aware_v1'
 _HARD_FINALIZER_METHODS = frozenset({'fgsm', 'bim', 'pgd', 'nids_constrained_pointwise', 'tdtce'})
 
@@ -216,6 +217,11 @@ def training_configuration(config: Mapping[str, Any]) -> dict[str, Any]:
         result.pop('physical_finalizer', None)
         if isinstance(result.get('params'), Mapping):
             result['params'] = {k:v for k,v in result['params'].items() if k != 'physical_finalizer'}
+    if str(result.get('name')) == 'benign_centroid_drift':
+        # Centroid fitting does not depend on interpolation strength. The same
+        # verified TRAIN artifact must support the paper's epsilon sweep.
+        result['params'] = {k:v for k,v in dict(result.get('params', {})).items()
+                            if k != 'strength'}
     return result
 
 

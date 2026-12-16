@@ -360,7 +360,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # algorithm configuration and original training seed BEFORE generating.
     # Never pass the frozen target's model state to an attack. The surrogate's
     # checkpoint is already verified independently above.
-    if str(cfg['attack']['name']) in {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm', 'mirage', 'deepred'}:
+    if str(cfg['attack']['name']) in {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm', 'benign_centroid_drift', 'mirage', 'deepred'}:
         source_role = 'surrogate_model' if surrogate_meta is not None else 'model'
         source_manifest = surrogate_manifest if surrogate_meta is not None else manifest
         source_digest = surrogate_digest if surrogate_meta is not None else ''

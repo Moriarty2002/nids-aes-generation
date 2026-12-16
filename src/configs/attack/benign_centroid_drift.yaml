@@ -1,0 +1,12 @@
+# Atif & Ali (2026), Section 3.5, drift toward TRAIN benign centroid.
+# NIDS_ADAPTATION: packet-position/field centroid fitted only from authoritative
+# occupied/applicable first-sender TRAIN measurements, no fabricated support.
+name: benign_centroid_drift
+variant: masked_packet_centroid_v1
+budget_mode: native  # strength is interpolation proportion, NOT an Lp radius
+physical_finalizer: lattice  # canonical discrete PL/WIN/TTL; independent gate is final
+immutable_features: [DIR, FLG]
+params:
+  strength: 0.2
+  target_label: 0
+checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"
