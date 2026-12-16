@@ -347,6 +347,11 @@ def _load_run(label: str, directory: Path, root: Path, registry: dict,
     for seed in seeds:
         report = _read_json(directory / 'per_seed' / f'evaluate_seed_{seed}.json')
         p = report.get('protocol', {})
+        # Native PCAP runs can share the registered evaluation protocol while
+        # selecting a smaller non-benign cohort. Never compare their numbers
+        # as if they were measured on the entire registered TEST population.
+        if p.get('evaluation_population', 'full_registered_test') != 'full_registered_test':
+            raise ValueError(f'Run {label} seed {seed}: incomplete native cohort cannot enter full-TEST research comparison')
         if (int(report.get('seed', -1)) != seed
                 or p.get('experiment_id') != registry.get('experiment_id')
                 or p.get('source_revision_sha256') != registry.get('source_revision_sha256')

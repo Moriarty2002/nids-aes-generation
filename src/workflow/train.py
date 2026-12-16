@@ -496,15 +496,30 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # plugin trainer. Every generator still writes its own attack-seed artifact;
     # provenance reads the source's *actual* seed and immutable split IDs.
     store = ExperimentStore(cfg.get('experiment_dir'), dataset=cfg['dataset']['name'])
-    source_role = ('surrogate_model' if isinstance(cfg.get('surrogate_model'), Mapping)
-                   and cfg['surrogate_model'].get('enabled', True) else 'model')
-    if source_role != 'surrogate_model':
-        raise ConfigurationError('Offline generator must use an independently authorized surrogate; target fallback prohibited')
-    source_cfg = cfg.get(source_role)
-    if not isinstance(source_cfg, Mapping) or not source_cfg.get('checkpoint'):
-        raise ConfigurationError('Offline generator requires surrogate_model.checkpoint')
-    source_seed = role_seed(cfg, 'surrogate', seed)
-    source_path = store.model_path(source_cfg['name'], 'none', source_seed, role='surrogates')
+    native_tantra = (str(cfg['dataset']['name']).lower() == 'ciciomt2024'
+                     and attack_name == 'tantra')
+    has_surrogate = (isinstance(cfg.get('surrogate_model'), Mapping)
+                     and cfg['surrogate_model'].get('enabled', True))
+    if native_tantra:
+        if has_surrogate:
+            raise ConfigurationError('TANTRA model-independent fitting must not bind a surrogate')
+        source_role = 'model'
+        source_cfg = cfg.get('model')
+        if not isinstance(source_cfg, Mapping) or not source_cfg.get('checkpoint'):
+            raise ConfigurationError('TANTRA requires a registered model split source')
+        source_seed = role_seed(cfg, 'target', seed)
+        defense_mode = source_cfg.get('training', {}).get('defense_mode', 'none')
+        source_path = store.model_path(source_cfg['name'], defense_mode, source_seed)
+    else:
+        if not has_surrogate:
+            raise ConfigurationError(
+                'Offline transfer generator requires an independent registered surrogate')
+        source_role = 'surrogate_model'
+        source_cfg = cfg.get(source_role)
+        if not isinstance(source_cfg, Mapping) or not source_cfg.get('checkpoint'):
+            raise ConfigurationError('Offline generator requires surrogate_model.checkpoint')
+        source_seed = role_seed(cfg, 'surrogate', seed)
+        source_path = store.model_path(source_cfg['name'], 'none', source_seed, role='surrogates')
     store.validate_template(source_cfg['checkpoint'], source_path, source_seed, role=source_role)
     store.require('model', source_path, seed=source_seed)
     cfg[source_role] = {**dict(source_cfg), 'checkpoint': str(source_path)}

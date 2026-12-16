@@ -18,6 +18,13 @@ import numpy as np
 import torch
 
 from ciciomt_evidence.barrier import require_problem_space_review
+from ciciomt_evidence.registered_candidate import verify_registered_candidate
+from ciciomt_evidence.native_candidate import (
+    NativeCohortPreflight, verify_native_candidate,
+)
+from ciciomt_evidence import capture
+from ciciomt_evidence.raw_candidate import RawEditPolicy
+from data.ciciomt2024_source import SelectedFlow
 from data.ciciomt2024_source import RawSourceView, verified_applicability
 from ciciomt_evidence.pipeline import observe_result_batch, review_attempts
 from attacks._physical_linf_finalizer import prepare
@@ -43,7 +50,8 @@ from core.dual_representation import (
 from core.packet_schema import CICIOMT2024_FIELDS
 from core.normalization import FeatureNormalization
 from core.progress import ProgressCallback
-from core.provenance import frozen_model_state_sha256
+from core.provenance import _file_sha256, frozen_model_state_sha256
+from attacks.provenance import verify_generator_artifact_provenance
 from core.query_meter import ModelQueryCounts, ModelQueryMeter
 from defenses.base import BaseDetector
 from models.base import ModelWrapper
@@ -73,6 +81,458 @@ class EvaluationOutput:
     defended_predictions: np.ndarray | None = None
     normalized_perturbations: dict[str, np.ndarray] | None = None
     physical_noop_mask: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class RegisteredRawDiagnostic:
+    """Frozen-model observation only; native-method acceptance remains separate."""
+
+    registered_source_id: str
+    source_sha256: str
+    candidate_sha256: str
+    target_state_sha256: str
+    clean_normalized_sha256: str
+    candidate_normalized_sha256: str
+    clean_prediction: int
+    candidate_prediction: int
+    changed_raw: bool
+    changed_visible: bool
+    clean_inference_seconds: float
+    candidate_inference_seconds: float
+    target_clean_inference_records: int
+    target_candidate_inference_records: int
+    detector_clean_score: float | None = None
+    detector_candidate_score: float | None = None
+    qualification: str = 'MODEL_DIAGNOSTIC_ONLY_NO_METHOD_FEASIBILITY_OR_ASR'
+
+
+def score_registered_raw_diagnostic(
+    target_model: ModelWrapper,
+    gatekeeper: UniversalConstraintGatekeeper,
+    selected: SelectedFlow,
+    candidate_path: str | Path,
+    expected_sha256: str,
+    *,
+    scratch_dir: str | Path,
+    policy: RawEditPolicy,
+    detector: BaseDetector | None = None,
+) -> RegisteredRawDiagnostic:
+    """Score only independently reconstructed physical bytes, never attack vectors.
+
+    This is a bounded integration check using the same model wrappers, final
+    constraint gate and detector scoring helper as the ordinary evaluator.
+    Method-specific physical feasibility and whole-cohort Option A accounting
+    must be available before these predictions can enter attack metrics.
+    """
+    if not gatekeeper.strict:
+        raise ConfigurationError('EVIDENCE_HOLD: strict raw gatekeeper required')
+    # The scorer reopens the bytes and authenticates the bound source itself.
+    # A generator-created representation object is never a scoring input.
+    verified = verify_registered_candidate(
+        selected, candidate_path, expected_sha256,
+        scratch_dir=scratch_dir, policy=policy)
+    source_model, candidate_model = verified.model_pair()
+    source_physical, candidate_physical = verified.physical_pair()
+    gate = gatekeeper.validate(
+        candidate_model, CICIOMT2024_FIELDS,
+        authoritative_physical=candidate_physical,
+        original_physical=source_physical,
+        valid_mask=verified.candidate_occupied[None],
+        candidate_applicable=verified.candidate_applicable[None],
+        is_problem_space=True,
+    )
+    if gate.accepted.shape != (1,) or not bool(gate.accepted[0]):
+        raise ConfigurationError('EVIDENCE_HOLD: independent candidate canonical gate rejected')
+    if detector is not None and not callable(getattr(target_model, 'extract_features', None)):
+        raise TypeError('Configured detector requires a target feature extractor')
+
+    # Keep copies detached from the immutable, independently verified candidate.
+    clean_input = np.array(source_model, copy=True)
+    changed_input = np.array(candidate_model, copy=True)
+    clean_before = hashlib.sha256(clean_input.tobytes()).hexdigest()
+    changed_before = hashlib.sha256(changed_input.tobytes()).hexdigest()
+    with ModelQueryMeter(target_model) as clean_meter:
+        clean_pred, clean_seconds = _timed_predict(
+            target_model, clean_input, verified.clean_occupied[None])
+    with ModelQueryMeter(target_model) as changed_meter:
+        changed_pred, changed_seconds = _timed_predict(
+            target_model, changed_input, verified.candidate_occupied[None])
+    if clean_pred.shape != (1,) or changed_pred.shape != (1,) or (clean_pred < 0).any() or (changed_pred < 0).any():
+        raise ValueError('Target returned an invalid diagnostic prediction')
+    clean_score = changed_score = None
+    if detector is not None:
+        with ModelQueryMeter(target_model):
+            clean_score = float(_batched_detector_score(
+                detector, target_model, clean_input, 1, verified.clean_occupied[None])[0])
+            changed_score = float(_batched_detector_score(
+                detector, target_model, changed_input, 1, verified.candidate_occupied[None])[0])
+        if not np.isfinite((clean_score, changed_score)).all():
+            raise ValueError('Nonfinite detector diagnostic score')
+    if (hashlib.sha256(clean_input.tobytes()).hexdigest() != clean_before or
+            hashlib.sha256(changed_input.tobytes()).hexdigest() != changed_before):
+        raise RuntimeError('Target or detector altered a verified model input')
+    return RegisteredRawDiagnostic(
+        registered_source_id=verified.source_id,
+        source_sha256=verified.evidence.source_sha256,
+        candidate_sha256=verified.evidence.candidate_sha256,
+        target_state_sha256=frozen_model_state_sha256(target_model),
+        clean_normalized_sha256=clean_before,
+        candidate_normalized_sha256=changed_before,
+        clean_prediction=int(clean_pred[0]),
+        candidate_prediction=int(changed_pred[0]),
+        changed_raw=verified.evidence.changed_raw,
+        changed_visible=verified.evidence.changed_visible,
+        clean_inference_seconds=clean_seconds,
+        candidate_inference_seconds=changed_seconds,
+        target_clean_inference_records=clean_meter.counts.inference_records,
+        target_candidate_inference_records=changed_meter.counts.inference_records,
+        detector_clean_score=clean_score,
+        detector_candidate_score=changed_score,
+    )
+
+
+@dataclass(frozen=True)
+class NativeGeneratorQualification:
+    """Registered TRAIN and checkpoint evidence established before generation.
+
+    This is derived from the experiment registry and the exact TRAIN manifest,
+    never from the attack's returned feasibility or metadata. The evaluator
+    reopens the checkpoint before authorizing an effectiveness metric.
+    """
+
+    method: str
+    checkpoint: Path
+    checkpoint_sha256: str
+    expected_provenance: Mapping[str, Any]
+    authorized_train_ids: frozenset[str]
+
+
+def _check_native_generator_qualification(qualification: NativeGeneratorQualification | None,
+                                          method: str) -> None:
+    if not isinstance(qualification, NativeGeneratorQualification):
+        raise ValueError('NATIVE_OPERATIONAL_GENERATOR_PROVENANCE_HOLD')
+    if (qualification.method != method or not qualification.authorized_train_ids
+            or not qualification.checkpoint.is_file()
+            or _file_sha256(qualification.checkpoint) != qualification.checkpoint_sha256):
+        raise ValueError('NATIVE_REGISTERED_GENERATOR_IDENTITY_HOLD')
+    payload = torch.load(qualification.checkpoint, map_location='cpu', weights_only=True)
+    verify_generator_artifact_provenance(payload, qualification.expected_provenance)
+    ids = payload.get('training_sample_ids')
+    if (not isinstance(ids, list) or not ids or not all(type(v) is str for v in ids)
+            or len(ids) != len(set(ids))
+            or not set(ids).issubset(qualification.authorized_train_ids)):
+        raise ValueError('NATIVE_REGISTERED_TRAIN_MEMBERSHIP_HOLD')
+
+
+@dataclass(frozen=True)
+class NativeArtifact:
+    """One fixed source's native-generation observation, never its feasibility."""
+
+    source_id: str
+    status: str  # READY or NATIVE_FAILED; no post-hoc source replacement.
+    path: str | Path | None = None
+    sha256: str | None = None
+    generator_queries: int | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class NativeEvaluationResult:
+    """Ordinary evaluator outputs and the complete atomic source ledger."""
+
+    status: str
+    rows: tuple[dict, ...]
+    output: EvaluationOutput | None
+    reason: str | None = None
+
+    def to_dict(self) -> dict:
+        metrics = None
+        if self.output is not None:
+            # Undefined cohort metrics are JSON null, not an invented zero.
+            metrics = {key: (float(value) if np.isfinite(value) else None)
+                       for key, value in self.output.metrics.items()}
+        outcomes = {}
+        for row in self.rows:
+            outcome = row['outcome']
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        completed = self.output is not None
+        operational = self.status == 'COMPLETED'
+        # Eligibility requires a frozen clean prediction. On an atomic HOLD
+        # that prediction was not obtained; its denominator is unknown.
+        return dict(schema='ciciomt2024-native-evaluation-v1',
+                    policy='RUN_ATOMIC_FAIL_CLOSED', status=self.status,
+                    reason=self.reason, selected_count=len(self.rows),
+                    method_supported=sum(row['preflight'] == 'SUPPORTED' for row in self.rows),
+                    preflight_held=sum(row['preflight'] != 'SUPPORTED' for row in self.rows),
+                    attempted=sum(bool(row['attempted']) for row in self.rows),
+                    accepted=sum(bool(row['accepted']) for row in self.rows),
+                    scored=sum(bool(row['scored']) for row in self.rows),
+                    changed_raw_accepted=sum(bool(row['accepted']) and bool(row['changed_raw'])
+                                             for row in self.rows),
+                    model_visible_changed_accepted=sum(
+                        bool(row['accepted']) and bool(row['changed_visible'])
+                        for row in self.rows),
+                    changed_raw_but_model_no_op=sum(
+                        row['outcome'] == 'CHANGED_RAW_BUT_MODEL_NO_OP' for row in self.rows),
+                    raw_rejected=sum(row['outcome'] in ('RAW_REJECTED', 'CANONICAL_REJECTED')
+                                     for row in self.rows),
+                    raw_no_op=sum(row['outcome'] == 'RAW_NO_OP' for row in self.rows),
+                    native_failed=sum(row['outcome'] == 'NATIVE_FAILED' for row in self.rows),
+                    target_eligible=(sum(row['target_eligible'] is True for row in self.rows)
+                                     if completed else None),
+                    eligible_scored=(sum(row['target_eligible'] is True and row['scored']
+                                         for row in self.rows) if completed else None),
+                    target_evasions=(sum(row['target_evasion'] is True for row in self.rows)
+                                     if operational else None),
+                    outcome_counts=dict(sorted(outcomes.items())),
+                    metrics=metrics, rows=list(self.rows))
+
+
+def evaluate_registered_native_artifacts(
+    *, target_model: ModelWrapper, gatekeeper: UniversalConstraintGatekeeper,
+    preflight: NativeCohortPreflight, artifacts: Sequence[NativeArtifact],
+    scratch_dir: str | Path, detector: BaseDetector | None = None,
+    benign_label: int = 0, target_label: int | None = None,
+    class_labels: Sequence[int] | None = None,
+    class_names: Sequence[str] | None = None,
+    diagnostic_only: bool = True,
+    generator_qualification: NativeGeneratorQualification | None = None,
+) -> NativeEvaluationResult:
+    """Score only independently admitted PCAPs with the ordinary target/gate.
+
+    Method support is checked before generation by preflight_native_cohort.
+    Missing artifact observations invalidate the entire run. A completed
+    physical rejection remains an attempted source in the ASR denominator.
+    """
+    if not isinstance(preflight, NativeCohortPreflight) or not gatekeeper.strict:
+        raise ValueError('NATIVE_ATOMIC_PREFLIGHT_AND_STRICT_GATE_REQUIRED')
+    if not diagnostic_only:
+        # A hash or claimed success from the generator is insufficient. Verify
+        # the registered checkpoint and its TRAIN membership again at scoring.
+        _check_native_generator_qualification(generator_qualification,
+                                              preflight.method.policy.method)
+    n = len(preflight.sources)
+    rows = [dict(selection_index=i, source_id=sid, label=int(label),
+                 preflight='SUPPORTED' if reason is None else 'HOLD',
+                 reason=reason, attempted=False, accepted=False, scored=False,
+                 outcome='NOT_ATTEMPTED_ATOMIC_PREFLIGHT',
+                 candidate_sha256=None, source_sha256=None,
+                 changed_raw=False, changed_visible=False,
+                 clean_prediction=None, candidate_prediction=None,
+                 target_eligible=None, target_evasion=None)
+            for i, (sid, label, reason) in
+            enumerate(zip(preflight.source_ids, preflight.labels,
+                          preflight.reasons, strict=True))]
+    if not preflight.ready:
+        return NativeEvaluationResult('HOLD', tuple(rows), None, 'RUN_ATOMIC_PREFLIGHT_HOLD')
+    if (len(artifacts) != n or any(not isinstance(artifact, NativeArtifact)
+                                 or artifact.source_id != preflight.source_ids[i]
+                                 or artifact.status not in ('READY', 'NATIVE_FAILED',
+                                                            'NOT_ATTEMPTED_INCOMPLETE_RUN',
+                                                            'NOT_ATTEMPTED_GENERATOR_HOLD')
+                                 or (artifact.generator_queries is not None and
+                                     (type(artifact.generator_queries) is not int or
+                                      artifact.generator_queries < 0))
+                                 for i, artifact in enumerate(artifacts))):
+        return NativeEvaluationResult('HOLD', tuple(rows), None,
+                                      'NOT_ATTEMPTED_INCOMPLETE_RUN')
+    for artifact in artifacts:
+        if artifact.status == 'READY' and (
+            not isinstance(artifact.path, (str, Path)) or
+            not isinstance(artifact.sha256, str) or len(artifact.sha256) != 64 or
+            not Path(artifact.path).is_file()):
+            return NativeEvaluationResult('HOLD', tuple(rows), None,
+                                          'NOT_ATTEMPTED_INCOMPLETE_RUN')
+        if artifact.status != 'READY' and (artifact.path is not None
+                                           or artifact.sha256 is not None):
+            return NativeEvaluationResult('HOLD', tuple(rows), None,
+                                          'NOT_ATTEMPTED_INCOMPLETE_RUN')
+    if all(artifact.status == 'NOT_ATTEMPTED_GENERATOR_HOLD' for artifact in artifacts):
+        for row, artifact in zip(rows, artifacts, strict=True):
+            row['outcome'] = 'NOT_ATTEMPTED_GENERATOR_HOLD'
+            row['reason'] = artifact.reason
+        return NativeEvaluationResult('HOLD', tuple(rows), None,
+                                      'NATIVE_REGISTERED_GENERATOR_HOLD')
+    if any(artifact.status == 'NOT_ATTEMPTED_GENERATOR_HOLD' for artifact in artifacts):
+        raise ValueError('NATIVE_GENERATOR_HOLD_MIXED_WITH_ATTEMPTS')
+    # A crashed native producer cannot turn partially generated rows into a
+    # completed evaluation. Preserve attempted rows and explicitly identify
+    # unfinished ones; do not score or silently replace any source.
+    unfinished = [i for i, artifact in enumerate(artifacts)
+                  if artifact.status == 'NOT_ATTEMPTED_INCOMPLETE_RUN']
+    if unfinished:
+        first = unfinished[0]
+        if any(artifact.status != 'NOT_ATTEMPTED_INCOMPLETE_RUN'
+               for artifact in artifacts[first:]):
+            raise ValueError('NATIVE_ATOMIC_INCOMPLETE_SEQUENCE_INVALID')
+        for row, artifact in zip(rows, artifacts, strict=True):
+            row['attempted'] = artifact.status != 'NOT_ATTEMPTED_INCOMPLETE_RUN'
+            row['generator_queries'] = artifact.generator_queries
+            row['outcome'] = ('GENERATED_UNSCORED_ATOMIC_HOLD' if artifact.status == 'READY'
+                              else artifact.status)
+            row['reason'] = artifact.reason
+        return NativeEvaluationResult('HOLD', tuple(rows), None,
+                                      'NOT_ATTEMPTED_INCOMPLETE_RUN')
+    if detector is not None and not callable(getattr(target_model, 'extract_features', None)):
+        raise TypeError('Configured detector requires a target feature extractor')
+    verified = [None] * n
+    # Complete native verification comes before any target query. Attack-owned
+    # feature tensors and intrinsic feasibility are never admitted here.
+    for i, (selected, artifact) in enumerate(zip(preflight.sources, artifacts, strict=True)):
+        row = rows[i]
+        row['attempted'] = True
+        row['generator_queries'] = artifact.generator_queries
+        if artifact.status == 'NATIVE_FAILED':
+            row['outcome'] = 'NATIVE_FAILED'
+            row['reason'] = artifact.reason
+            continue
+        try:
+            qualified = verify_native_candidate(
+                selected, artifact.path, artifact.sha256,
+                scratch_dir=scratch_dir, method=preflight.method)
+        except (capture.Hold, ValueError) as error:
+            row['outcome'] = ('RAW_NO_OP' if 'NO_OP' in str(error)
+                              else 'RAW_REJECTED')
+            row['reason'] = str(error)
+            continue
+        registered = qualified.registered
+        row.update(source_sha256=registered.evidence.source_sha256,
+                   candidate_sha256=registered.evidence.candidate_sha256,
+                   changed_raw=registered.evidence.changed_raw,
+                   changed_visible=registered.evidence.changed_visible,
+                   source_to_candidate_count=len(registered.evidence.source_to_candidate),
+                   descendant_count=1, method_evidence=qualified.method_evidence)
+        clean_model, candidate_model = registered.model_pair()
+        clean_physical, candidate_physical = registered.physical_pair()
+        gate = gatekeeper.validate(
+            candidate_model, CICIOMT2024_FIELDS,
+            authoritative_physical=candidate_physical,
+            original_physical=clean_physical,
+            valid_mask=registered.candidate_occupied[None],
+            candidate_applicable=registered.candidate_applicable[None],
+            is_problem_space=True)
+        if not bool(np.asarray(gate.accepted)[0]):
+            row['outcome'] = 'CANONICAL_REJECTED'
+            row['reason'] = ','.join(v.rule for v in gate.violations)
+            continue
+        row['accepted'] = True
+        verified[i] = registered
+        row['outcome'] = ('CHANGED_RAW_BUT_MODEL_NO_OP'
+                          if not registered.evidence.changed_visible else 'ACCEPTED_PENDING_SCORE')
+
+    shapes = [(1, 120) if item.source.dataset().flatten else (1, 20, 6)
+              for item in preflight.sources]
+    original_inputs, source_masks = [], []
+    for selected, shape in zip(preflight.sources, shapes, strict=True):
+        original = selected.canonical_window()
+        original_inputs.append(np.array(original.normalized.reshape(shape), copy=True))
+        source_masks.append(np.array(original.occupied[None], copy=True))
+    if len(set(shapes)) != 1:
+        raise ValueError('NATIVE_MIXED_REGISTERED_TARGET_LAYOUTS')
+    clean_batch = np.concatenate(original_inputs, axis=0)
+    occupied = np.concatenate(source_masks, axis=0)
+    with ModelQueryMeter(target_model) as clean_meter:
+        baseline, _ = _batched_predict(target_model, clean_batch, min(32, n), occupied)
+    if baseline.shape != (n,) or np.any(baseline < 0):
+        raise ValueError('NATIVE_CLEAN_PREDICTIONS_INVALID')
+    predictions = np.full(n, -1, dtype=np.int64)
+    accepted = np.array([item is not None for item in verified], dtype=np.bool_)
+    for i in np.flatnonzero(accepted):
+        registered = verified[i]
+        assert registered is not None
+        candidate = np.array(registered.model_pair()[1], copy=True)
+        candidate_mask = registered.candidate_occupied[None]
+        with ModelQueryMeter(target_model):
+            result, _ = _timed_predict(target_model, candidate, candidate_mask)
+        if result.shape != (1,) or result[0] < 0:
+            raise ValueError('NATIVE_CANDIDATE_PREDICTION_INVALID')
+        predictions[i] = int(result[0])
+        rows[i]['scored'] = True
+        rows[i]['clean_prediction'] = int(baseline[i])
+        rows[i]['candidate_prediction'] = int(result[0])
+    for i in range(n):
+        rows[i]['clean_prediction'] = int(baseline[i])
+
+    truth = np.asarray(preflight.labels, dtype=np.int64)
+    desired = benign_label if target_label is None else target_label
+    eligible = (truth != desired) & (baseline == truth)
+    success = eligible & accepted & (predictions == desired)
+    for i, row in enumerate(rows):
+        row['target_eligible'] = bool(eligible[i])
+        row['target_evasion'] = bool(success[i]) if not diagnostic_only else None
+        if row['outcome'] == 'ACCEPTED_PENDING_SCORE' and row['scored']:
+            row['outcome'] = 'ACCEPTED_SCORED'
+    supported = int(np.count_nonzero(eligible))
+    accepted_eligible = int(np.count_nonzero(eligible & accepted))
+    for i in np.flatnonzero(success):
+        rows[i]['outcome'] = ('DIAGNOSTIC_TARGET_LABEL_REACHED'
+                              if diagnostic_only else 'TARGET_EVASION')
+    # The ordinary classifier metrics apply only to real target predictions.
+    # Rejected samples have no invented candidate prediction or perturbation norm.
+    scored = np.flatnonzero(accepted)
+    metrics = evaluate_predictions(
+        truth[scored], predictions[scored], labels=class_labels,
+        class_names=class_names, baseline_pred=baseline[scored],
+        benign_label=benign_label, target_label=target_label)
+    metrics.update(
+        asr=float(np.count_nonzero(success) / supported) if supported else float('nan'),
+        asr_conditional_on_feasibility=(float(np.count_nonzero(success) / accepted_eligible)
+                                        if accepted_eligible else float('nan')),
+        attack_eligible_sample_count=float(supported),
+        feasible_eligible_sample_count=float(accepted_eligible),
+        selected_sample_count=float(n),
+        attempted_sample_count=float(n),
+        accepted_sample_count=float(np.count_nonzero(accepted)),
+        scored_sample_count=float(np.count_nonzero(accepted)),
+        rejected_sample_count=float(n - np.count_nonzero(accepted)),
+        successful_sample_count=float(np.count_nonzero(success)),
+        raw_changed_accepted_count=float(sum(r['accepted'] and r['changed_raw'] for r in rows)),
+        model_visible_changed_accepted_count=float(
+            sum(r['accepted'] and r['changed_visible'] for r in rows)),
+        realizability_rate=float(np.count_nonzero(accepted) / n),
+    )
+    detector_clean = detector_candidate = None
+    if detector is not None:
+        detector_clean = _batched_detector_score(detector, target_model, clean_batch,
+                                                 min(32, n), occupied)
+        detector_candidate = np.full(n, np.nan, dtype=np.float64)
+        for i in scored:
+            registered = verified[i]
+            assert registered is not None
+            detector_candidate[i] = float(_batched_detector_score(
+                detector, target_model, registered.model_pair()[1], 1,
+                registered.candidate_occupied[None])[0])
+        metrics['detection_auroc'] = (detection_auroc(
+            detector_clean[scored], detector_candidate[scored])
+            if len(scored) else float('nan'))
+    if diagnostic_only:
+        # Deterministic and unregistered generator probes are measurement
+        # evidence, never attack-effectiveness results or ASR observations.
+        metrics['asr'] = float('nan')
+        metrics['asr_conditional_on_feasibility'] = float('nan')
+        metrics['successful_sample_count'] = float('nan')
+        for name in tuple(metrics):
+            if name.startswith('asr_'):
+                metrics[name] = float('nan')
+    output = EvaluationOutput(
+        metrics=metrics, baseline_predictions=baseline,
+        adversarial_predictions=predictions, accepted_mask=accepted,
+        scored_mask=accepted.copy(),
+        attack_result=AttackResult(
+            adversarial=None,
+            metadata=dict(method=preflight.method.policy.method,
+                          native_qualified=True,
+                          target_clean_records=clean_meter.counts.inference_records,
+                          generation_is_separate=True)),
+        detector_clean_scores=detector_clean,
+        detector_adversarial_scores=detector_candidate,
+        physical_noop_mask=np.asarray(
+            [not row['changed_visible'] if row['accepted'] else False for row in rows],
+            dtype=np.bool_),
+    )
+    return NativeEvaluationResult(
+        'DIAGNOSTIC_COMPLETED' if diagnostic_only else 'COMPLETED',
+        tuple(rows), output)
 
 
 @dataclass(frozen=True)
@@ -685,6 +1145,15 @@ class EvaluationEngine:
             json.dumps(ledger.to_dict(), sort_keys=True),
         )
 
+
+    @staticmethod
+    def run_registered_native(**kwargs) -> NativeEvaluationResult:
+        """Qualified raw-PCAP entry sharing the engine's target/gate/metrics.
+
+        The unrestricted generate-and-restore feature path remains closed to
+        native methods: unaligned packet sequences cannot use its Lp budgets.
+        """
+        return evaluate_registered_native_artifacts(**kwargs)
 
     @staticmethod
     def review_ciciomt_attempts(planned, results, independent_registry, *, registered_sources, scratch_dir=None):

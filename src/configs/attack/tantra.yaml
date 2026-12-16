@@ -1,6 +1,7 @@
 budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # Place at configs/attack/tantra.yaml (matching MIRAGE's attack group schema).
-# Paired preprocessing must re-extract float64 physical_features + valid_mask.
+# Timestamp-only output is realized as PCAP and independently re-extracted.
+# Its first 50 packets remain fixed, including the target first-20 window.
 name: tantra
 params:
   # Per-worker seed resolved by the same workflow convention as MIRAGE.

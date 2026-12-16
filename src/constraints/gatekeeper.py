@@ -80,6 +80,7 @@ class UniversalConstraintGatekeeper:
         original_physical: np.ndarray | torch.Tensor | None = None,
         valid_mask: np.ndarray | torch.Tensor | None = None,
         source_applicable: np.ndarray | None = None,
+        candidate_applicable: np.ndarray | None = None,
         method_ranges: Mapping[str, tuple[float, float]] | None = None,
         is_problem_space: bool = False,
         attack_budget: FinalAttackBudget | None = None,
@@ -142,43 +143,50 @@ class UniversalConstraintGatekeeper:
                     f"received {mask.dtype} {mask.shape}"
                 )
 
-        # Missing original-occurrence provenance must not become a generic
-        # TCP-range rejection of otherwise valid CICIoMT non-TCP traffic.
-        if (tuple(str(name).upper() for name in feature_names) == CICIOMT2024_FIELDS
-                and not is_problem_space and source_applicable is None):
-            raise ConfigurationError('EVIDENCE_HOLD: fixed CICIoMT requires source-attested applicability')
-        # Original applicability is only valid for fixed occurrence positions.
-        # The evaluator must obtain it from a bound SelectedFlow, not the attack.
+        canonical_schema = tuple(str(name).upper() for name in feature_names) == CICIOMT2024_FIELDS
+        # A changed packet sequence has its own decoder-attested applicability.
+        # Never apply original-position masks or field immutability to it.
+        if source_applicable is not None and candidate_applicable is not None:
+            raise ValueError('Specify source or candidate applicability, not both')
+        if candidate_applicable is not None and not is_problem_space:
+            raise ValueError('Candidate applicability is for raw problem-space evaluation only')
+        if source_applicable is not None and is_problem_space:
+            raise ValueError('Source applicability from original positions cannot validate changed PCAPs')
+        if canonical_schema and (source_applicable is None and candidate_applicable is None):
+            raise ConfigurationError('EVIDENCE_HOLD: fixed CICIoMT requires independently bound applicability')
         canonical_fixed = source_applicable is not None
-        if canonical_fixed:
-            if is_problem_space or tuple(str(name).upper() for name in feature_names) != CICIOMT2024_FIELDS:
-                raise ValueError("Source applicability requires fixed six-field CICIoMT coordinates")
-            if mask is None or clean is None or t != 20:
-                raise ValueError("Source applicability requires original physical64 and (N,20) occupancy")
-            applicability = self._to_numpy(source_applicable)
+        canonical_raw = candidate_applicable is not None
+        if canonical_fixed or canonical_raw:
+            if not canonical_schema or mask is None or clean is None or t != 20:
+                raise ValueError('Canonical applicability requires original physical64 and (N,20) occupancy')
+            applicability = self._to_numpy(
+                candidate_applicable if canonical_raw else source_applicable)
             if applicability.dtype != np.bool_ or applicability.shape != (b, 20, 6):
-                raise ValueError("Source applicability must be exact Boolean (N,20,6)")
+                raise ValueError('Canonical applicability must be exact Boolean (N,20,6)')
             originals = clean.reshape(b, 20, 6)
             candidates = physical.reshape(b, 20, 6)
-            for i in range(b):
-                # A detached mask is not provenance. Missing or contradictory
-                # applicability is an evidence HOLD; independently malformed
-                # measurement/padding is canonical invalidity, not an attack.
-                try:
-                    validate_clean_window(originals[i], mask[i], applicability[i])
-                except ValueError as exc:
-                    reason = str(exc)
-                    category = ('EVIDENCE_HOLD' if reason in {
-                        'CONTRADICTORY_PROTOCOL_APPLICABILITY',
-                        'PADDED_APPLICABILITY', 'BOOLEAN_APPLICABILITY_REQUIRED'
-                    } else 'CANONICAL_INVALID')
-                    raise ValueError(f'{category}: source row {i}: {reason}') from exc
+            if canonical_fixed:
+                for i in range(b):
+                    # Original-position applicability is source evidence only.
+                    try:
+                        validate_clean_window(originals[i], mask[i], applicability[i])
+                    except ValueError as exc:
+                        reason = str(exc)
+                        category = ('EVIDENCE_HOLD' if reason in {
+                            'CONTRADICTORY_PROTOCOL_APPLICABILITY',
+                            'PADDED_APPLICABILITY', 'BOOLEAN_APPLICABILITY_REQUIRED'
+                        } else 'CANONICAL_INVALID')
+                        raise ValueError(f'{category}: source row {i}: {reason}') from exc
 
         # RuleSet is packet-oriented. Flat sequences are reshaped as a view.
         rule_features = physical.reshape(b, t, f)
         rule_original = None if clean is None else clean.reshape(b, t, f)
         if canonical_fixed and self._default_rules:
             rules = (DirectionalImmutabilityRule(),)
+        elif canonical_raw and self._default_rules:
+            # Exact decoded packet semantics replace feature-space search boxes.
+            # Byte and protocol restrictions were checked before this gate.
+            rules = ()
         elif is_problem_space:
             rules = tuple(rule for rule in self.rules.rules
                           if not isinstance(rule, DirectionalImmutabilityRule))
@@ -188,16 +196,17 @@ class UniversalConstraintGatekeeper:
         accepted, violations = rule_set.evaluate(
             rule_features, feature_names, valid_mask=mask, original=rule_original
         )
-        if canonical_fixed:
-            nonapplicable_changed = np.any(
-                (candidates.view(np.uint64) != originals.view(np.uint64)) & ~applicability,
-                axis=(1, 2),
-            )
-            wrong = np.flatnonzero(nonapplicable_changed)
-            if len(wrong):
-                accepted[wrong] = False
-                violations.append(RuleViolation("inapplicable_field_changed", wrong,
-                    "Original nonapplicable coordinates must remain bit-identical"))
+        if canonical_fixed or canonical_raw:
+            if canonical_fixed:
+                nonapplicable_changed = np.any(
+                    (candidates.view(np.uint64) != originals.view(np.uint64)) & ~applicability,
+                    axis=(1, 2),
+                )
+                wrong = np.flatnonzero(nonapplicable_changed)
+                if len(wrong):
+                    accepted[wrong] = False
+                    violations.append(RuleViolation("inapplicable_field_changed", wrong,
+                        "Original nonapplicable coordinates must remain bit-identical"))
             for i in range(b):
                 try:
                     validate_clean_window(candidates[i], mask[i], applicability[i])
@@ -311,7 +320,8 @@ class UniversalConstraintGatekeeper:
                 "strict": self.strict,
                 "is_problem_space": bool(is_problem_space),
                 "dual_encoding_verified": True,
-                "canonical_applicability_checked": canonical_fixed,
+                "canonical_applicability_checked": canonical_fixed or canonical_raw,
+                "raw_candidate_applicability": canonical_raw,
             },
         )
 

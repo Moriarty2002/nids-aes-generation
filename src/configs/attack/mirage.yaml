@@ -1,6 +1,7 @@
 budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 # Hydra attack group: place under conf/attack/mirage.yaml
-# Raw-PCAP preprocessing is deferred; this path change does not certify it.
+# Registered raw-PCAP evaluation is conditional on the strict TCP ACK/PSH
+# profile and independently verified learned checkpoint provenance.
 name: mirage
 params:
   # Keep {seed} for the workflow's per-seed checkpoint resolver.

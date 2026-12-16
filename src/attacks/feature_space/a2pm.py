@@ -27,6 +27,7 @@ from attacks.provenance import (
 )
 from core.registry import DATASETS, register_attack
 from core.seed_roles import role_seed
+from runtime.factory import _instantiate_dataset
 
 _FORMAT_VERSION = 5
 
@@ -238,7 +239,10 @@ class A2PMAttack(FeatureSpaceAttack):
         options=dict(dataset_cfg.get('params',{}))
         if 'flatten' in inspect.signature(constructor).parameters:
             options['flatten']=len(shape)==1
-        dataset=constructor(**options)
+        dataset = _instantiate_dataset(
+            {**config, "dataset": {**dataset_cfg, "params": options}},
+            worker_seed=seed,
+        )
         raw,labels=dataset.raw_arrays()
         physical=np.asarray(raw)
         labels=np.asarray(labels,dtype=np.int64)

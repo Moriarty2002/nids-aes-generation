@@ -2,7 +2,7 @@
 
 Original: WOOT25 Fig3/Algorithms1-2 noise-only positive feature replacement GAN.
 Local: BCE means, Adam settings/LeakyReLU slope, two src2dst aggregates and
-standardized discriminator inputs; no auxiliary proxy CE/minimality objective.
+TRAIN-fitted MinMax discriminator inputs; no auxiliary proxy CE/minimality objective.
 Replacement-to-action rounding/caps are a separate fail-closed NIDS adaptation.
 NIDS adaptation: bounded offline IPv4/UDP PCAP backend with independent
 packet checksum/length checks and authorized training-only surrogate fitting.
@@ -48,7 +48,7 @@ from core.seed_roles import role_seed
 
 
 _NAMES = ("src2dst_bytes", "src2dst_max_ps")
-_FORMAT_VERSION = 3
+_FORMAT_VERSION = 4
 _MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 _MAX_PACKETS_PER_FLOW = 100_000
 
@@ -259,7 +259,13 @@ def _packet(template: _Datagram, size: int, identification: int) -> bytes:
     )
     ip_sum = _checksum(ipv4)
     ipv4 = ipv4[:10] + struct.pack("!H", ip_sum) + ipv4[12:]
-    return template.l2_header + ipv4 + udp + content
+    frame = template.l2_header + ipv4 + udp + content
+    # Ethernet pads short datagrams to 60 captured bytes (FCS excluded).
+    # Padding is outside the IPv4 length and never changes the GAN's IP-byte
+    # objective; the canonical PCAP decoder still observes those frame bytes.
+    if len(template.l2_header) == 14:
+        frame += b'\x00' * max(0, 60 - len(frame))
+    return frame
 
 
 def _plan_sizes(
@@ -389,7 +395,7 @@ def _validate_mutation(
 
 
 class _Generator(nn.Module):
-    """Fig3: Gaussian noise -> 64/128/256 BN/LeakyReLU -> positive replacements."""
+    """Fig3: Gaussian noise -> 64/128/256 BN/LeakyReLU -> positive MinMax replacements."""
 
     def __init__(self, latent_dim: int, targets: int) -> None:
         super().__init__()
@@ -420,11 +426,6 @@ class _Discriminator(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         return self.layers(x).reshape(-1)
-
-
-def _normalized(x: Tensor, mean: Tensor, std: Tensor) -> Tensor:
-    """GAN-only normalization; never used for physical PCAP feature encoding."""
-    return (x - mean) / std
 
 
 def _create_candidate(x: Tensor, replacements: Tensor, indices: tuple[int, ...]) -> Tensor:
@@ -474,9 +475,10 @@ def _discriminator_step(discriminator: nn.Module, optimizer: torch.optim.Optimiz
 
 def _generator_step(generator: nn.Module, discriminator: nn.Module,
                     optimizer: torch.optim.Optimizer, malicious: Tensor, noise: Tensor,
-                    indices: tuple[int, ...], mean: Tensor, std: Tensor,
+                    indices: tuple[int, ...],
                     feature_names: Sequence[str] = _NAMES) -> float:
-    # Freeze both parameters and buffers, but retain gradients into crafted inputs.
+    # The paper operates in MinMax feature units. The generator produces
+    # absolute replacement coordinates in those units, not an increment.
     flags = [p.requires_grad for p in discriminator.parameters()]
     training = discriminator.training
     discriminator.zero_grad(set_to_none=True)
@@ -484,7 +486,7 @@ def _generator_step(generator: nn.Module, discriminator: nn.Module,
     generator.train()
     try:
         crafted = _post_modify(_create_candidate(malicious, generator(noise), indices), feature_names)
-        values = discriminator(_normalized(crafted, mean, std))
+        values = discriminator(crafted)
         loss = F.binary_cross_entropy_with_logits(values, torch.zeros_like(values))
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -513,7 +515,13 @@ def _fit_gan(physical: np.ndarray, labels: np.ndarray, *, latent_dim: int,
              indices: tuple[int, ...], epochs: int, batch_size: int,
              learning_rate: float, seed: int, device: torch.device,
              feature_names: Sequence[str] = _NAMES) -> tuple[_Generator, np.ndarray, np.ndarray, float, float]:
-    """One D then G update per minibatch; no source/target classifier gradients."""
+    """Fit paper-style replacements in TRAIN-fitted MinMax feature units.
+
+    This is an explicit input-unit correction, NOT a new delta generator:
+    G(z) still replaces selected absolute feature coordinates. Physical
+    absolute values are recovered with the saved affine inverse only after
+    generation. No per-source clipping, shifting, or feasibility repair.
+    """
     physical = np.asarray(physical)
     labels = np.asarray(labels)
     if (physical.dtype != np.float64 or physical.ndim != 2 or len(physical) != len(labels)
@@ -526,10 +534,12 @@ def _fit_gan(physical: np.ndarray, labels: np.ndarray, *, latent_dim: int,
         raise ValueError("DeepRed requires benign and >=2 malicious TRAIN examples")
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    mean_np, std_np = physical.mean(0), np.maximum(physical.std(0), 1.)
-    data = torch.as_tensor(physical, dtype=torch.float32, device=device)
-    mean = torch.as_tensor(mean_np, dtype=torch.float32, device=device)
-    std = torch.as_tensor(std_np, dtype=torch.float32, device=device)
+    minimum = physical.min(axis=0)
+    span = np.maximum(physical.max(axis=0) - minimum, 1.)
+    scaled = (physical - minimum) / span
+    if not np.isfinite(scaled).all() or np.any(scaled < 0) or np.any(scaled > 1):
+        raise ValueError("Invalid TRAIN-derived MinMax feature units")
+    data = torch.as_tensor(scaled, dtype=torch.float32, device=device)
     generator = _Generator(latent_dim, len(indices)).to(device)
     discriminator = _Discriminator(physical.shape[1]).to(device)
     go = torch.optim.Adam(generator.parameters(), lr=learning_rate)
@@ -537,7 +547,6 @@ def _fit_gan(physical: np.ndarray, labels: np.ndarray, *, latent_dim: int,
     final_d = final_g = 0.
     for _ in range(epochs):
         shuffled = rng.permutation(bad_ids)
-        # Merge a singleton tail so every TRAIN malicious row receives an update.
         chunks = np.array_split(shuffled, max(1, len(shuffled)//batch_size))
         for selection in chunks:
             bad = data[torch.as_tensor(selection, device=device)]
@@ -546,12 +555,11 @@ def _fit_gan(physical: np.ndarray, labels: np.ndarray, *, latent_dim: int,
             with torch.no_grad():
                 crafted = _post_modify(_create_candidate(
                     bad, generator(torch.randn(len(bad), latent_dim, device=device)), indices), feature_names)
-            final_d = _discriminator_step(discriminator, do, _normalized(good, mean, std),
-                                         _normalized(bad, mean, std), _normalized(crafted, mean, std))
+            final_d = _discriminator_step(discriminator, do, good, bad, crafted)
             final_g = _generator_step(generator, discriminator, go, bad,
                                      torch.randn(len(bad), latent_dim, device=device),
-                                     indices, mean, std, feature_names)
-    return generator.eval(), mean_np, std_np, final_g, final_d
+                                     indices, feature_names)
+    return generator.eval(), minimum, span, final_g, final_d
 
 
 @register_attack("deepred")
@@ -625,8 +633,8 @@ class DeepRed(ProblemSpaceAttack):
                                    else "cpu" if device == "auto" else device)
         self.config = config
         self._generator: _Generator | None = None
-        self._mean: Tensor | None = None
-        self._std: Tensor | None = None
+        self._feature_min: Tensor | None = None
+        self._feature_span: Tensor | None = None
         self._loaded_seed: int | None = None
 
     @classmethod
@@ -650,13 +658,20 @@ class DeepRed(ProblemSpaceAttack):
             raise TypeError("config.attack must be a mapping")
         # Worker seed/device are authoritative; Hydra may also carry these
         # names as optional fields, so remove them before explicit binding.
-        settings = cls(**{key: value for key, value in attack_options.items()
-                          if key not in {"name", "seed", "device", "config"}},
-                       seed=int(seed), device=gpu, config=config)
+        parameters = dict(attack_options.get('params') or {})
+        for key, value in attack_options.items():
+            if key in {"name", "seed", "device", "config", "params",
+                       "budget_mode", "physical_finalizer", "training"}:
+                continue
+            if key in parameters and parameters[key] != value:
+                raise ValueError(f'DEEPRED_TRAIN_PARAMETER_CONFLICT:{key}')
+            parameters[key] = value
+        settings = cls(**parameters, seed=int(seed), device=gpu, config=config)
         if settings.training_npz is not None:
             raise ValueError('Unregistered training_npz/oracle_labels cannot prove training-only membership; '
                              'use the registered raw-PCAP dataset and independent surrogate')
-        if settings.attacker_ip is None:
+        registered_first_sender = str(config['dataset']['name']) == 'ciciomt2024'
+        if not registered_first_sender and settings.attacker_ip is None:
             raise ValueError('DeepRed fitting requires an explicitly declared attacker IPv4 address')
         source_cfg = dict(config.get('surrogate_model') or {})
         if not source_cfg or not source_cfg.get('enabled', True):
@@ -670,18 +685,47 @@ class DeepRed(ProblemSpaceAttack):
         all_labels = np.asarray(all_labels, dtype=np.int64)
         indices = authorized_attack_training_indices(
             dataset, all_labels, config, seed, role='surrogate_model')
+        training = dict(attack_options.get('training') or {})
+        if 'max_train_flows' in training:
+            # A bounded registered TRAIN subset limits engineering smokes.
+            # The GAN and surrogate-label objective remain unchanged; TEST is
+            # never sampled and the subset is fixed before surrogate queries.
+            cap = training['max_train_flows']
+            if type(cap) is not int or not 4 <= cap <= 1024:
+                raise ValueError('DEEPRED_TRAIN_SOURCE_CAP_MUST_BE_4_TO_1024')
+            if len(indices) > cap:
+                rng = np.random.default_rng(int(seed))
+                indices = np.sort(rng.choice(indices, size=cap, replace=False))
         raw_traffic = getattr(dataset, 'raw_traffic', None)
         if raw_traffic is None or len(raw_traffic) != len(all_labels):
             raise ValueError('DeepRed needs registered, aligned training PCAP sources')
-        attacker = ip_address(settings.attacker_ip).packed
+        attacker = None if settings.attacker_ip is None else ip_address(settings.attacker_ip).packed
         physical_rows = []
+        supported_indices = []
         for row in indices:
-            capture = raw_traffic[int(row)]
-            capture = _read_pcap(capture) if isinstance(capture, (str, os.PathLike)) else capture
-            if not isinstance(capture, PcapFlow):
-                raise ValueError('Raw traffic must be a verified classic-PCAP source')
-            aggregates, _, _ = _measure(capture, attacker)
+            flow = raw_traffic[int(row)]
+            if registered_first_sender:
+                # CICIoMT assigns the controlled direction per source, not
+                # by reusing one attacker IP across unrelated conversations.
+                first = next(flow._decoded())
+                if first.proto != 17 or not first.sport:
+                    continue
+                endpoint = (first.src, int(first.sport))
+                try:
+                    native = flow.clean_input('deepred', endpoint=endpoint).native
+                    aggregates, _, _ = _measure(native, ip_address(endpoint[0]).packed)
+                except (ValueError, RuntimeError):
+                    continue
+            else:
+                native = _read_pcap(flow) if isinstance(flow, (str, os.PathLike)) else flow
+                if not isinstance(native, PcapFlow):
+                    raise ValueError('Raw traffic must be a verified classic-PCAP source')
+                aggregates, _, _ = _measure(native, attacker)
+            supported_indices.append(int(row))
             physical_rows.append(aggregates)
+        if not supported_indices:
+            raise ValueError('DEEPRED_NO_SUPPORTED_REGISTERED_TRAIN_UDP_SOURCES')
+        indices = np.asarray(supported_indices, dtype=np.int64)
         physical = np.stack(physical_rows).astype(np.float64, copy=False)
         labels = all_labels[indices]
         source_seed = role_seed(config, 'surrogate', seed)
@@ -701,10 +745,17 @@ class DeepRed(ProblemSpaceAttack):
             raise TypeError("DeepRed requires authoritative physical float64")
         model_input = encode_normalized32(raw[indices], tuple(dataset.feature_names), norm.mean, norm.std)
         valid = np.asarray(dataset.valid_mask)[indices]
+        # Bound surrogate inference; large TRAIN partitions must not create
+        # one unbounded computational graph or a single giant GPU allocation.
+        oracle_chunks = []
         with ModelQueryMeter(source_wrapper) as query_meter:
-            oracle = np.asarray(source_wrapper.predict(model_input, valid_mask=valid)
-                                if isinstance(source_wrapper, PyTorchModelWrapper)
-                                else source_wrapper.predict(model_input), dtype=np.int64).reshape(-1)
+            for start in range(0, len(indices), 64):
+                stop = min(start + 64, len(indices))
+                prediction = (source_wrapper.predict(model_input[start:stop], valid_mask=valid[start:stop])
+                              if isinstance(source_wrapper, PyTorchModelWrapper)
+                              else source_wrapper.predict(model_input[start:stop]))
+                oracle_chunks.append(np.asarray(prediction, dtype=np.int64).reshape(-1))
+        oracle = np.concatenate(oracle_chunks)
         oracle_records = int(query_meter.counts.inference_records)
         if oracle_records != len(indices) or query_meter.counts.gradient_forward_records:
             raise RuntimeError("DeepRed surrogate cost mismatch")
@@ -719,7 +770,7 @@ class DeepRed(ProblemSpaceAttack):
             raise ValueError("DeepRed surrogate class schema mismatch")
         y = (oracle != 0).astype(np.int64)
         population = _gan_population_mask(labels, oracle)
-        generator, mean_np, std_np, final_g, final_d = _fit_gan(
+        generator, min_np, span_np, final_g, final_d = _fit_gan(
             physical[population], y[population], latent_dim=settings.latent_dim,
             indices=tuple(_NAMES.index(name) for name in settings.attack_features),
             epochs=settings.gan_epochs, batch_size=settings.batch_size,
@@ -741,9 +792,9 @@ class DeepRed(ProblemSpaceAttack):
             "latent_dim": settings.latent_dim,
             "max_delta_bytes": settings.max_delta_bytes,
             "max_delta_max_ps": settings.max_delta_max_ps,
-            "mean": mean_np.tolist(),
-            "std": std_np.tolist(),
-            "proposal_semantics": "noise_only_positive_replacement_v3",
+            "feature_min": min_np.tolist(),
+            "feature_span": span_np.tolist(),
+            "proposal_semantics": "noise_only_positive_minmax_absolute_replacement_v4",
             "training_sample_ids": [str(dataset.sample_ids[i]) for i in indices],
             "gan_training_sample_ids": [str(dataset.sample_ids[i]) for i in indices[population]],
             "surrogate_inference_costs": [1] * len(indices),
@@ -779,7 +830,9 @@ class DeepRed(ProblemSpaceAttack):
         """Load a verified, seed-local checkpoint, not a live model object."""
         # The evaluation worker pins the first registered attack-seed checkpoint;
         # per-batch RNG offsets must not silently switch learned generators.
-        if self._generator is not None and self._loaded_seed is not None:
+        if self._generator is not None:
+            if self._loaded_seed != seed:
+                raise ValueError('DeepRed checkpoint seed changed within one run')
             return
         path = Path(self.checkpoint.format(seed=seed))
         if not path.is_file():
@@ -788,7 +841,7 @@ class DeepRed(ProblemSpaceAttack):
         verify_generator_artifact_provenance(checkpoint, getattr(self,'expected_provenance',None))
         if (checkpoint.get("format_version") != _FORMAT_VERSION
                 or checkpoint.get("attack") != "deepred"
-                or checkpoint.get("proposal_semantics") != "noise_only_positive_replacement_v3"
+                or checkpoint.get("proposal_semantics") != "noise_only_positive_minmax_absolute_replacement_v4"
                 or checkpoint.get("seed") != seed
                 or tuple(checkpoint.get("feature_names", ())) != _NAMES
                 or tuple(checkpoint.get("attack_features", ())) != self.attack_features
@@ -805,20 +858,20 @@ class DeepRed(ProblemSpaceAttack):
         generator = _Generator(self.latent_dim, len(self.attack_features)).to(self.device)
         generator.load_state_dict(checkpoint["generator"], strict=True)
         generator.eval()
-        self._mean = torch.tensor(checkpoint["mean"], device=self.device, dtype=torch.float32)
-        self._std = torch.tensor(checkpoint["std"], device=self.device, dtype=torch.float32)
-        if (self._mean.shape != (2,) or self._std.shape != (2,)
-                or not torch.isfinite(self._mean).all() or not torch.isfinite(self._std).all()
-                or torch.any(self._std <= 0)):
-            raise ValueError("Checkpoint contains invalid training statistics")
+        self._feature_min = torch.tensor(checkpoint["feature_min"], device=self.device, dtype=torch.float64)
+        self._feature_span = torch.tensor(checkpoint["feature_span"], device=self.device, dtype=torch.float64)
+        if (self._feature_min.shape != (len(_NAMES),) or self._feature_span.shape != (len(_NAMES),)
+                or not torch.isfinite(self._feature_min).all() or not torch.isfinite(self._feature_span).all()
+                or torch.any(self._feature_min < 0) or torch.any(self._feature_span <= 0)):
+            raise ValueError("Checkpoint contains invalid TRAIN MinMax feature units")
         self._generator = generator
         self._loaded_seed = seed
 
     def _delta(self, features: np.ndarray, seed: int) -> np.ndarray:
-        """Round positive replacement targets, then prove bounded monotone actions."""
+        """Invert TRAIN MinMax absolute replacements, then require legal actions."""
         # Checkpoint seed and noise seed are distinct: evaluation batches may
         # offset their RNG seed without changing the trained model identity.
-        assert self._generator is not None and self._mean is not None and self._std is not None
+        assert self._generator is not None and self._feature_min is not None and self._feature_span is not None
         truth = np.asarray(features)
         if (truth.dtype != np.float64 or truth.shape != (2,) or not np.isfinite(truth).all()
                 or np.any(truth < 0) or np.any(truth != np.floor(truth))):
@@ -826,7 +879,11 @@ class DeepRed(ProblemSpaceAttack):
         random = torch.Generator(device="cpu").manual_seed(int(seed))
         noise = torch.randn(1, self.latent_dim, generator=random).to(self.device)
         with torch.inference_mode():
-            replacement = self._generator(noise).cpu().numpy()[0].astype(np.float64)
+            scaled_replacement = self._generator(noise).cpu().numpy()[0].astype(np.float64)
+        selected_indices = [_NAMES.index(name) for name in self.attack_features]
+        minimum = self._feature_min.cpu().numpy()[selected_indices]
+        span = self._feature_span.cpu().numpy()[selected_indices]
+        replacement = minimum + scaled_replacement * span
         if replacement.shape != (len(self.attack_features),) or not np.isfinite(replacement).all() or np.any(replacement <= 0):
             raise ValueError("GAN returned invalid positive replacement")
         deltas = np.zeros(2, dtype=np.float64)
@@ -870,7 +927,9 @@ class DeepRed(ProblemSpaceAttack):
         except ValueError as exc:
             raise ValueError("attacker_ip must be a valid IPv4 address") from exc
         # Checkpoint/setup errors are fatal, never silently treated as successes.
-        self._load(effective_seed)
+        # A batch-local noise seed must not select a different fitted generator.
+        # The registered attack seed remains the checkpoint identity.
+        self._load(int(kwargs.get('checkpoint_seed', effective_seed)))
         for index, (flow, label) in enumerate(zip(traffic, labels, strict=True)):
             note: dict[str, Any] = {"index": index, "feasible": False}
             if int(label) == 0:

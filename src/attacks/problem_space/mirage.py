@@ -845,7 +845,19 @@ class MirageProblemSpaceAttack(ProblemSpaceAttack):
         stats: list[np.ndarray] = []
         for idx in indices:
             flow = raw_flows[int(idx)]
-            if isinstance(flow, (deepred.PcapFlow, str, os.PathLike)):
+            if hasattr(flow, 'clean_input'):
+                # Preserve Mirage's first payload-sender/ACK-block grammar;
+                # unsupported registered TCP flows are not adapted into it.
+                first = next(flow._decoded())
+                if first.proto != 6 or not first.sport:
+                    continue
+                try:
+                    capture = flow.clean_input('mirage',
+                                               endpoint=(first.src, int(first.sport))).native
+                    flow, _, _ = _pcap_tcp_packets(capture)
+                except (ValueError, RuntimeError):
+                    continue
+            elif isinstance(flow, (deepred.PcapFlow, str, os.PathLike)):
                 capture = flow if isinstance(flow, deepred.PcapFlow) else deepred._read_pcap(flow)
                 flow, _, _ = _pcap_tcp_packets(capture)
             if _parse_blocks(flow, defaults.min_payload, defaults.max_payload) is None:

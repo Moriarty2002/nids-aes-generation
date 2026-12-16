@@ -461,9 +461,7 @@ class NIDSGANAttack(FeatureSpaceAttack):
         cfg["model"] = dict(surrogate_cfg)
         factory._inject_dynamic_dataset_shape(cfg)
         dataset_cfg = dict(cfg["dataset"])
-        dataset = DATASETS.get(str(dataset_cfg["name"]))(
-            **dict(dataset_cfg.get("params", {}))
-        )
+        dataset = factory._instantiate_dataset(cfg, seed)
         feature_names = tuple(str(name) for name in dataset.feature_names)
         store = ExperimentStore(cfg.get("experiment_dir"), dataset=dataset_cfg["name"])
         source_seed = role_seed(cfg, "surrogate", seed)

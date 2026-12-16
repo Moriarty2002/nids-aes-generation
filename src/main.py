@@ -32,7 +32,7 @@ from orchestrator.runner import run_seed_jobs
 from runtime.checkpoints import _save_json
 from runtime.experiment import ExperimentStore, create_experiment_dir
 from workflow.budget import apply_budget
-from ciciomt_evidence.barrier import require_action_release
+from ciciomt_evidence.barrier import require_action_release, is_registered_native_evaluation
 from workflow.preflight import preflight_action
 
 
@@ -98,9 +98,12 @@ def _write_summary(output_dir: Path, seed_rows: list[dict[str, Any]], baseline_r
 
 
 def _action(cfg: DictConfig) -> None:
-    require_action_release(cfg.dataset.get("name"), str(cfg.action),
-                           (cfg.dataset.get("params") or {}).get("fields") or (),
-                           attack_name=(cfg.get("attack") or {}).get("name"))
+    # Only the registered native PCAP worker may bypass the historical raw gate.
+    # Its physical and generator admission remains independent and fail-closed.
+    if not is_registered_native_evaluation(cfg, str(cfg.action)):
+        require_action_release(cfg.dataset.get("name"), str(cfg.action),
+                               (cfg.dataset.get("params") or {}).get("fields") or (),
+                               attack_name=(cfg.get("attack") or {}).get("name"))
     discover_all()
     apply_budget(cfg)
     action = str(cfg.action)

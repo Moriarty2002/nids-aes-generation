@@ -173,3 +173,26 @@ def test_native_zero_eligible_rate_is_json_null_not_zero(tmp_path):
     assert result['per_seed'][0]['fgsm']['conditional_asr'] is None
     assert result['paired_deltas'][0]['fgsm_minus_pgd'] is None
     json.dumps(result, allow_nan=False)
+
+
+def test_native_report_refuses_explicit_bounded_native_population(tmp_path):
+    root, runs = _fixture(tmp_path, n_seeds=1)
+    selected = runs['pgd'] / 'per_seed' / 'evaluate_seed_1.json'
+    report = json.loads(selected.read_text())
+    report['protocol']['evaluation_population'] = 'selected_registered_test_nonbenign'
+    report['protocol']['evaluation_status'] = 'native_registered_operational_bounded'
+    selected.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='incomplete native cohort'):
+        summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1,))
+
+
+def test_paired_report_refuses_explicit_bounded_native_population(tmp_path):
+    from scripts.paired_compare import compare_run_dirs
+
+    _, runs = _fixture(tmp_path, n_seeds=1)
+    selected = runs['pgd'] / 'per_seed' / 'evaluate_seed_1.json'
+    report = json.loads(selected.read_text())
+    report['protocol']['evaluation_population'] = 'selected_registered_test_nonbenign'
+    selected.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='incomplete native cohort'):
+        compare_run_dirs(runs['pgd'], runs['fgsm'], replicates=10)

@@ -303,10 +303,11 @@ def test_wp3_auto_all_produces_attack_and_training_defense(tmp_path):
 def test_wp4_cli_discover_json_csv_markdown(tmp_path):
     import os
     import subprocess
+    import sys
     root, _ = _fixture(tmp_path)
     script = Path(__file__).resolve().parents[1] / 'scripts' / 'native_recipe_report.py'
     output = tmp_path / 'external_reports' / 'comparison.json'
-    proc = subprocess.run(['python', str(script), '--experiment-dir', str(root),
+    proc = subprocess.run([sys.executable, str(script), '--experiment-dir', str(root),
                            '--discover', '--mode', 'all', '--reference', 'pgd',
                            '--seeds', '1', '2', '--out', str(output)],
                           env={**os.environ, 'PYTHONPATH': str(script.parents[1])},

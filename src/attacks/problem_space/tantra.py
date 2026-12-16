@@ -28,6 +28,9 @@ from torch.nn import functional as F
 
 from attacks.base import ProblemSpaceAttack
 from attacks.result import AttackResult
+from attacks.provenance import (authorized_attack_training_indices,
+                                trained_generator_provenance,
+                                verify_generator_artifact_provenance)
 from core.registry import DATASETS, register_attack
 
 _FORMAT_VERSION = 1
@@ -313,6 +316,13 @@ class TantraProblemSpaceAttack(ProblemSpaceAttack):
         if not path.is_file():
             raise FileNotFoundError(f"TANTRA checkpoint missing: {path}; run train_attack first")
         data = torch.load(path, map_location="cpu", weights_only=True)
+        # Legacy checkpoints do not prove registered TRAIN membership. The
+        # runtime must attach the expected source contract before inference.
+        verify_generator_artifact_provenance(data, getattr(self, 'expected_provenance', None))
+        ids = data.get('training_sample_ids')
+        if (data.get('seed') != int(seed) or not isinstance(ids, list)
+                or not ids or len(ids) != len(set(ids))):
+            raise ValueError('TANTRA_REGISTERED_TRAIN_PROVENANCE_REQUIRED')
         if (data.get("attack_name") != self.attack_name
                 or data.get("format_version") != _FORMAT_VERSION
                 or data.get("raw_adapter") != "mapping-v1"):
@@ -428,19 +438,13 @@ class TantraProblemSpaceAttack(ProblemSpaceAttack):
         if raw_flows is None or len(raw_flows) != len(labels):
             raise ValueError("TANTRA training requires aligned dataset.raw_traffic and labels")
 
-        benign = np.flatnonzero(labels == 0)
-        indices = getattr(dataset, "train_indices", None)
-        if indices is not None:
-            train_indices = np.asarray(indices, dtype=np.int64)
-            if (train_indices.ndim != 1 or np.any(train_indices < 0)
-                    or np.any(train_indices >= len(labels))):
-                raise ValueError("Invalid dataset.train_indices")
-            benign = np.intersect1d(benign, train_indices, assume_unique=False)
-        else:
-            # Match MIRAGE: hold out ~20% of benign flows unless an explicit
-            # training split is provided. Never train using validation labels.
-            rng.shuffle(benign)
-            benign = benign[:max(1, int(math.floor(0.8 * len(benign))))]
+        # TRAIN membership comes from the registered classifier manifest.
+        # Neither an ad hoc benign 80/20 split nor TEST/VAL flow selection
+        # can become an authorized TANTRA training population.
+        train_indices = authorized_attack_training_indices(
+            dataset, labels, config, seed, role='model')
+        benign = np.intersect1d(np.flatnonzero(labels == 0), train_indices,
+                                assume_unique=False)
         if len(benign) > cap_flows:
             benign = rng.choice(benign, size=cap_flows, replace=False)
         if len(benign) == 0:
@@ -450,8 +454,17 @@ class TantraProblemSpaceAttack(ProblemSpaceAttack):
         Y_bank = np.empty((cap_windows, 1), dtype=np.float32)
         seen = 0
         accepted_flows = 0
+        accepted_ids = []
         for index in benign:
-            parsed = _read_flow(raw_flows[int(index)], instance.max_payload)
+            flow = raw_flows[int(index)]
+            if hasattr(flow, 'clean_input'):
+                # The registered source owns the packet identities and the
+                # canonical first sender; the model never supplies a mapping.
+                first = next(flow._decoded())
+                if first.proto != 6 or not first.sport:
+                    continue
+                flow = flow.clean_input('tantra', endpoint=(first.src, first.sport)).native
+            parsed = _read_flow(flow, instance.max_payload)
             if parsed is None:
                 continue
             times, sizes = parsed
@@ -469,6 +482,7 @@ class TantraProblemSpaceAttack(ProblemSpaceAttack):
             if not len(windows):
                 continue
             accepted_flows += 1
+            accepted_ids.append(str(dataset.sample_ids[int(index)]))
             for x_win, y_iat in zip(windows, targets):
                 seen += 1
                 if seen <= cap_windows:
@@ -513,6 +527,11 @@ class TantraProblemSpaceAttack(ProblemSpaceAttack):
         payload: dict[str, Any] = {
             "attack_name": "tantra", "format_version": _FORMAT_VERSION,
             "raw_adapter": "mapping-v1", "seed": int(seed),
+            "artifact_provenance": trained_generator_provenance(
+                dataset, labels, config, seed, source_role='model',
+                input_shape=tuple(dataset.tensor_shape[1:]),
+                feature_names=tuple(dataset.feature_names)),
+            "training_sample_ids": accepted_ids,
             "window_size": instance.window_size,
             "hidden_size": instance.hidden_size,
             "max_payload": instance.max_payload,

@@ -30,7 +30,8 @@ max_delta_max_ps: 256
 mtu: 1500
 max_added_packets: 4
 
-# Canonical seed-specific artifact; raw-PCAP preprocessing remains uncertified.
+# Canonical seed-specific artifact; registered native evaluation still requires
+# independent source, checkpoint, and changed-PCAP admission.
 # PCAP output_dir remains a separate execution-local working area.
 checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"
 output_dir: "${output_dir}/deepred_pcaps"

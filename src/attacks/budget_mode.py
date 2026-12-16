@@ -34,8 +34,11 @@ TREATMENTS = {
     'amd_gan': (None, 'not_per_flow_evasion', 'not_applicable'),
     'trades': ('linf', 'defense_primitive_not_applicable', 'not_applicable'),
     'transformer_gan': (None, 'placeholder_not_certified', 'blocked'),
-    **{name: (None, 'unsupported_problem_space_pending_authorization', 'blocked')
-       for name in ('deepred', 'mirage', 'tantra', 'problem_space_dummy')},
+    # These methods are released only through the registered PCAP workflow.
+    # This status does not authorize an unqualified learned checkpoint.
+    **{name: (None, 'registered_native_pcap_conditional', 'conditional')
+       for name in ('deepred', 'mirage', 'tantra')},
+    'problem_space_dummy': (None, 'diagnostic_only_not_a_native_attack', 'blocked'),
 }
 _REUSABLE_GENERATORS = frozenset({'nids_gan', 'tdtce', 'a2pm'})
 FINALIZER_VERSION = 'hard_linf_budget_aware_v1'
