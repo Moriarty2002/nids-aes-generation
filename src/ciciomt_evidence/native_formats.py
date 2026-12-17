@@ -28,6 +28,25 @@ def checksum_valid(b):
     while v>>16:v=(v&65535)+(v>>16)
     return v==65535
 
+def ethernet_ipv4_trailing_bytes(frame: bytes, *, ihl5: bool = False) -> int:
+    """Count captured bytes outside an Ethernet IPv4 datagram.
+
+    Original PCAP frames can include an Ethernet trailer. It is not IP data,
+    but remains part of the immutable captured frame and canonical PL.
+    Method-specific protocol requirements are checked by the native adapter.
+    """
+    require(isinstance(frame, bytes) and len(frame) >= 34
+            and frame[12:14] == b'\x08\x00', 'ETHERNET_IPV4_CAPTURE_REQUIRED')
+    first = frame[14]
+    ihl = (first & 15) * 4
+    total = struct.unpack_from('!H', frame, 16)[0]
+    require(first >> 4 == 4 and 20 <= ihl <= 60
+            and (not ihl5 or ihl == 20)
+            and ihl <= total <= len(frame) - 14,
+            'ETHERNET_IPV4_CAPTURE_LENGTH')
+    return len(frame) - 14 - total
+
+
 def tcp_projection(c,ledger,slots,endpoint=None,strict_pcap=False):
     # slots independently derived from full canonical target membership.
     require(slots and slots==[i for i in ledger['order'] if i in set(slots)],'SLOT_ORDER')

@@ -1,32 +1,25 @@
-budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
+# Laudanna et al. NIDS Model2, declared packet-level surrogate-distilled variant.
+# The paper's 2-unit generator output and MSE target do not specify a 20x6
+# packet reconstruction. This variant keeps Transformer G/D and 2 attention
+# heads, using global context and a per-packet output head. D imitates the
+# independent TRAIN surrogate (MalGAN/IDSGAN); G minimizes benign-target MSE
+# plus masked reconstruction MSE. Not paper-exact Model2 parity.
+budget_mode: native
 name: transformer_gan
-variant: "transformer_d${.model_dim}_h${.num_heads}_l${.num_layers}_z${.noise_dim}_ff${.feedforward_dim}"
-
-# Widths are independent of the dataset feature count and sequence length.
-# model_dim must be divisible by num_heads.
+variant: "transformer_distilled_v2_d${.model_dim}_h${.num_heads}_l${.num_layers}_z${.noise_dim}_ff${.feedforward_dim}"
 model_dim: 128
 num_heads: 2
 num_layers: 2
-# NIDS Model2 Table 6: reported 32-unit Transformer feed-forward block.
 feedforward_dim: 32
 noise_dim: 32
-
-# Paper §4.6 describes G MSE without enough accessible target detail for
-# a faithful loss replacement; BCE fool-D + masked MSE is a declared adaptation.
-# Defaults below are local CICIoMT2024 choices, not original optimal values.
 loss_config:
-  adv_loss: "bce"               # Options: 'bce'
-  reconstruction_loss: "mse"    # Options: 'mse', 'none'
-  reconstruction_weight: 0.1    # Weight for masked reconstruction
-  label_smoothing: 0.1          # Discriminator real-label smoothing
-categorical_schema: {}
-
+  detector_loss: bce
+  generator_loss: mse
+  reconstruction_weight: 0.1
+max_train_flows: 4096
 epochs: 30
 batch_size: 64
 learning_rate: 0.0001
-
-
-# Experiment checkpoint path is stable across train_attack/evaluate_attack runs.
 checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"
 physical_finalizer: lattice
 clip_ranges: ${dataset.clip_ranges}

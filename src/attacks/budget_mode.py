@@ -34,7 +34,7 @@ TREATMENTS = {
     'benign_centroid_drift': (None, 'native_centroid_interpolation', 'natively_no_hard_norm'),
     'amd_gan': (None, 'not_per_flow_evasion', 'not_applicable'),
     'trades': ('linf', 'defense_primitive_not_applicable', 'not_applicable'),
-    'transformer_gan': (None, 'placeholder_not_certified', 'blocked'),
+    'transformer_gan': (None, 'native_surrogate_distilled_packet_transformer', 'natively_no_hard_norm'),
     # These methods are released only through the registered PCAP workflow.
     # This status does not authorize an unqualified learned checkpoint.
     **{name: (None, 'registered_native_pcap_conditional', 'conditional')

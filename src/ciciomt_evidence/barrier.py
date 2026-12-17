@@ -5,7 +5,7 @@ from core.packet_schema import CICIOMT2024_FIELDS
 
 _DEFERRED_ACTIONS = frozenset({'evaluate_distribution_stress'})
 _DEFERRED_ATTACKS = frozenset({
-    'amd_gan', 'transformer_gan',
+    'amd_gan',
     'deepred', 'mirage', 'tantra', 'problem_space_dummy',
 })
 

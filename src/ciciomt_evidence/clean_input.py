@@ -3,6 +3,7 @@
 A flow slice preserves occurrence provenance but is not complete context or an
 attack authorization. Nothing here edits a record or calls a generator.
 """
+from collections import Counter
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 import json
@@ -12,7 +13,9 @@ from attacks.problem_space.deepred import CaptureRecord, PcapFlow, _measure
 from attacks.problem_space.mirage import _pcap_tcp_packets, _parse_blocks
 from attacks.problem_space.tantra import _read_flow
 from . import capture, byte_auditor
-from .native_formats import mapping_snapshot, tcp_projection, ack_blocks
+from .native_formats import (
+    ack_blocks, ethernet_ipv4_trailing_bytes, mapping_snapshot, tcp_projection,
+)
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,7 @@ def prepare_clean_representation(clean: CleanCapture, method: str, endpoint) -> 
     capture.require(roundtrip == cap, 'NATIVE_PCAP_ROUNDTRIP')
     slots = list(range(len(cap.records)))
     mapping = None
+    original_ipv4_trailers = None
     if method == 'deepred':
         first = ledger['entries'][0]['decoded']
         capture.require((first['src'], first['sport']) == endpoint and
@@ -106,9 +110,16 @@ def prepare_clean_representation(clean: CleanCapture, method: str, endpoint) -> 
                         'DEEPRED_CLEAN_ENDPOINT_OR_PROTOCOL')
         # The existing parse-only native reader checks geometry and the single tuple.
         _, _, datagrams = _measure(native_pcap, address.packed)
-        capture.require(all(d.ip_length == len(r.frame) - 14 and
-                            r.frame[12:15] == b'\x08\x00\x45'
-                            for d, r in zip(datagrams, cap.records)), 'DEEPRED_CLEAN_GEOMETRY')
+        # Captured Ethernet trailers are not part of IPv4 total length.
+        # Preserve them exactly; the native parser measures IP bytes while the
+        # frozen canonical PL includes the full captured Ethernet payload.
+        trailers = [ethernet_ipv4_trailing_bytes(r.frame, ihl5=True)
+                    for r in cap.records]
+        capture.require(all(d.ip_length == len(r.frame) - 14 - extra
+                            for d, r, extra in zip(datagrams, cap.records, trailers)),
+                        'DEEPRED_CLEAN_GEOMETRY')
+        original_ipv4_trailers = {str(size): count for size, count in
+                                  sorted(Counter(trailers).items())}
         native = native_pcap
     else:
         strict_pcap = method == 'mirage'
@@ -123,7 +134,13 @@ def prepare_clean_representation(clean: CleanCapture, method: str, endpoint) -> 
         values = [capture.pin({k: v for k, v in e.items() if k != 'identity'}) for e in mapping['entries']]
         capture.require(len(set(values)) == len(values), 'AMBIGUOUS_MAPPING_OCCURRENCE')
         if method == 'mirage':
-            capture.require(_parse_blocks(rows, 1, 1460) == [tuple(b) for b in ack_blocks(mapping['entries'])],
+            # Native Mirage infers its sender from the first payload packet;
+            # that sender must match the benchmark's chronological first sender.
+            capture.require(native_rows[0]['direction'] == rows[0]['direction'] == 0,
+                            'MIRAGE_FIRST_PAYLOAD_SENDER_MISMATCH')
+            blocks = _parse_blocks(rows, 1, 1460)
+            capture.require(blocks == [tuple(b) for b in ack_blocks(mapping['entries'])]
+                            and any(len(block) >= 2 for block in (blocks or ())),
                             'MIRAGE_CLEAN_ACK_BLOCKS')
             native = native_pcap
         else:
@@ -132,6 +149,7 @@ def prepare_clean_representation(clean: CleanCapture, method: str, endpoint) -> 
             native = rows
     return CleanRepresentation(method, native, dict(
         selected_capture_sha256=cap.artifact, occurrence_count=len(clean.occurrences),
+        original_ipv4_trailer_histogram=original_ipv4_trailers,
         original_occurrences=clean.occurrences, native_mapping_sha256=None if mapping is None else mapping['artifact'],
         mapping_slot_identities=None if mapping is None else [e['identity'] for e in mapping['entries']],
         endpoint_convention=endpoint, role_verified=False, label_verified=False,

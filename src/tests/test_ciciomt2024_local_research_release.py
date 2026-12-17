@@ -26,7 +26,7 @@ def test_lee_action_is_released_without_releasing_distribution_stress():
     require_action_release('ciciomt2024', 'calibrate_detector', CICIOMT2024_FIELDS)
 
 
-@pytest.mark.parametrize('attack', ['amd_gan', 'transformer_gan', 'deepred', 'mirage', 'tantra'])
+@pytest.mark.parametrize('attack', ['amd_gan', 'deepred', 'mirage', 'tantra'])
 def test_deferred_attack_families_stay_out_of_scope(attack):
     with pytest.raises(ConfigurationError, match='DEFERRED'):
         require_action_release('ciciomt2024', 'evaluate_attack', CICIOMT2024_FIELDS, attack_name=attack)

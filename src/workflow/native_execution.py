@@ -453,10 +453,19 @@ def evaluate_registered_native_seed(*, config: Mapping, seed: int, gpu: str = 'c
     output = Path(cfg['output_dir']).expanduser().resolve()
     data_root = Path(cfg['dataset']['params']['collection_root']).expanduser().resolve()
     store = ExperimentStore(cfg.get('experiment_dir'), dataset='ciciomt2024')
-    if output.is_relative_to(data_root) or output.is_relative_to(store.root):
+    # Normal registered execution output is created by the orchestrator.
+    # Its fresh configuration/log shell is allowed, but never checkpoint or
+    # dataset storage, or a previous run with native results already present.
+    registered_execution = output.is_relative_to(store.root / 'executions')
+    if (output.is_relative_to(data_root)
+            or (output.is_relative_to(store.root) and not registered_execution)):
         raise ValueError('NATIVE_OUTPUT_OVERLAPS_REGISTERED_STORAGE')
     if output.exists():
-        raise ValueError('NATIVE_OUTPUT_EXISTS_NO_OVERWRITE')
+        shell_files = {'config.yaml', 'resolved_config.json', 'environment.json', 'logs'}
+        if (not registered_execution or not output.is_dir()
+                or any(child.name not in shell_files or child.is_symlink()
+                       for child in output.iterdir())):
+            raise ValueError('NATIVE_OUTPUT_EXISTS_NO_OVERWRITE')
     checkpoint = Path(str(cfg['model']['checkpoint']).format(seed=role_seed(cfg, 'target', seed))).resolve()
     meta = _load_checkpoint_metadata(checkpoint)
     split_seed = int(meta['seed_roles']['split'])
@@ -488,7 +497,8 @@ def evaluate_registered_native_seed(*, config: Mapping, seed: int, gpu: str = 'c
                                                 else (len(indices), 20, 6)),
             dataset.valid_mask[indices], [dataset.sample_ids[i] for i in registered_rows]))
         spec = native_method_spec(cfg['attack']['name'], native_attack_parameters(cfg['attack']))
-        output.mkdir(parents=True, exist_ok=False)
+        if not output.exists():
+            output.mkdir(parents=True, exist_ok=False)
         scratch = output / 'native_scratch'
         scratch.mkdir()
         plan = preflight_native_cohort(sources, spec, scratch_dir=scratch)

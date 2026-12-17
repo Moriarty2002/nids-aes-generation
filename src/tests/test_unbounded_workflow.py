@@ -147,7 +147,7 @@ def test_validation_before_dataset_or_model_entry(monkeypatch):
     def forbidden(*args,**kwargs):raise AssertionError('dataset/model accessed')
     monkeypatch.setattr(workflow,'_instantiate_dataset',forbidden)
     monkeypatch.setattr(workflow,'_build_model',forbidden)
-    for name in ('trades','deepred','mirage','tantra','problem_space_dummy','amd_gan','transformer_gan'):
+    for name in ('trades','deepred','mirage','tantra','problem_space_dummy','amd_gan'):
         with pytest.raises(ValueError,match='unbounded'):
             evaluate_attack_seed(config={'attack':dict(name=name,budget_mode='unbounded')},seed=1,gpu='cpu')
 

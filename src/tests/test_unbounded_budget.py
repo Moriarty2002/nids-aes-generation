@@ -131,7 +131,7 @@ def test_unbounded_fgsm_zero_step_is_still_noop():
     assert np.asarray(out.authoritative_physical).tobytes() == clean.tobytes()
 
 
-@pytest.mark.parametrize('method', ['trades', 'amd_gan', 'transformer_gan', 'deepred', 'mirage', 'tantra', 'problem_space_dummy'])
+@pytest.mark.parametrize('method', ['trades', 'amd_gan', 'deepred', 'mirage', 'tantra', 'problem_space_dummy'])
 def test_unsupported_role_fails_in_factory(method):
     from core.registry import discover_all
     from runtime.factory import _instantiate_attack
