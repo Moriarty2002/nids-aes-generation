@@ -25,7 +25,7 @@ from core.provenance import (
     manifest_hash,
     source_revision_sha256,
     split_indices,
-    validate_research_split_manifest,
+    validate_split_options,
 )
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
@@ -150,13 +150,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         raise ConfigurationError("Target checkpoint lacks matching transformation identity; retrain")
     # A checkpoint-defined manifest is authoritative. Detect a configuration
     # that *claims* another split fraction instead of silently ignoring it.
-    split_config = dict(cfg.get('data_split') or {})
-    for fraction_name in ('test_fraction', 'validation_fraction'):
-        if (fraction_name in split_config
-                and float(split_config[fraction_name]) != float(manifest['split_policy'][fraction_name])):
-            raise ConfigurationError(
-                f'Evaluation {fraction_name} disagrees with frozen target split manifest'
-            )
+    validate_split_options(manifest, cfg.get('data_split'))
     budget_profile = str(cfg.get('budget', {}).get('name', 'smoke'))
     if budget_profile not in {'smoke', 'research'}:
         raise ConfigurationError('Evaluation budget must be research or smoke')
@@ -164,7 +158,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if budget_profile == 'research':
         if max_samples is not None:
             raise ConfigurationError('Research evaluation must use the full held-out test partition: max_samples=null')
-        validate_research_split_manifest(manifest, y_np, dataset)
         if target_meta.get('training_budget_profile') != 'research':
             raise ConfigurationError('Research evaluation requires a research-trained target checkpoint; retrain')
     sample_indices = split_indices(manifest, dataset, "test")

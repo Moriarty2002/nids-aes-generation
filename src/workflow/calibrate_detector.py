@@ -31,7 +31,7 @@ from core.dual_representation import encode_normalized32, _restore_target_physic
 from core.exceptions import ConfigurationError
 from core.provenance import (
     _digest_strings, _file_sha256, frozen_model_state_sha256,
-    load_split_manifest, manifest_hash, split_indices, validate_research_split_manifest,
+    load_split_manifest, manifest_hash, split_indices, validate_split_manifest,
     validate_registered_split_protocol,
 )
 from core.query_meter import ModelQueryMeter
@@ -283,8 +283,6 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if manifest_hash(manifest) != saved_target['split_manifest_sha256']:
         raise ConfigurationError('Detector split hash differs from target checkpoint')
     validate_registered_split_protocol(manifest, cfg, seed)
-    if manifest['split_policy']['policy'] == 'research':
-        validate_research_split_manifest(manifest, labels, dataset)
     surrogate_cfg = dict(cfg.get('surrogate_model') or {})
     if not surrogate_cfg or not surrogate_cfg.get('enabled', True):
         raise ConfigurationError('Lee calibration needs independently registered surrogate')
@@ -306,6 +304,7 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             or store._canonical_split(source_manifest) != store._canonical_split(manifest)):
         raise ConfigurationError('Surrogate and target memberships/schema must share this registered split')
     validate_registered_split_protocol(source_manifest, cfg, seed)
+    validate_split_manifest(source_manifest, labels, dataset)
     if getattr(dataset, 'registration', None) is not None:
         for metadata, split in ((saved_target, manifest), (saved_source, source_manifest)):
             layout = 'flat' if split['identity']['transformation']['flatten'] else 'sequence'

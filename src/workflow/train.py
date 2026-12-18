@@ -19,7 +19,7 @@ from attacks.budget_mode import validate_configuration
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
 from core.progress import ProgressCallback
-from core.provenance import create_split_manifest, validate_research_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
+from core.provenance import create_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
 from defenses.empirical_at import (
@@ -121,13 +121,8 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     budget_profile = str(cfg.get('budget', {}).get('name', 'smoke'))
     if budget_profile not in {'research', 'smoke'}:
         raise ConfigurationError('Training budget must be research or smoke')
-    split_options = dict(cfg.get('data_split') or {})
-    if split_options.get('policy', budget_profile) != budget_profile:
-        raise ConfigurationError('data_split.policy must agree with budget.name')
-    split_options['policy'] = budget_profile
-    manifest = create_split_manifest(dataset, y_np, split_seed, split_options)
-    if budget_profile == 'research':
-        validate_research_split_manifest(manifest, y_np, dataset)
+    # Split membership is strict and independent of the execution budget.
+    manifest = create_split_manifest(dataset, y_np, split_seed, cfg.get('data_split'))
     store.validate_partition(manifest)
     train_idx = split_indices(manifest, dataset, "train")
     val_idx = split_indices(manifest, dataset, "validation")

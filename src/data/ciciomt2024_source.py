@@ -23,7 +23,7 @@ from ciciomt_evidence.source_view import CanonicalWindow
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
 from core.provenance import (create_split_manifest, load_split_manifest, manifest_hash,
-                             split_indices, validate_research_split_manifest)
+                             split_indices, validate_split_manifest)
 from .base import NormalizationStats
 from .pcap_collection import (Collection, Record, checked_path, header_parser,
                               pinned, read_json, require, sha)
@@ -132,8 +132,8 @@ class RegisteredData:
         load_split_manifest(pinned(checked_path(self.root, f'qualification/splits/{layout}/seed-1/split_manifest.json'),
                                    reference['manifest_file_sha256']), dataset, labels, 1,
                             expected_hash=reference['manifest_hash'])
-        manifest = create_split_manifest(dataset, labels, self.seed, {'policy': 'research'})
-        validate_research_split_manifest(manifest, labels, dataset)
+        manifest = create_split_manifest(dataset, labels, self.seed)
+        validate_split_manifest(manifest, labels, dataset)
         train = split_indices(manifest, dataset, 'train')
         raw, _ = dataset.raw_arrays()
         stats = dataset._compute_normalization(raw[train], valid_mask=dataset.valid_mask[train])
@@ -207,7 +207,7 @@ class RegisteredData:
         path = self._split_file(layout, 'split_manifest.json', 'manifest_file_sha256')
         manifest = load_split_manifest(path, dataset, labels, self.seed,
                                        expected_hash=current_pins['manifest_hash'])
-        validate_research_split_manifest(manifest, labels, dataset)
+        validate_split_manifest(manifest, labels, dataset)
         other = read_json(self._split_file(counterpart, 'split_manifest.json', 'manifest_file_sha256'))
         other_pins = self.pins['splits'][counterpart][str(self.seed)]
         expected_identity = dict(manifest['identity'])

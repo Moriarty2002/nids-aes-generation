@@ -51,9 +51,9 @@ evaluation:
 
 # Validation fraction is applied to the non-test portion of the corpus.
 # Dataset adapters may expose group_ids to enforce capture/session separation.
-# Research automatically requires actual stratified splits (or verified groups),
-# complete class support in train/validation/test, and no random fallback.
-# Smoke permits documented fallbacks but never training without required classes.
+# Every compute budget uses the same strict stratified/grouped membership,
+# complete class support in TRAIN/VAL/TEST and no random fallback.
+# data_split.policy is removed; budget.name controls computation only.
 data_split:
   test_fraction: 0.2
   validation_fraction: 0.2

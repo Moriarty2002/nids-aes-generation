@@ -91,14 +91,13 @@ def dataset_identity(dataset: Any, labels: np.ndarray) -> dict[str, Any]:
     }
 
 
-# An immutable split manifest records what the splitter *actually did*.
-# A research split may not silently fall back to unstratified rows.
+# All execution budgets consume the same strict, immutable split.
+# The fixed provenance schema stays byte-identical for currently qualified artifacts.
 SPLIT_POLICY_VERSION = 'audited_class_coverage_v1'
 
 
 def _split_rows(rows: np.ndarray, labels: np.ndarray, fraction: float, seed: int,
-                groups: np.ndarray | None, *, research: bool = False
-                ) -> tuple[np.ndarray, np.ndarray, str]:
+                groups: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, str]:
     if not 0 < fraction < 1:
         raise ConfigurationError('Split fraction must be strictly between 0 and 1')
     if groups is not None:
@@ -113,27 +112,18 @@ def _split_rows(rows: np.ndarray, labels: np.ndarray, fraction: float, seed: int
                                 stratify=labels[rows])
         return np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64), 'stratified'
     except ValueError as exc:
-        if research:
-            raise ConfigurationError(
-                'Research stratification is impossible with the supplied class '
-                f'counts/split fractions: {exc}. Choose a declared viable split '
-                'policy; unstratified fallback is forbidden.'
-            ) from exc
-        # Permitted ONLY for smoke/diagnostic work, and explicitly recorded.
-        try:
-            a, b = train_test_split(rows, test_size=fraction, random_state=seed)
-        except ValueError as fallback_exc:
-            raise ConfigurationError(f'Smoke split is impossible: {fallback_exc}') from fallback_exc
-        return np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64), 'random_fallback'
+        raise ConfigurationError(
+            f'Split stratification is impossible with the supplied labels/fractions: {exc}; '
+            'unstratified fallback is forbidden'
+        ) from exc
 
 
 def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
                           config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Create the deterministic train/validation/test membership for a seed.
 
-    Research splits require stratification or declared nonoverlapping capture
-    groups; their identities bind all training/evaluation artifacts and must not
-    be reconstructed independently by individual attack workflows.
+    Strict class-complete splits use stratification or verified capture groups.
+    Membership binds all downstream artifacts and is never independently remade.
     """
     values = np.asarray(labels)
     if values.ndim != 1 or values.dtype.kind not in 'iu':
@@ -142,10 +132,8 @@ def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
     if len(values) < 10:
         raise ConfigurationError('At least 10 records required for 3-way benchmark split')
     options = dict(config or {})
-    policy = str(options.get('policy', 'smoke'))
-    if policy not in {'research', 'smoke'}:
-        raise ConfigurationError('data_split.policy must be research or smoke')
-    research = policy == 'research'
+    if 'policy' in options:
+        raise ConfigurationError('data_split.policy was removed; execution budget does not select a split')
     test_fraction = float(options.get('test_fraction', .2))
     validation_fraction = float(options.get('validation_fraction', .2))
     groups_raw = getattr(dataset, 'group_ids', None)
@@ -153,48 +141,44 @@ def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
     if groups is not None and groups.shape != (len(values),):
         raise ConfigurationError('group_ids must have shape (N,)')
     if getattr(dataset, 'require_explicit_normalization', False):
-        if not research or groups is None or (test_fraction, validation_fraction) != (.2, .2):
-            raise ConfigurationError('Provenance dataset requires research group splitting with 0.2/0.2 fractions')
+        if groups is None or (test_fraction, validation_fraction) != (.2, .2):
+            raise ConfigurationError('Provenance dataset requires approved group splitting with 0.2/0.2 fractions')
     registered = getattr(dataset, 'registered_split', None)
     if registered is not None:
         registered = dataset.committed_split_manifest()
-        if (registered['seed'] != seed or not research or
+        if (registered['seed'] != seed or
                 (test_fraction, validation_fraction) != (.2, .2)):
             raise ConfigurationError('Requested split differs from committed curated membership')
-        validate_research_split_manifest(registered, values, dataset)
+        validate_split_manifest(registered, values, dataset)
         return json.loads(json.dumps(registered))
     rows = np.arange(len(values), dtype=np.int64)
     train_validation, test, test_algorithm = _split_rows(
-        rows, values, test_fraction, seed, groups, research=research,
+        rows, values, test_fraction, seed, groups,
     )
     train, validation, validation_algorithm = _split_rows(
-        train_validation, values, validation_fraction, seed + 1, groups, research=research,
+        train_validation, values, validation_fraction, seed + 1, groups,
     )
     if not len(train) or not len(validation) or not len(test):
         raise ConfigurationError('Split produced an empty training, validation, or test partition')
     required_classes = set(np.unique(values).tolist())
     declared_classes = getattr(dataset, 'classes', None)
-    if research and declared_classes is not None:
+    if declared_classes is not None:
         declared_ids = set(range(len(declared_classes)))
         if required_classes != declared_ids:
-            raise ConfigurationError(
-                'Research source labels do not cover the complete declared class schema'
-            )
+            raise ConfigurationError('Source labels do not cover the complete declared class schema')
     class_coverage = {
         part: sorted(int(v) for v in np.unique(values[index]))
         for part, index in (('train', train), ('validation', validation), ('test', test))
     }
     if required_classes - set(class_coverage['train']):
         raise ConfigurationError('Training partition is missing a class; adjust group/split settings')
-    if research:
-        for name in ('validation', 'test'):
-            missing = sorted(required_classes - set(class_coverage[name]))
-            if missing:
-                raise ConfigurationError(
-                    f'Research {name} partition missing classes {missing}; '
-                    'full-schema NIDS comparisons require declared class coverage. '
-                    'Choose a viable predeclared split/group policy.'
-                )
+    for name in ('validation', 'test'):
+        missing = sorted(required_classes - set(class_coverage[name]))
+        if missing:
+            raise ConfigurationError(
+                f'Split {name} partition missing classes {missing}; '
+                'full-schema comparisons require every declared class'
+            )
     if groups is not None:
         memberships = [set(groups[partition].tolist()) for partition in (train, validation, test)]
         if any(memberships[i] & memberships[j] for i, j in ((0, 1), (0, 2), (1, 2))):
@@ -206,7 +190,7 @@ def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
         'identity': dataset_identity(dataset, values),
         'split_policy': {
             'version': SPLIT_POLICY_VERSION,
-            'policy': policy,
+            'policy': 'research',
             'test_fraction': test_fraction,
             'validation_fraction': validation_fraction,
             'grouped': groups is not None,
@@ -225,59 +209,72 @@ def create_split_manifest(dataset: Any, labels: np.ndarray, seed: int,
     }
 
 
-def validate_research_split_manifest(
+def validate_split_manifest(
     manifest: Mapping[str, Any], labels: np.ndarray, dataset: Any,
 ) -> None:
-    """Verify research suitability from actual, immutable membership, not claims.
+    """Verify strict class and group suitability from immutable membership.
 
-    A grouped partition is allowed if the provided groups truly do not cross
-    partitions; its per-class coverage is checked without inventing groups.
+    This is independent of training, generator and evaluation compute budgets.
     """
     policy = manifest.get('split_policy', {})
     if (policy.get('version') != SPLIT_POLICY_VERSION
             or policy.get('policy') != 'research'):
-        raise ConfigurationError('Research evaluation requires an audited research split manifest; retrain')
+        raise ConfigurationError('Strict split requires the audited fixed-schema split manifest')
     values = np.asarray(labels)
     if values.ndim != 1 or values.dtype.kind not in 'iu':
-        raise ConfigurationError('Research labels must be 1-D integers')
+        raise ConfigurationError('Split labels must be 1-D integers')
     actual = {part: split_indices(manifest, dataset, part)
               for part in ('train', 'validation', 'test')}
+    membership = np.concatenate(tuple(actual.values()))
+    if (len(membership) != len(values) or len(np.unique(membership)) != len(values)
+            or any(len(indices) == 0 for indices in actual.values())):
+        raise ConfigurationError('Strict split must partition every source record exactly once')
+    for name in ('test_fraction', 'validation_fraction'):
+        try:
+            fraction = float(policy[name])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ConfigurationError(f'Strict split has invalid {name}') from exc
+        if not (np.isfinite(fraction) and 0 < fraction < 1):
+            raise ConfigurationError(f'Strict split {name} must be finite and between 0 and 1')
     required = set(np.unique(values).tolist())
     declared_classes = getattr(dataset, 'classes', None)
     if declared_classes is not None and required != set(range(len(declared_classes))):
-        raise ConfigurationError('Research source missing declared class schema members')
+        raise ConfigurationError('Split source missing declared class schema members')
     for name, idx in actual.items():
         observed = set(np.unique(values[idx]).tolist())
         if observed != required:
-            raise ConfigurationError(f'Research split {name} missing required class support')
+            raise ConfigurationError(f'Strict split {name} missing required class support')
         saved = policy.get('class_coverage', {}).get(name)
         if saved != sorted(int(v) for v in observed):
-            raise ConfigurationError(f'Research split {name} has inconsistent class coverage metadata')
+            raise ConfigurationError(f'Strict split {name} has inconsistent class coverage metadata')
         reported_counts = policy.get('class_support', {}).get(name)
         expected_counts = {str(int(k)): int(np.count_nonzero(values[idx] == k))
                            for k in sorted(required)}
         if reported_counts != expected_counts:
-            raise ConfigurationError(f'Research split {name} class support metadata mismatch')
-    if policy.get('grouped'):
+            raise ConfigurationError(f'Strict split {name} class support metadata mismatch')
+    if not isinstance(policy.get('grouped'), bool):
+        raise ConfigurationError('Strict split grouped flag must be Boolean')
+    if policy['grouped']:
         group_ids = getattr(dataset, 'group_ids', None)
         if group_ids is None:
-            raise ConfigurationError('Research split declares groups but dataset has none')
+            raise ConfigurationError('Strict split declares groups but dataset has none')
         groups = np.asarray(group_ids, dtype=str)
+        if groups.shape != (len(values),):
+            raise ConfigurationError('Strict split group identities have the wrong size')
         memberships = [set(groups[actual[part]].tolist()) for part in actual]
         if any(memberships[i] & memberships[j] for i, j in ((0, 1), (0, 2), (1, 2))):
-            raise ConfigurationError('Research capture-group overlap across partitions')
+            raise ConfigurationError('Split capture-group overlap across partitions')
         expected_algorithm = 'group_shuffle'
     else:
+        if getattr(dataset, 'group_ids', None) is not None:
+            raise ConfigurationError('Split omitted the available source group IDs')
         expected_algorithm = 'stratified'
     for name in ('test', 'validation'):
         if policy.get(f'{name}_split_algorithm') != expected_algorithm:
-            raise ConfigurationError('Research split does not use its declared splitting algorithm')
+            raise ConfigurationError('Split does not use its declared splitting algorithm')
     if getattr(dataset, 'require_explicit_normalization', False):
         if not policy.get('grouped') or (policy.get('test_fraction'), policy.get('validation_fraction')) != (.2, .2):
-            raise ConfigurationError('Provenance dataset requires the approved group split policy')
-        all_indices = np.concatenate(list(actual.values()))
-        if len(all_indices) != len(values) or len(np.unique(all_indices)) != len(values):
-            raise ConfigurationError('Provenance split must partition every source identity exactly once')
+            raise ConfigurationError('Provenance dataset requires the approved group split')
         for part, nominal in (('train', .64), ('validation', .16), ('test', .20)):
             idx = actual[part]
             if abs(len(idx) / len(values) - nominal) > .05 or len(set(groups[idx].tolist())) < 2:
@@ -316,6 +313,7 @@ def load_split_manifest(path: Path, dataset: Any, labels: np.ndarray, seed: int,
     selected = list(manifest['train_ids']) + list(manifest['validation_ids']) + list(manifest['test_ids'])
     if len(selected) != len(ids) or set(selected) != set(ids) or len(set(selected)) != len(ids):
         raise ConfigurationError('Split manifest does not partition the full dataset')
+    validate_split_manifest(manifest, labels, dataset)
     return manifest
 
 
@@ -330,33 +328,34 @@ def split_indices(manifest: Mapping[str, Any], dataset: Any, partition: str) -> 
         raise ConfigurationError(f'Split contains unknown sample ID {exc}') from exc
 
 
-def validate_registered_split_protocol(manifest: Mapping[str, Any],
-                                       config: Mapping[str, Any], worker_seed: int) -> None:
-    """Check caller claims against an identity-verified checkpoint split."""
+def validate_split_options(manifest: Mapping[str, Any],
+                           options: Mapping[str, Any] | None) -> None:
+    """Match configured fractions to the checkpoint's immutable split definition."""
+    if options is not None and not isinstance(options, Mapping):
+        raise ConfigurationError('data_split must be a mapping of split fractions')
+    supplied = dict(options or {})
+    if 'policy' in supplied:
+        raise ConfigurationError('data_split.policy was removed; execution budget does not select a split')
     saved = manifest['split_policy']
-    options = dict(config.get('data_split') or {})
-    budget = str((config.get('budget') or {}).get('name', 'smoke'))
-    research = saved.get('policy') == 'research' or budget == 'research'
-    if (budget not in {'research', 'smoke'} or options.get('policy', budget) != budget
-            or (research and budget != saved.get('policy'))):
-        raise ConfigurationError('Caller budget/data_split.policy disagrees with registered split policy')
-    # Research claims include resolved defaults. Smoke retains its existing
-    # explicit-only diagnostic overrides, without being relabeled research.
-    if research or (config.get('seed_roles') or {}).get('split') is not None:
-        if role_seed(config, 'split', worker_seed) != int(manifest['seed']):
-            raise ConfigurationError('Configured split seed disagrees with registered split manifest')
     for name in ('test_fraction', 'validation_fraction'):
-        if not research and name not in options:
-            continue
         try:
-            effective = float(options.get(name, .2))
+            effective = float(supplied.get(name, .2))
             recorded = float(saved[name])
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            raise ConfigurationError(f'Invalid split fraction {name}; expected a number strictly between 0 and 1') from exc
-        if not 0 < effective < 1 or not 0 < recorded < 1:
+            raise ConfigurationError(f'Invalid split fraction {name}') from exc
+        if not (np.isfinite(effective) and 0 < effective < 1 and
+                np.isfinite(recorded) and 0 < recorded < 1):
             raise ConfigurationError(f'Split fraction {name} must be finite and strictly between 0 and 1')
         if effective != recorded:
             raise ConfigurationError(f'Effective {name} disagrees with registered split manifest')
+
+
+def validate_registered_split_protocol(manifest: Mapping[str, Any],
+                                       config: Mapping[str, Any], worker_seed: int) -> None:
+    """Validate the resolved split seed/fractions, never the compute budget."""
+    validate_split_options(manifest, config.get('data_split'))
+    if role_seed(config, 'split', worker_seed) != int(manifest['seed']):
+        raise ConfigurationError('Configured split seed disagrees with registered split manifest')
 
 
 def source_revision_sha256(root: Path | None = None) -> str:

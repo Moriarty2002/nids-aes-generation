@@ -17,7 +17,6 @@ from core.provenance import (
     manifest_hash,
     split_indices,
     validate_registered_split_protocol,
-    validate_research_split_manifest,
 )
 from core.seed_roles import role_seed
 
@@ -59,8 +58,6 @@ def authorized_attack_training_indices(dataset: Any, labels: np.ndarray,
     if metadata.get('dataset_identity') != manifest['identity']:
         raise ConfigurationError('Classifier training provenance dataset identity mismatch')
     validate_registered_split_protocol(manifest, config, seed)
-    if manifest['split_policy']['policy'] == 'research':
-        validate_research_split_manifest(manifest, labels, dataset)
     return split_indices(manifest, dataset, 'train')
 
 
