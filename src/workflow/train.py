@@ -334,6 +334,8 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     fit_result = wrapper.fit(train_loader, val_loader, fit_config, **fit_kwargs)
     train_loss = float(fit_result["train_loss"])
     validation_loss = float(fit_result["validation_loss"])
+    checkpoint_epoch = int(fit_result["checkpoint_epoch"])
+    last_val_loss = fit_result["validation_loss_last_epoch"]
     defense_mode = str(fit_result["defense_mode"])
 
     # Fingerprint the finished classifier BEFORE detector fitting and before nids.pt
@@ -414,6 +416,14 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         "split_manifest": "split_manifest.json",
         "benchmark_protocol_version": 2,
         "training_budget_profile": budget_profile,
+        "training_measurements": {
+            "train_loss_last_epoch": train_loss,
+            "validation_loss_last_epoch": last_val_loss,
+            "validation_loss_at_checkpoint": validation_loss,
+            "checkpoint_epoch": checkpoint_epoch,
+            "checkpoint_monitor": fit_result["checkpoint_monitor"],
+            "checkpoint_monitor_value": fit_result["checkpoint_monitor_value"],
+        },
         "experiment_id": store.read()['experiment_id'],
         "source_revision_sha256": source_revision_sha256(),
         "seed_roles": {"split": int(split_seed), "model": int(seed)},
@@ -425,6 +435,14 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         "seed": int(seed),
         "benchmark_protocol_version": 2,
         "training_budget_profile": budget_profile,
+        "training_measurements": {
+            "train_loss_last_epoch": train_loss,
+            "validation_loss_last_epoch": last_val_loss,
+            "validation_loss_at_checkpoint": validation_loss,
+            "checkpoint_epoch": checkpoint_epoch,
+            "checkpoint_monitor": fit_result["checkpoint_monitor"],
+            "checkpoint_monitor_value": fit_result["checkpoint_monitor_value"],
+        },
         "experiment_id": store.read()['experiment_id'],
         "source_revision_sha256": source_revision_sha256(),
         "split_manifest_sha256": split_digest,
@@ -446,13 +464,18 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         progress('checkpoint_published', status='completed')
     if logger:
         logger.info(
-            "train_nids.checkpoint_saved seed=%d path=%s family=%s defense=%s train_loss=%.5f val_loss=%.5f",
+            "train_nids.checkpoint_saved seed=%d path=%s family=%s defense=%s "
+            "last_epoch_train_loss=%.5f checkpoint_val_loss=%.5f",
             seed, final_checkpoint, checkpoint_payload["model_family"], defense_mode,
             train_loss, validation_loss,
         )
     result = {
-        "train_loss": float(train_loss),
-        "validation_loss": float(validation_loss),
+        "train_loss": float(train_loss),  # Final online epoch, not checkpoint.
+        "validation_loss": float(validation_loss),  # Selected checkpoint.
+        "train_loss_last_epoch": float(train_loss),
+        "validation_loss_last_epoch": (float('nan') if last_val_loss is None
+                                       else float(last_val_loss)),
+        "checkpoint_epoch": float(checkpoint_epoch),
         "defense_mode_pgd": float(defense_mode == "pgd"),
         "defense_mode_trades": float(defense_mode == "trades"),
         "detector_fitted": float(detector is not None),

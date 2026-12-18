@@ -83,6 +83,95 @@ class EvaluationOutput:
     physical_noop_mask: np.ndarray | None = None
 
 
+def _source_outcome_metrics(
+    truth: np.ndarray, clean_predictions: np.ndarray, candidate_predictions: np.ndarray,
+    accepted: np.ndarray, scored: np.ndarray, *,
+    class_labels: Sequence[int] | None, class_names: Sequence[str] | None,
+    benign_label: int, target_label: int | None,
+) -> dict[str, float]:
+    """Feasible outcomes on the unchanged, complete attempted source cohort.
+
+    No adversarial prediction is inferred for an unscored/rejected source.
+    Rejected eligible attempts remain in the primary ASR denominator.
+    """
+    truth = np.asarray(truth, dtype=np.int64)
+    clean_predictions = np.asarray(clean_predictions, dtype=np.int64)
+    candidate_predictions = np.asarray(candidate_predictions, dtype=np.int64)
+    accepted = np.asarray(accepted, dtype=np.bool_)
+    scored = np.asarray(scored, dtype=np.bool_)
+    if not all(array.shape == truth.shape for array in (
+            clean_predictions, candidate_predictions, accepted, scored)):
+        raise ValueError('SOURCE_OUTCOME_COHORT_SHAPE_MISMATCH')
+    if np.any(accepted & ~scored):
+        raise ValueError('INCOMPLETE_ADMITTED_SCORING')
+    if np.any(accepted & (candidate_predictions < 0)):
+        raise ValueError('MISSING_ADMITTED_PREDICTION')
+
+    desired = benign_label if target_label is None else target_label
+    eligible = (clean_predictions == truth) & (truth != desired)
+    admitted = accepted & scored
+    successes = eligible & admitted & (candidate_predictions == desired)
+    any_misclassified = eligible & admitted & (candidate_predictions != truth)
+    eligible_count = int(np.count_nonzero(eligible))
+    admitted_eligible_count = int(np.count_nonzero(eligible & admitted))
+    success_count = int(np.count_nonzero(successes))
+
+    def rate(count: int, denominator: int) -> float:
+        return float(count / denominator) if denominator else float('nan')
+
+    result = {
+        'attack_outcome_contract_version': 2.0,
+        'asr': rate(success_count, eligible_count),
+        'asr_conditional_on_feasibility': rate(success_count, admitted_eligible_count),
+        'attack_eligible_sample_count': float(eligible_count),
+        'feasible_eligible_sample_count': float(admitted_eligible_count),
+        'successful_sample_count': float(success_count),
+        'realizability_rate_eligible': rate(admitted_eligible_count, eligible_count),
+        'any_class_misclassification_count': float(np.count_nonzero(any_misclassified)),
+        'any_class_misclassification_rate': rate(int(np.count_nonzero(any_misclassified)), eligible_count),
+        'any_class_misclassification_rate_conditional_on_feasibility': rate(
+            int(np.count_nonzero(any_misclassified)), admitted_eligible_count),
+    }
+    # Only for benign-target evaluation can the misclassification outcomes
+    # partition cleanly into Benign evasion and another malicious family.
+    other_attack = None
+    if desired == benign_label:
+        other_attack = any_misclassified & (candidate_predictions != benign_label)
+        count = int(np.count_nonzero(other_attack))
+        result.update(
+            other_attack_misclassification_count=float(count),
+            other_attack_misclassification_rate=rate(count, eligible_count),
+            other_attack_misclassification_rate_conditional_on_feasibility=rate(
+                count, admitted_eligible_count),
+        )
+
+    labels = (class_labels if class_labels is not None else
+              np.unique(np.concatenate((truth, clean_predictions, candidate_predictions[scored]))))
+    for label in labels:
+        label = int(label)
+        name = (class_names[label] if class_names is not None
+                and 0 <= label < len(class_names) else f'class_{label}')
+        class_eligible = eligible & (truth == label)
+        class_admitted = class_eligible & admitted
+        denominator = int(np.count_nonzero(class_eligible))
+        admitted_denominator = int(np.count_nonzero(class_admitted))
+        class_success = int(np.count_nonzero(successes & (truth == label)))
+        class_any = int(np.count_nonzero(any_misclassified & (truth == label)))
+        result.update({
+            f'asr_{name}': rate(class_success, denominator),
+            f'asr_eligible_count_class_{label}': float(denominator),
+            f'asr_feasible_eligible_count_class_{label}': float(admitted_denominator),
+            f'asr_success_count_class_{label}': float(class_success),
+            f'any_class_misclassification_count_class_{label}': float(class_any),
+            f'any_class_misclassification_rate_class_{label}': rate(class_any, denominator),
+        })
+        if other_attack is not None:
+            count = int(np.count_nonzero(other_attack & (truth == label)))
+            result[f'other_attack_misclassification_count_class_{label}'] = float(count)
+            result[f'other_attack_misclassification_rate_class_{label}'] = rate(count, denominator)
+    return result
+
+
 @dataclass(frozen=True)
 class RegisteredRawDiagnostic:
     """Frozen-model observation only; native-method acceptance remains separate."""
@@ -462,8 +551,6 @@ def evaluate_registered_native_artifacts(
         row['target_evasion'] = bool(success[i]) if not diagnostic_only else None
         if row['outcome'] == 'ACCEPTED_PENDING_SCORE' and row['scored']:
             row['outcome'] = 'ACCEPTED_SCORED'
-    supported = int(np.count_nonzero(eligible))
-    accepted_eligible = int(np.count_nonzero(eligible & accepted))
     for i in np.flatnonzero(success):
         rows[i]['outcome'] = ('DIAGNOSTIC_TARGET_LABEL_REACHED'
                               if diagnostic_only else 'TARGET_EVASION')
@@ -474,18 +561,17 @@ def evaluate_registered_native_artifacts(
         truth[scored], predictions[scored], labels=class_labels,
         class_names=class_names, baseline_pred=baseline[scored],
         benign_label=benign_label, target_label=target_label)
+    metrics.update(_source_outcome_metrics(
+        truth, baseline, predictions, accepted, np.array([row['scored'] for row in rows]),
+        class_labels=class_labels, class_names=class_names,
+        benign_label=benign_label, target_label=target_label,
+    ))
     metrics.update(
-        asr=float(np.count_nonzero(success) / supported) if supported else float('nan'),
-        asr_conditional_on_feasibility=(float(np.count_nonzero(success) / accepted_eligible)
-                                        if accepted_eligible else float('nan')),
-        attack_eligible_sample_count=float(supported),
-        feasible_eligible_sample_count=float(accepted_eligible),
         selected_sample_count=float(n),
         attempted_sample_count=float(n),
         accepted_sample_count=float(np.count_nonzero(accepted)),
         scored_sample_count=float(np.count_nonzero(accepted)),
         rejected_sample_count=float(n - np.count_nonzero(accepted)),
-        successful_sample_count=float(np.count_nonzero(success)),
         raw_changed_accepted_count=float(sum(r['accepted'] and r['changed_raw'] for r in rows)),
         model_visible_changed_accepted_count=float(
             sum(r['accepted'] and r['changed_visible'] for r in rows)),
@@ -512,7 +598,9 @@ def evaluate_registered_native_artifacts(
         metrics['asr_conditional_on_feasibility'] = float('nan')
         metrics['successful_sample_count'] = float('nan')
         for name in tuple(metrics):
-            if name.startswith('asr_'):
+            if (name.startswith('asr_') or
+                    name.startswith('other_attack_misclassification_') or
+                    name.startswith('any_class_misclassification_')):
                 metrics[name] = float('nan')
     output = EvaluationOutput(
         metrics=metrics, baseline_predictions=baseline,
@@ -1959,12 +2047,6 @@ class EvaluationEngine:
 
         desired_label = self.benign_label if self.target_label is None else self.target_label
         successful = (base_score == y_score) & (y_score != desired_label) & (adv_score == desired_label)
-        attack_to_attack = (
-            (base_score == y_score)
-            & (y_score != self.benign_label)
-            & (adv_score != self.benign_label)
-            & (adv_score != desired_label)
-        )
         eligible_full = (baseline_pred == y_np) & (y_np != desired_label)
         # Independent physical admission is necessary for benchmark success.
         # Rejected attempts remain in the denominator as unsuccessful attempts.
@@ -2090,10 +2172,6 @@ class EvaluationEngine:
         metrics["strict_constraints"] = float(self.strict_constraints)
         metrics["strict_feasible_benchmark"] = float(self.strict_constraints)
         metrics["strict_multiclass"] = float(self.strict_multiclass)
-        metrics["attack_to_attack_failure_count"] = float(np.sum(attack_to_attack))
-        metrics["attack_to_attack_failure_rate"] = float(
-            np.mean(attack_to_attack) if len(attack_to_attack) else 0.0
-        )
         metrics["scored_sample_count"] = float(score_mask.sum())
         metrics["rejected_sample_count"] = float((~accepted).sum())
         metrics["realizability_rate"] = float(accepted.mean()) if len(accepted) else 1.0
@@ -2104,37 +2182,16 @@ class EvaluationEngine:
             for rule, count in sorted(violation_counts.items())
         }
         metrics.update(violation_metrics)
-        eligible_count = int(np.count_nonzero(eligible_full))
-        feasible_eligible_count = int(np.count_nonzero(eligible_full & accepted))
-        feasible_success_count = int(np.count_nonzero(successful_full))
-        # The primary ASR includes all initially-correct non-target attempts,
-        # not only the easy subset accepted by the constraint oracle.
+        # Class-specific ASR and identification failures use the same attempted
+        # source denominators as overall feasible ASR (not the scored subset).
         if not self.strict_constraints:
-            metrics['asr_unconstrained_diagnostic'] = float(metrics.get('asr', 0.0))
-        metrics['asr'] = float(feasible_success_count / eligible_count) if eligible_count else float('nan')
-        metrics['asr_conditional_on_feasibility'] = (
-            float(feasible_success_count / feasible_eligible_count)
-            if feasible_eligible_count else float('nan')
-        )
-        metrics['attack_eligible_sample_count'] = float(eligible_count)
-        metrics['feasible_eligible_sample_count'] = float(feasible_eligible_count)
-        metrics['realizability_rate_eligible'] = (
-            float(feasible_eligible_count / eligible_count) if eligible_count else float('nan')
-        )
-        for label in metric_labels:
-            name = (self.class_names[label] if self.class_names is not None
-                    and 0 <= label < len(self.class_names) else f'class_{label}')
-            class_eligible = eligible_full & (y_np == label)
-            denominator = int(np.count_nonzero(class_eligible))
-            metrics[f'asr_eligible_count_class_{label}'] = float(denominator)
-            metrics[f'asr_feasible_eligible_count_class_{label}'] = float(np.count_nonzero(class_eligible & accepted))
-            metrics[f'asr_success_count_class_{label}'] = float(np.count_nonzero(successful_full & (y_np == label)))
-            metrics[f'asr_{name}'] = (
-                float(np.count_nonzero(successful_full & (y_np == label)) / denominator)
-                if denominator else float('nan')
-            )
+            metrics['asr_unconstrained_diagnostic'] = float(metrics.get('asr', float('nan')))
+        metrics.update(_source_outcome_metrics(
+            y_np, baseline_pred, adversarial_pred_full, accepted, score_mask,
+            class_labels=metric_labels, class_names=self.class_names,
+            benign_label=self.benign_label, target_label=self.target_label,
+        ))
         metrics["gatekeeper_violation_total"] = float(sum(violation_metrics.values()))
-        metrics["successful_sample_count"] = float(np.count_nonzero(successful_full))
         if self.detector is not None:
             assert detector_clean_scores is not None and detector_adversarial_scores is not None
             metrics["detector_enabled"] = 1.0

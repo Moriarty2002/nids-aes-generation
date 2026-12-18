@@ -411,6 +411,28 @@ def diagnostic_tantra_delay(clean, destination: Path) -> str:
     raise capture.Hold('TANTRA_DIAGNOSTIC_NO_EDITABLE_POSITIVE_TICK')
 
 
+def _native_execution_metrics(result: NativeEvaluationResult) -> dict[str, float]:
+    """Project existing evaluator metrics only for a completed operational run.
+
+    HOLD and diagnostic runs never acquire an effectiveness observation. NaN
+    becomes JSON null in the ordinary summary serializer, not a fabricated zero.
+    """
+    measured = result.output.metrics if (result.status == 'COMPLETED'
+                                         and result.output is not None) else None
+    names = {
+        'native_attack_eligible': 'attack_eligible_sample_count',
+        'native_attack_feasible_eligible': 'feasible_eligible_sample_count',
+        'native_attack_successful': 'successful_sample_count',
+        'native_asr': 'asr',
+        'native_asr_conditional_on_feasibility': 'asr_conditional_on_feasibility',
+        'native_other_attack_misclassification_count': 'other_attack_misclassification_count',
+    }
+    metrics = {name: float(measured.get(source, float('nan'))) if measured is not None
+               else float('nan') for name, source in names.items()}
+    metrics['native_operational_completed'] = float(measured is not None)
+    return metrics
+
+
 def evaluate_registered_native_seed(*, config: Mapping, seed: int, gpu: str = 'cpu') -> dict[str, float]:
     """Evaluate one declared registered native cohort through the ordinary path.
 
@@ -573,7 +595,8 @@ def evaluate_registered_native_seed(*, config: Mapping, seed: int, gpu: str = 'c
                     native_preflight_supported=float(sum(reason is None for reason in plan.reasons)),
                     native_attempted=float(sum(row['attempted'] for row in result.rows)),
                     native_accepted=float(sum(row['accepted'] for row in result.rows)),
-                    native_scored=float(sum(row['scored'] for row in result.rows)))
+                    native_scored=float(sum(row['scored'] for row in result.rows)),
+                    **_native_execution_metrics(result))
     finally:
         dataset.close()
 

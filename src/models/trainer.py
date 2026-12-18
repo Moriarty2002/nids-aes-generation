@@ -88,11 +88,16 @@ def _batch_packet_mask(
 @dataclass(frozen=True)
 class TrainingSummary:
     epochs: int
-    train_loss: float
-    validation_loss: float | None
-    best_epoch: int
+    train_loss: float  # Final online training-epoch objective; not remeasured.
+    validation_loss: float | None  # Measured at the checkpoint actually retained.
+    best_epoch: int  # Best observed validation epoch, even without restoration.
     history: tuple[dict[str, float | str], ...] = field(default_factory=tuple)
     defense_mode: str = "none"
+    last_epoch_train_loss: float | None = None
+    last_epoch_validation_loss: float | None = None
+    checkpoint_epoch: int | None = None
+    checkpoint_monitor: str | None = None
+    checkpoint_monitor_value: float | None = None
 
 
 def _write_training_curve_atomic(output_dir: Path | None, history: list[dict[str, float | str]]) -> None:
@@ -660,25 +665,32 @@ def train_classifier(
 
     model.eval()
 
+    # Per-epoch validation was measured with the exact evaluation-mode weights
+    # later saved at that epoch. Avoid a second validation pass (and any new
+    # model-selection opportunity) after restoring the selected checkpoint.
+    checkpoint_epoch = best_epoch if best_state_dict is not None else epochs_completed
+    selected_loss = float(history[checkpoint_epoch - 1]['val_loss'])
+    checkpoint_val_loss = selected_loss if np.isfinite(selected_loss) else None
+    monitored_value = float(best_metric_val) if best_state_dict is not None else None
+
     if logger:
         logger.info(
-            "training.done seed=%s epochs=%d best_epoch=%d "
-            "train_loss=%.5f val_loss=%s defense=%s",
-            seed,
-            epochs_completed,
-            best_epoch,
-            train_loss,
-            "n/a" if val_loss is None else f"{val_loss:.5f}",
-            mode,
+            "training.done seed=%s epochs=%d best_epoch=%d checkpoint_epoch=%d "
+            "last_epoch_train_loss=%.5f checkpoint_val_loss=%s defense=%s",
+            seed, epochs_completed, best_epoch, checkpoint_epoch, train_loss,
+            "n/a" if checkpoint_val_loss is None else f"{checkpoint_val_loss:.5f}", mode,
         )
 
     return TrainingSummary(
         epochs=epochs_completed,
         train_loss=float(train_loss),
-        validation_loss=(
-            None if val_loss is None else float(val_loss)
-        ),
+        validation_loss=checkpoint_val_loss,
         best_epoch=int(best_epoch),
         history=tuple(history),
         defense_mode=mode,
+        last_epoch_train_loss=float(train_loss),
+        last_epoch_validation_loss=None if val_loss is None else float(val_loss),
+        checkpoint_epoch=int(checkpoint_epoch),
+        checkpoint_monitor=monitor_key if best_state_dict is not None else None,
+        checkpoint_monitor_value=monitored_value,
     )

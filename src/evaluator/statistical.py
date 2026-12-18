@@ -55,12 +55,14 @@ class AggregateMetric:
     ci95_low: float = float('nan')
     ci95_high: float = float('nan')
     inference_status: str = 'descriptive_repeated_splits'
+    n_rows: int = 0  # Supplied seed rows; not a claim of independent acquisitions.
 
     def as_dict(self, metric: str) -> dict[str, float | int | str]:
         return {
             f'{metric}_mean': self.mean,
             f'{metric}_std': self.std,
             f'{metric}_n': self.n,
+            f'{metric}_n_rows': self.n_rows,
             f'{metric}_ci95_low': self.ci95_low,
             f'{metric}_ci95_high': self.ci95_high,
             f'{metric}_inference_status': self.inference_status,
@@ -86,30 +88,35 @@ def aggregate_by_seed(
     keys = sorted({key for row in seed_metrics for key in row if key != 'seed'})
     aggregated: dict[str, AggregateMetric] = {}
     for key in keys:
-        try:
-            values = np.asarray([float(row[key]) for row in seed_metrics if key in row], dtype=np.float64)
-        except (TypeError, ValueError):
-            # Pairing/acquisition metadata is not a numeric outcome.
+        observed = [row[key] for row in seed_metrics if key in row]
+        # None is an explicitly undefined numeric observation. String-valued
+        # provenance and identifiers are not metric observations.
+        if any(value is not None and not isinstance(value, (int, float, np.number))
+               for value in observed):
             continue
-        values = values[np.isfinite(values)]
-        n = len(values)
+        values = np.asarray([float('nan') if value is None else float(value)
+                             for value in observed], dtype=np.float64)
+        finite = values[np.isfinite(values)]
+        n = len(finite)
+        n_rows = len(seed_metrics)
         if not n:
-            aggregated[key] = AggregateMetric(float('nan'), float('nan'), 0)
+            aggregated[key] = AggregateMetric(
+                float('nan'), float('nan'), 0, n_rows=n_rows)
             continue
-        mean = float(values.mean())
-        std = float(values.std(ddof=1)) if n > 1 else 0.0
+        mean = float(finite.mean())
+        # A single observation has an estimable mean, not a sample SD.
+        std = float(finite.std(ddof=1)) if n > 1 else float('nan')
         low = high = float('nan')
         status = 'descriptive_repeated_splits'
         if independent_design is not None:
-            # A missing/undefined metric can eliminate an acquisition. Inference
-            # requires at least five actually observed units, not five seed IDs.
+            # Missing/undefined values cannot silently create five valid units.
             if n >= 5:
                 margin = float(student_t.ppf(0.975, n - 1) * std / np.sqrt(n))
                 low, high = mean - margin, mean + margin
                 status = 'conditional_on_declared_independent_acquisitions'
             else:
                 status = 'insufficient_independent_observations'
-        aggregated[key] = AggregateMetric(mean, std, n, low, high, status)
+        aggregated[key] = AggregateMetric(mean, std, n, low, high, status, n_rows)
     return aggregated
 
 

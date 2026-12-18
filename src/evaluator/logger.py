@@ -13,7 +13,8 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.metrics import classification_report, confusion_matrix
-from evaluator.metrics import classification_support
+from evaluator.metrics import classification_metrics, classification_support
+from evaluator.statistical import aggregate_by_seed
 
 
 class FlushFileHandler(logging.FileHandler):
@@ -158,6 +159,14 @@ class ExperimentReporter:
             f.write("=" * 60 + "\n\n")
             f.write("Classification Report:\n")
             f.write(clf_report + "\n\n")
+            f.write("The scikit-learn macro avg above includes predicted-only classes; "
+                    "it is not the canonical observed-ground-truth-support macro-F1.\n")
+            canonical = classification_metrics(
+                y_true, y_pred,
+                labels=(range(len(self.class_names)) if self.class_names else None),
+            )
+            f.write("Canonical scored-only macro-F1 (ground-truth support): "
+                    f"{canonical.f1_macro_observed_support}\n\n")
             # This human-facing text corresponds to the reporter's scored-only
             # subset, not to the main full-test or accepted-paired populations.
             support = classification_support(
@@ -256,17 +265,20 @@ class ExperimentReporter:
         if not seed_metrics:
             return
 
-        scalar_keys = sorted(
-            {k for row in seed_metrics for k, v in row.items() if isinstance(v, (int, float)) and k not in {"seed", "gpu"}}
-        )
+        # Exactly the same finite-observation mean and sample SD as summary.json.
+        aggregates = aggregate_by_seed(seed_metrics)
+        scalar_keys = sorted(k for k in aggregates if k != "gpu")
 
         report_path = self.reports_dir / "report_aggregated.txt"
         with report_path.open("w", encoding="utf-8") as f:
-            f.write(f"Aggregated Metrics Report ({len(seed_metrics)} Seeds)\n")
+            f.write(f"Aggregated Metrics Report ({len(seed_metrics)} supplied seed rows)\n")
             f.write("=" * 60 + "\n\n")
+            f.write("Descriptive seed summaries; n is the finite observation count. "
+                    "Undefined values do not become zero.\n")
             for key in scalar_keys:
-                vals = [float(row[key]) for row in seed_metrics if key in row]
-                f.write(f"{key}: {np.mean(vals):.4f} ± {np.std(vals):.4f}\n")
+                item = aggregates[key]
+                f.write(f"{key}: {item.mean:.4f} ± {item.std:.4f} "
+                        f"(n={item.n}, rows={item.n_rows})\n")
 
             f.write("\n" + "=" * 60 + "\n")
             f.write("Per-Seed Breakdown:\n")
@@ -274,7 +286,11 @@ class ExperimentReporter:
                 f.write(f"\nSeed {row.get('seed', 'N/A')}:\n")
                 for key in scalar_keys:
                     if key in row:
-                        f.write(f"  {key}: {row[key]:.4f}\n")
+                        value = row[key]
+                        displayed = (f"{float(value):.4f}"
+                                     if value is not None and np.isfinite(value)
+                                     else "undefined")
+                        f.write(f"  {key}: {displayed}\n")
 
         # Mean Confusion Matrix Plot
         if cms:

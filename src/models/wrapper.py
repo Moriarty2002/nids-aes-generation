@@ -75,8 +75,13 @@ class PyTorchModelWrapper(ModelWrapper):
             progress=progress,
         )
         return {
-            "train_loss": float(summary.train_loss),
-            "validation_loss": float(summary.validation_loss or 0.0),
+            "train_loss": float(summary.train_loss),  # Final online epoch.
+            "validation_loss": summary.validation_loss,  # Retained checkpoint.
+            "train_loss_last_epoch": summary.last_epoch_train_loss,
+            "validation_loss_last_epoch": summary.last_epoch_validation_loss,
+            "checkpoint_epoch": summary.checkpoint_epoch,
+            "checkpoint_monitor": summary.checkpoint_monitor,
+            "checkpoint_monitor_value": summary.checkpoint_monitor_value,
             "defense_mode": summary.defense_mode,
         }
 
@@ -453,6 +458,11 @@ class SklearnModelWrapper(ModelWrapper):
         return {
             "train_loss": train_loss,
             "validation_loss": validation_loss,
+            "train_loss_last_epoch": train_loss,
+            "validation_loss_last_epoch": validation_loss,
+            "checkpoint_epoch": 1,
+            "checkpoint_monitor": None,
+            "checkpoint_monitor_value": None,
             "defense_mode": defense_mode,
         }
 

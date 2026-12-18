@@ -454,12 +454,18 @@ def evaluate_predictions(
     the supplied ``success_mask`` is ignored for ASR, perturbation distances,
     and mean-queries-to-evasion so an attack plugin cannot redefine what counts
     as an evasion. The canonical definition requires ``adv_pred == target``.
+
+    This helper sees only the supplied scored rows. Its subset ASR is not the
+    attempted-cohort feasible ASR; the feature/native engine replaces it using
+    all eligible attempts and independently recorded gate/scoring masks.
     """
-    yt = np.asarray(list(y_true), dtype=np.int64)
-    yp = np.asarray(list(y_pred), dtype=np.int64)
+    # Validate raw class IDs before conversion: a fractional ID must not
+    # silently become a valid class or a false successful prediction.
+    yt = _integer_labels(y_true, 'y_true')
+    yp = _integer_labels(y_pred, 'y_pred')
     if len(yt) != len(yp):
         raise ValueError("y_true and y_pred must have equal length")
-    label_values = None if labels is None else tuple(int(v) for v in labels)
+    label_values = None if labels is None else tuple(_integer_labels(labels, 'labels'))
     classification = classification_metrics(yt, yp, label_values)
     result = classification.as_dict()
     result["mean_queries"] = mean_queries(queries)
@@ -472,7 +478,7 @@ def evaluate_predictions(
         raise ValueError("success_mask and batch length must match")
 
     if baseline_pred is not None:
-        baseline = np.asarray(list(baseline_pred), dtype=np.int64)
+        baseline = _integer_labels(baseline_pred, 'baseline_pred')
         if len(baseline) != len(yt):
             raise ValueError("baseline_pred and y_true must have equal length")
         strict_success = attack_success_mask(
