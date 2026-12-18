@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from core.exceptions import ConfigurationError
-from core.provenance import create_split_manifest, validate_research_split_manifest
+from core.provenance import create_split_manifest, validate_split_manifest
 from evaluator.metrics import (
     attack_success_rate, attack_success_rate_by_class, classification_metrics,
     classification_support,
@@ -75,7 +75,7 @@ def _dataset(tmp_path, y):
 
 def test_research_split_records_both_actual_stratification_stages(tmp_path):
     ds, y = _dataset(tmp_path, [0] * 60 + [1] * 60)
-    manifest = create_split_manifest(ds, y, 5, {'policy': 'research'})
+    manifest = create_split_manifest(ds, y, 5)
     policy = manifest['split_policy']
     assert policy['policy'] == 'research'
     assert policy['test_split_algorithm'] == 'stratified'
@@ -83,28 +83,22 @@ def test_research_split_records_both_actual_stratification_stages(tmp_path):
     assert policy['class_coverage']['train'] == [0, 1]
     assert policy['class_coverage']['validation'] == [0, 1]
     assert policy['class_coverage']['test'] == [0, 1]
-    validate_research_split_manifest(manifest, y, ds)
+    validate_split_manifest(manifest, y, ds)
 
 
 def test_research_split_fails_instead_of_silently_falling_back(tmp_path):
     ds, y = _dataset(tmp_path, [0] * 59 + [1])
     with pytest.raises(ConfigurationError, match='stratification'):
-        create_split_manifest(ds, y, 5, {'policy': 'research'})
-    # Smoke compatibility: any fallback must be explicit in provenance.
-    # Smoke may also fail if the only minority example disappears from train;
-    # keeping training class coverage is mandatory even for diagnostics.
-    try:
-        permissive = create_split_manifest(ds, y, 5, {'policy': 'smoke'})
-    except ConfigurationError as exc:
-        assert 'Training partition is missing a class' in str(exc)
-    else:
-        assert permissive['split_policy']['test_split_algorithm'] in {'stratified', 'random_fallback'}
+        create_split_manifest(ds, y, 5)
+    # There is no separate smoke split or permissive fallback path.
+    with pytest.raises(ConfigurationError, match='data_split.policy.*removed'):
+        create_split_manifest(ds, y, 5, {'policy': 'smoke'})
 
 
 def test_research_split_rejects_missing_class_at_validation_or_test(tmp_path):
     ds, y = _dataset(tmp_path, [0] * 98 + [1] * 2)
     with pytest.raises(ConfigurationError, match='stratification|coverage|missing'):
-        create_split_manifest(ds, y, 7, {'policy': 'research'})
+        create_split_manifest(ds, y, 7)
 
 
 def test_research_group_split_fails_on_missing_capture_class(tmp_path):
@@ -113,21 +107,21 @@ def test_research_group_split_fails_on_missing_capture_class(tmp_path):
     # groups, but impossible to represent both classes in every partition.
     ds.group_ids = np.asarray(['capture0'] * 50 + ['capture1'] * 50)
     with pytest.raises(ConfigurationError, match='group|empty|missing'):
-        create_split_manifest(ds, y, 8, {'policy': 'research'})
+        create_split_manifest(ds, y, 8)
 
 
 def test_research_split_metadata_tampering_is_rejected(tmp_path):
     ds, y = _dataset(tmp_path, [0] * 50 + [1] * 50)
-    manifest = create_split_manifest(ds, y, 4, {'policy': 'research'})
+    manifest = create_split_manifest(ds, y, 4)
     import copy
     tampered = copy.deepcopy(manifest)
     tampered['split_policy']['class_support']['test']['1'] = 999
     with pytest.raises(ConfigurationError, match='support metadata'):
-        validate_research_split_manifest(tampered, y, ds)
+        validate_split_manifest(tampered, y, ds)
     tampered = copy.deepcopy(manifest)
     tampered['split_policy']['policy'] = 'smoke'
-    with pytest.raises(ConfigurationError, match='audited research'):
-        validate_research_split_manifest(tampered, y, ds)
+    with pytest.raises(ConfigurationError, match='audited fixed-schema'):
+        validate_split_manifest(tampered, y, ds)
 
 
 def test_classification_population_support_and_strict_asr_are_separate():
@@ -212,7 +206,9 @@ def test_research_configuration_requires_full_evaluation_and_research_checkpoint
     assert meta['training_budget_profile'] == 'smoke'
     cfg['budget'] = {'name':'research'}
     cfg['evaluation'] = {'max_samples':None}
-    with pytest.raises(ConfigurationError, match='audited research split'):
+    cfg['attack'] = {'name': 'fgsm', 'params': {'epsilon': .001},
+                     'physical_finalizer': 'lattice'}
+    with pytest.raises(ConfigurationError, match='research-trained target'):
         evaluate_attack_seed(config=cfg, seed=4, gpu='cpu')
 
 

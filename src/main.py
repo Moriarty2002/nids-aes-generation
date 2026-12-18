@@ -34,6 +34,7 @@ from runtime.experiment import ExperimentStore, create_experiment_dir
 from workflow.budget import apply_budget
 from ciciomt_evidence.barrier import require_action_release, is_registered_native_evaluation
 from workflow.preflight import preflight_action
+from workflow.split_artifacts import prepare_split_seeds
 
 
 def _normalize_cli(argv: list[str]) -> list[str]:
@@ -115,17 +116,36 @@ def _action(cfg: DictConfig) -> None:
     # Only the initial target/surrogate training action may create an experiment.
     requested_experiment = cfg.get('experiment_dir')
     if requested_experiment is None:
-        if action != 'train_nids':
+        if action not in {'train_nids', 'prepare_splits'}:
             raise ValueError('Select an existing experiment_dir for this action; no latest-run fallback')
         experiment_dir = create_experiment_dir(Path.cwd() / 'runs')
     else:
         experiment_dir = Path(str(requested_experiment)).expanduser().resolve()
-    store = ExperimentStore(experiment_dir, dataset=str(cfg.dataset.name), create=(action == 'train_nids'))
+    store = ExperimentStore(experiment_dir, dataset=str(cfg.dataset.name), create=(action in {'train_nids', 'prepare_splits'}))
     cfg.experiment_dir = str(store.root)
     execution_id = f'{action}_{cfg.model.name}_{cfg.attack.name}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}'
     output_dir = store.root / 'executions' / execution_id
     cfg.output_dir = str(output_dir)
         
+    if action == 'prepare_splits':
+        output_dir.mkdir(parents=True, exist_ok=True)
+        OmegaConf.save(cfg, output_dir / 'config.yaml')
+        configured = _resolved_config_dict(cfg)
+        (output_dir / 'resolved_config.json').write_text(
+            json.dumps(configured, indent=2, sort_keys=True), encoding='utf-8')
+        store.record_execution(execution_id, action=action, seeds=seeds, output_dir=output_dir)
+        try:
+            prepared = prepare_split_seeds(store, configured, seeds)
+            (output_dir / 'prepared_splits.json').write_text(
+                json.dumps(prepared, indent=2, sort_keys=True), encoding='utf-8')
+        except BaseException:
+            store.finish_execution(execution_id, success=False)
+            raise
+        store.finish_execution(execution_id, success=True)
+        print(json.dumps({'action': action, 'experiment_dir': str(store.root),
+                          'prepared_splits': prepared}, indent=2))
+        return
+
     workers = int(cfg.get("parallel_workers", min(len(seeds), 5)))
     devices = [str(x) for x in cfg.get("gpu_partitions", [gpu])]
     
@@ -187,6 +207,9 @@ def _action(cfg: DictConfig) -> None:
     config_dict = _resolved_config_dict(cfg)
     config_dict["output_dir"] = resolved_output_dir
     preflight_action(store, config_dict, action, seeds)
+    if action == 'train_nids' and str(cfg.dataset.name) == 'ciciomt2024':
+        # One parent-owned preparation phase; workers only read committed artifacts.
+        prepare_split_seeds(store, config_dict, seeds)
 
     # Log and identify even failed invocations, without registering partial weights.
     store.record_execution(execution_id, action=action, seeds=seeds, output_dir=output_dir)

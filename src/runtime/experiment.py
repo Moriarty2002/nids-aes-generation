@@ -201,6 +201,118 @@ class ExperimentStore:
         if existing != canonical or _digest_json(existing) != registered['sha256']:
             raise ConfigurationError('Configured split membership or physical identity differs from this experiment seed')
 
+    def require_prepared_split(self, seed: int) -> dict[str, Any]:
+        """Verify one complete experiment-owned split and its immutable bytes.
+
+        A directory without a matching experiment manifest entry is not a
+        committed split. No reader may repair, adopt or re-create it.
+        """
+        seed = int(seed)
+        record = self.read()['splits'].get(str(seed))
+        if not isinstance(record, dict) or not isinstance(record.get('prepared'), dict):
+            raise ConfigurationError(f'No committed experiment-local split artifacts for seed {seed}')
+        artifact = record['prepared']
+        if artifact.get('origin') not in {'qualified', 'additional'}:
+            raise ConfigurationError('Invalid split artifact origin')
+        if not isinstance(artifact.get('dataset_manifest_sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', artifact['dataset_manifest_sha256']):
+            raise ConfigurationError('Invalid prepared split dataset identity')
+        expected_dir = (f"splits/artifacts/{artifact['dataset_manifest_sha256']}/seed-{seed}")
+        if artifact.get('directory') != expected_dir:
+            raise ConfigurationError('Experiment split artifact directory mismatch')
+        folder = self.root / expected_dir
+        if not folder.is_dir() or folder.is_symlink():
+            raise ConfigurationError('Committed split artifact directory missing or symlinked')
+        file_hashes = artifact.get('file_sha256')
+        names = {'flat/split_manifest.json', 'flat/normalization.json',
+                 'sequence/split_manifest.json', 'sequence/normalization.json'}
+        names.add('receipt.json' if artifact['origin'] == 'additional' else 'qualified_origin.json')
+        if not isinstance(file_hashes, dict) or set(file_hashes) != names:
+            raise ConfigurationError('Incomplete prepared split artifact file list')
+        if {path.relative_to(folder).as_posix() for path in folder.rglob('*') if path.is_file()} != names:
+            raise ConfigurationError('Prepared split directory has unexpected files')
+        if any(path.is_symlink() for path in folder.rglob('*')):
+            raise ConfigurationError('Prepared split artifact contains a symlink')
+        for name, digest in file_hashes.items():
+            path = folder / name
+            if path.is_symlink() or not path.is_file() or _file_sha256(path) != digest:
+                raise ConfigurationError(f'Prepared split artifact changed: {name}')
+        receipt = artifact.get('receipt_sha256')
+        if artifact['origin'] == 'additional':
+            if receipt != file_hashes['receipt.json']:
+                raise ConfigurationError('Prepared additional-seed receipt hash mismatch')
+        elif receipt is not None:
+            raise ConfigurationError('Qualified split must not invent an additional-seed receipt')
+        if record.get('path') != f'splits/seed{seed}.json':
+            raise ConfigurationError('Experiment split canonical path mismatch')
+        canonical_path = self.root / record['path']
+        if (canonical_path.is_symlink() or not canonical_path.is_file() or
+                _digest_json(json.loads(canonical_path.read_text(encoding='utf-8'))) != record.get('sha256')):
+            raise ConfigurationError('Experiment split canonical membership was modified')
+        if int(json.loads(canonical_path.read_text(encoding='utf-8'))['seed']) != seed:
+            raise ConfigurationError('Experiment split canonical seed mismatch')
+        return dict(artifact)
+
+    def commit_prepared_split(self, manifest: Mapping[str, Any], staged_directory: Path,
+                              *, origin: str, dataset_manifest_sha256: str,
+                              receipt_sha256: str | None) -> dict[str, Any]:
+        """Atomically publish an already validated artifact directory under the registry lock.
+
+        A crash after publication but before manifest registration produces an
+        explicit unregistered directory HOLD on the next attempt.
+        """
+        canonical = self._canonical_split(manifest)
+        seed = int(canonical['seed'])
+        key = str(seed)
+        if origin not in {'qualified', 'additional'}:
+            raise ConfigurationError('Unknown split artifact origin')
+        if not isinstance(dataset_manifest_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', dataset_manifest_sha256):
+            raise ConfigurationError('Invalid split artifact dataset identity')
+        relative_dir = f'splits/artifacts/{dataset_manifest_sha256}/seed-{seed}'
+        destination = self.root / relative_dir
+        staged_directory = Path(staged_directory).resolve(strict=True)
+        if (not staged_directory.is_relative_to(self.root) or
+                staged_directory.is_relative_to(destination) or
+                not staged_directory.is_dir()):
+            raise ConfigurationError('Split staging directory must be within its experiment')
+        file_names = ('flat/split_manifest.json', 'flat/normalization.json',
+                      'sequence/split_manifest.json', 'sequence/normalization.json',
+                      'receipt.json' if origin == 'additional' else 'qualified_origin.json')
+        if {path.relative_to(staged_directory).as_posix() for path in staged_directory.rglob('*') if path.is_file()} != set(file_names):
+            raise ConfigurationError('Incomplete or unexpected staged split artifacts')
+        hashes = {}
+        for name in file_names:
+            artifact = staged_directory / name
+            if artifact.is_symlink() or not artifact.is_file():
+                raise ConfigurationError('Incomplete or symlinked staged split artifact')
+            hashes[name] = _file_sha256(artifact)
+        if origin == 'additional' and hashes['receipt.json'] != receipt_sha256:
+            raise ConfigurationError('Staged receipt digest differs from preparation')
+        if origin == 'qualified' and receipt_sha256 is not None:
+            raise ConfigurationError('Qualified seed cannot carry additional-seed receipt')
+        prepared = {'origin': origin, 'dataset_manifest_sha256': dataset_manifest_sha256,
+                    'directory': relative_dir, 'file_sha256': hashes,
+                    'receipt_sha256': receipt_sha256}
+        canonical_rel = f'splits/seed{seed}.json'
+        with self._locked():
+            data = self.read()
+            existing = data['splits'].get(key)
+            if existing is not None:
+                if existing.get('sha256') != _digest_json(canonical):
+                    raise ConfigurationError('Same-seed split membership conflicts with registered experiment')
+                if existing.get('prepared') != prepared:
+                    raise ConfigurationError('Same-seed prepared artifact provenance differs from registration')
+                # Identical artifact bytes may have been committed by a concurrent worker.
+                return self.require_prepared_split(seed)
+            if destination.exists() or (self.root / canonical_rel).exists():
+                raise ConfigurationError('Unregistered or incomplete split artifact already exists; preserve evidence')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staged_directory.replace(destination)
+            _write_json(self.root / canonical_rel, canonical)
+            data['splits'][key] = {'path': canonical_rel,
+                                   'sha256': _digest_json(canonical), 'prepared': prepared}
+            _write_json(self.manifest_file, data)
+            return self.require_prepared_split(seed)
+
     def publish_model(self, staged: Path, final_path: Path, split_manifest: Mapping[str, Any],
                       *, state_sha256: str, seed: int, split_hash: str) -> None:
         """Publish a fully trained directory, then register it under a short lock."""
@@ -320,7 +432,8 @@ class ExperimentStore:
             if success:
                 execution_dir = self.root / entry['path']
                 output_files = [execution_dir / name for name in
-                                ('resolved_config.json', 'summary.json', 'seed_metrics.csv')]
+                                ('resolved_config.json', 'summary.json', 'seed_metrics.csv',
+                                 'prepared_splits.json')]
                 for pattern in ('per_seed/*.json', 'per_seed/*.npz', 'reports/*.csv'):
                     output_files.extend(sorted(execution_dir.glob(pattern)))
                 entry['output_sha256'] = {

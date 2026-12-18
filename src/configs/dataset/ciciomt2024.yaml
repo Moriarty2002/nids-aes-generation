@@ -11,8 +11,6 @@ clip_ranges:
 params:
   collection_root: ${oc.env:CICIOMT2024_ROOT}
   split_seed: ${seed_roles.split}
-  split_artifact_root: null
-  split_receipts: {}
   id_column: Index
   group_column: Group_ID
   require_explicit_normalization: true

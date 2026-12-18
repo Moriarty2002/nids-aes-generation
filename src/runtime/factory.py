@@ -14,6 +14,7 @@ from core.registry import ATTACKS, DATASETS, NIDS
 from core.seed_roles import role_seed
 from models.base import ModelWrapper
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
+from runtime.experiment import ExperimentStore
 
 _FLATTENING_MODEL_NAMES = frozenset({
     "mlp", "ffn", "dnn", "linear", "logistic_regression",
@@ -101,8 +102,20 @@ def _instantiate_dataset(cfg: Mapping[str, Any], worker_seed: int | None = None)
                 raise ConfigurationError('Dataset split seed differs from worker split role')
             params['split_seed'] = resolved
         if params.get('prepare_split'):
-            raise ConfigurationError('Prepare additional split artifacts explicitly outside workflows')
-        if params.get('split_receipts'):
+            raise ConfigurationError('Split preparation is reserved for the parent experiment service')
+        if cfg.get('experiment_dir') is not None and str(dataset_cfg['name']) == 'ciciomt2024':
+            if params.get('split_receipts') or params.get('split_artifact_root'):
+                raise ConfigurationError('Manual split artifact paths/receipts are unsupported in workflows')
+            split_seed = params.get('split_seed')
+            if split_seed is None:
+                raise ConfigurationError('Registered experiment requires resolved split seed')
+            store = ExperimentStore(cfg['experiment_dir'], dataset='ciciomt2024')
+            committed = store.require_prepared_split(int(split_seed))
+            params['split_artifact_root'] = str(store.root / 'splits' / 'artifacts')
+            if committed['origin'] == 'additional':
+                params['split_receipts'] = {str(split_seed): committed['receipt_sha256']}
+        elif params.get('split_receipts'):
+            # Standalone library fixture controls remain outside workflow execution.
             params['split_receipts'] = {str(k): v for k, v in params['split_receipts'].items()}
     return cls(**params)
 

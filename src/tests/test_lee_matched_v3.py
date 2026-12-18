@@ -69,7 +69,7 @@ def registered_pairs(tmp_path, monkeypatch, request):
                 training=dict(defense_mode='none', strategy='pytorch', epochs=2, batch_size=16,
                               lr=.002, early_stopping_patience=0)),
             experiment_dir=str(experiment), output_dir=str(tmp_path/name),
-            data_split=dict(policy='smoke',test_fraction=.2,validation_fraction=.1 if missing_class else .25),
+            data_split=dict(test_fraction=.2,validation_fraction=.1 if missing_class else .25),
             seed_roles=dict(split=4), budget=dict(name='smoke'), detector=dict(enabled=False))
         role = 'surrogates' if name == 'jmila_surrogate' else 'targets'
         cfg['model']['checkpoint'] = str(experiment/'checkpoints'/role/name/'none'/'seed{seed}'/'nids.pt')

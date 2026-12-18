@@ -27,13 +27,13 @@ from core.provenance import (
     manifest_hash,
     save_split_manifest,
     split_indices,
-    validate_research_split_manifest,
+    validate_split_manifest,
 )
 from runtime.experiment import ExperimentStore
 from core.seed_roles import role_seed
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
-OPTIONS = dict(policy='research', test_fraction=.2, validation_fraction=.2)
+OPTIONS = dict(test_fraction=.2, validation_fraction=.2)
 SEEDS = tuple(range(1, 6))
 
 
@@ -61,7 +61,7 @@ def receipt(tmp_path, *, config_change=None, manifest_change=None, split_options
     (tmp_path / 'training_provenance.json').write_text(json.dumps(dict(
         seed=1, benchmark_protocol_version=2, split_manifest_sha256=manifest_hash(manifest),
         seed_roles={'split': 42}, dataset_identity=manifest['identity'])))
-    config = dict(surrogate_model=dict(checkpoint=str(checkpoint)), budget={'name': options['policy']},
+    config = dict(surrogate_model=dict(checkpoint=str(checkpoint)), budget={'name': 'smoke'},
                   data_split=options, seed_roles={'split': 42, 'surrogate': 1})
     if config_change:
         config_change(config)
@@ -77,7 +77,7 @@ def test_fixed_split_all_replicates_families_and_registry(tmp_path):
             dataset, labels = metadata(tmp_path, flatten)
             split_seed = role_seed({'seed_roles': {'split': 42}}, 'split', seed)
             manifest = create_split_manifest(dataset, labels, split_seed, OPTIONS)
-            validate_research_split_manifest(manifest, labels, dataset)
+            validate_split_manifest(manifest, labels, dataset)
             parts = [manifest[f'{p}_ids'] for p in ('train', 'validation', 'test')]
             assert tuple(map(len, parts)) == (832, 208, 260)
             assert all(not set(parts[a]) & set(parts[b]) for a, b in ((0, 1), (0, 2), (1, 2)))
@@ -130,7 +130,7 @@ def test_load_rejects_identity_or_membership_tampering(tmp_path, change):
 
 
 @pytest.mark.parametrize('kind', ['support', 'coverage', 'fallback', 'groups'])
-def test_research_validator_rejects_forged_policy(tmp_path, kind):
+def test_strict_validator_rejects_forged_metadata(tmp_path, kind):
     dataset, labels = metadata(tmp_path)
     manifest = create_split_manifest(dataset, labels, 42, OPTIONS)
     policy = manifest['split_policy']
@@ -138,7 +138,7 @@ def test_research_validator_rejects_forged_policy(tmp_path, kind):
     elif kind == 'coverage': policy['class_coverage']['test'] = [0]
     elif kind == 'fallback': policy['test_split_algorithm'] = 'random_fallback'
     else: policy['grouped'] = True
-    with pytest.raises(ConfigurationError): validate_research_split_manifest(manifest, labels, dataset)
+    with pytest.raises(ConfigurationError): validate_split_manifest(manifest, labels, dataset)
 
 
 def test_insufficient_declared_class_coverage_fails(tmp_path):
@@ -158,7 +158,7 @@ def test_offline_receipt_returns_exact_train_and_never_repartitions(tmp_path, mo
 
 
 @pytest.mark.parametrize('kind', ['seed', 'test_fraction', 'validation_fraction', 'policy', 'support'])
-def test_offline_receipt_rejects_inconsistent_research_configuration(tmp_path, kind):
+def test_offline_receipt_rejects_split_contradiction(tmp_path, kind):
     def change(config):
         if kind == 'seed': config['seed_roles']['split'] = 99
         elif kind in ('test_fraction', 'validation_fraction'): config['data_split'][kind] = .25
@@ -291,6 +291,50 @@ def test_real_registered_fits_share_ids_and_isolate_states(registered):
         assert len({registered.states[name, seed]['model_state_sha256'] for seed in SEEDS}) == 5
 
 
+
+def test_smoke_training_uses_same_strict_split_as_one_epoch_synthetic_reference(registered, tmp_path):
+    """One bounded synthetic smoke fit; no genuine source or research-scale run."""
+    from workflow.train import train_nids_seed
+    from data.ciciomt2024 import SequenceParquetDataset
+
+    cfg = copy.deepcopy(registered.configs['mlp', 1])
+    cfg['budget'] = {'name': 'smoke'}
+    cfg['seed_roles'] = {'split': 42}
+    cfg['experiment_dir'] = str(tmp_path / 'experiment')
+    cfg['output_dir'] = str(tmp_path / 'smoke_output')
+    cfg['model']['checkpoint'] = str(
+        tmp_path / 'experiment/checkpoints/targets/mlp/none/seed{seed}/nids.pt'
+    )
+    cfg['model']['training']['epochs'] = 1
+    train_nids_seed(config=cfg, seed=99, gpu='cpu')
+    saved_path = Path(cfg['model']['checkpoint'].format(seed=99))
+    trained = torch.load(saved_path, weights_only=False)
+    expected = registered.states['mlp', 1]
+    assert trained['training_budget_profile'] == 'smoke'
+    assert trained['split_manifest_sha256'] == expected['split_manifest_sha256']
+    ds = SequenceParquetDataset(**cfg['dataset']['params'], flatten=True)
+    _, labels = ds.raw_arrays()
+    manifest = load_split_manifest(saved_path.parent / 'split_manifest.json', ds, labels, 42,
+                                   expected_hash=trained['split_manifest_sha256'])
+    for budget in ('smoke', 'research'):
+        caller = copy.deepcopy(cfg)
+        caller['budget']['name'] = budget
+        caller['seed_roles']['target'] = 99
+        allowed = authorized_attack_training_indices(ds, labels, caller, 99, role='model')
+        np.testing.assert_array_equal(allowed, split_indices(manifest, ds, 'train'))
+    # Split suitability never upgrades a smoke-trained checkpoint into research.
+    from workflow.evaluate import evaluate_attack_seed
+    arm = copy.deepcopy(cfg)
+    arm['budget']['name'] = 'research'
+    arm['seed_roles']['target'] = 99
+    arm['attack'] = dict(name='fgsm', params=dict(epsilon=.001),
+                         physical_finalizer='lattice', immutable_features=['DIR', 'FLG'])
+    arm['evaluation'] = dict(max_samples=None, attack_access='whitebox', strict_constraints=True,
+                             strict_multiclass=True, benign_label=0)
+    with pytest.raises(ConfigurationError, match='research-trained target'):
+        evaluate_attack_seed(config=arm, seed=99, gpu='cpu')
+
+
 def lee_config(registered, name):
     config = copy.deepcopy(registered.configs[name, 1])
     config['surrogate_model'] = {**registered.configs['jmila_surrogate', 1]['model'], 'enabled': True}
@@ -417,39 +461,10 @@ def test_evaluation_reload_preserves_full_ordered_test_ids(registered, name):
             evaluate_attack_seed(config=bad, seed=seed, gpu='cpu')
 
 
-CORRECTION_NEGATIVES = ['smoke_caller', 'null_split', 'absent_split', 'omitted_quarter',
-                        'research_caller_smoke_receipt', 'implicit_smoke_policy']
-BAD_FRACTIONS = [float('nan'), float('inf'), -float('inf'), 0., 1., -.1, 1.1, None, 'invalid']
-CORRECTION_POSITIVES = ['explicit', 'default_fractions', 'explicit_quarter', 'null_matching',
-                        'absent_matching', 'compatible_smoke']
-
-
-def _correction_options(case):
-    fraction = .25 if case in {'omitted_quarter', 'explicit_quarter', 'compatible_smoke'} else .2
-    policy = 'smoke' if case in {'research_caller_smoke_receipt', 'compatible_smoke'} else 'research'
-    return dict(policy=policy, test_fraction=fraction, validation_fraction=fraction)
-
-
-def _correction_caller(config, case):
-    config = copy.deepcopy(config)
-    worker = 5
-    config.setdefault('seed_roles', {}).update(target=1, surrogate=1)
-    if case in {'smoke_caller', 'implicit_smoke_policy'}:
-        config['budget']['name'] = 'smoke'
-        config['data_split']['policy'] = 'smoke'
-        if case == 'implicit_smoke_policy': config['data_split'].pop('policy')
-    elif case == 'research_caller_smoke_receipt':
-        config['budget']['name'] = config['data_split']['policy'] = 'research'
-    elif case in {'null_split', 'null_matching'}:
-        config['seed_roles']['split'] = None
-        if case == 'null_matching': worker = 42
-    elif case in {'absent_split', 'absent_matching'}:
-        config['seed_roles'].pop('split')
-        if case == 'absent_matching': worker = 42
-    if case in {'omitted_quarter', 'default_fractions'}:
-        config['data_split'].pop('test_fraction')
-        config['data_split'].pop('validation_fraction')
-    return config, worker
+# The split is strict for both compute budgets. Tests below replace the removed
+# smoke/research *split-policy* compatibility matrix; training/evaluation budgets
+# themselves retain their separate, explicitly tested eligibility controls.
+INVALID_FRACTIONS = [float('nan'), float('inf'), -float('inf'), 0., 1., -.1, 1.1, None, 'invalid']
 
 
 def _artifact_bytes(directory):
@@ -458,161 +473,67 @@ def _artifact_bytes(directory):
             for p in directory.rglob('*') if p.is_file()}
 
 
-@pytest.mark.parametrize('case', CORRECTION_NEGATIVES)
-def test_correction_generator_rejects_protocol_contradictions(tmp_path, case):
-    dataset, labels, cfg, _ = receipt(tmp_path, split_options=_correction_options(case))
-    cfg, worker = _correction_caller(cfg, case)
+@pytest.mark.parametrize('budget', ['smoke', 'research'])
+@pytest.mark.parametrize('fractions', [(.2, .2), (.25, .25)])
+def test_generator_receipt_accepts_independent_compute_budget(tmp_path, monkeypatch, budget, fractions):
+    options = dict(test_fraction=fractions[0], validation_fraction=fractions[1])
+    ds, labels, cfg, manifest = receipt(tmp_path, split_options=options)
+    cfg['budget']['name'] = budget
+    cfg['data_split'] = dict(options)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('generator must reuse classifier TRAIN, not split again')
+    monkeypatch.setattr('core.provenance.create_split_manifest', forbidden)
+    actual = authorized_attack_training_indices(ds, labels, cfg, 5, role='surrogate_model')
+    np.testing.assert_array_equal(actual, split_indices(manifest, ds, 'train'))
+
+
+@pytest.mark.parametrize('budget', ['smoke', 'research'])
+@pytest.mark.parametrize('kind', ['seed', 'test_fraction', 'validation_fraction', 'removed_selector', 'support'])
+def test_generator_receipt_rejects_identity_drift_regardless_of_budget(tmp_path, budget, kind):
+    ds, labels, cfg, manifest = receipt(tmp_path)
+    cfg['budget']['name'] = budget
+    if kind == 'seed':
+        cfg['seed_roles']['split'] = 99
+    elif kind in ('test_fraction', 'validation_fraction'):
+        cfg['data_split'][kind] = .25
+    elif kind == 'removed_selector':
+        cfg['data_split']['policy'] = 'research'
+    else:
+        manifest['split_policy']['class_support']['train']['0'] += 1
+        save_split_manifest(tmp_path / 'split_manifest.json', manifest)
+        (tmp_path / 'training_provenance.json').write_text(json.dumps(dict(
+            seed=1, benchmark_protocol_version=2, split_manifest_sha256=manifest_hash(manifest),
+            seed_roles={'split': 42}, dataset_identity=manifest['identity'])))
     before = _artifact_bytes(tmp_path)
     with pytest.raises(ConfigurationError):
-        authorized_attack_training_indices(dataset, labels, cfg, worker, role='surrogate_model')
+        authorized_attack_training_indices(ds, labels, cfg, 5, role='surrogate_model')
     assert _artifact_bytes(tmp_path) == before
 
 
-@pytest.mark.parametrize('case', CORRECTION_POSITIVES)
-def test_correction_generator_accepts_compatible_protocol(tmp_path, monkeypatch, case):
-    dataset, labels, cfg, manifest = receipt(tmp_path, split_options=_correction_options(case))
-    cfg, worker = _correction_caller(cfg, case)
-    def no_split(*args, **kwargs): raise AssertionError('must use immutable TRAIN receipt')
-    monkeypatch.setattr('core.provenance.create_split_manifest', no_split)
-    actual = authorized_attack_training_indices(dataset, labels, cfg, worker, role='surrogate_model')
-    np.testing.assert_array_equal(actual, split_indices(manifest, dataset, 'train'))
-
-
+@pytest.mark.parametrize('budget', ['smoke', 'research'])
 @pytest.mark.parametrize('name', ['test_fraction', 'validation_fraction'])
-@pytest.mark.parametrize('value', BAD_FRACTIONS)
-def test_correction_generator_rejects_invalid_effective_fractions(tmp_path, name, value):
-    dataset, labels, cfg, _ = receipt(tmp_path)
+@pytest.mark.parametrize('value', INVALID_FRACTIONS)
+def test_generator_receipt_rejects_invalid_fractions(tmp_path, budget, name, value):
+    ds, labels, cfg, _ = receipt(tmp_path)
+    cfg['budget']['name'] = budget
     cfg['data_split'][name] = value
     with pytest.raises(ConfigurationError):
-        authorized_attack_training_indices(dataset, labels, cfg, 5, role='surrogate_model')
+        authorized_attack_training_indices(ds, labels, cfg, 5, role='surrogate_model')
 
 
-@pytest.fixture(scope='module')
-def correction_pairs(registered, tmp_path_factory):
-    """Actual tiny classifier receipts for research/smoke and both fraction recipes."""
-    from workflow.train import train_nids_seed
-    pairs = {}
-    def pair(case):
-        options = _correction_options(case)
-        source_policy = 'smoke' if case == 'smoke_source' else options['policy']
-        key = (options['policy'], options['test_fraction'], source_policy)
-        if key not in pairs:
-            directory = tmp_path_factory.mktemp('g2_e2_correction_pair')
-            configs = {}
-            for name in ('jmila_surrogate', 'mlp'):
-                cfg = copy.deepcopy(registered.configs[name, 1])
-                cfg['experiment_dir'] = str(directory / 'experiment')
-                role = 'surrogates' if name == 'jmila_surrogate' else 'targets'
-                cfg['model']['checkpoint'] = str(directory / 'experiment' / 'checkpoints' / role / name / 'none' / 'seed{seed}' / 'nids.pt')
-                cfg['output_dir'] = str(directory / name)
-                cfg['data_split'] = dict(options)
-                cfg['budget']['name'] = options['policy']
-                if name == 'jmila_surrogate':
-                    cfg['budget']['name'] = cfg['data_split']['policy'] = source_policy
-                train_nids_seed(config=cfg, seed=1, gpu='cpu')
-                configs[name] = cfg
-            cfg = configs['mlp']
-            cfg['surrogate_model'] = {**configs['jmila_surrogate']['model'], 'enabled': True}
-            cfg['detector'] = dict(enabled=True, name='mahalanobis_multilayer_val_calibrated', **POLICIES,
-                params=dict(covariance_ridge=1e-5, score_batch_size=32, preprocessing_magnitude=0.))
-            cfg['dataset']['clip_ranges'] = dict(PL=[0,1500], IAT=[0,1e6], WIN=[0,65535], TTL=[0,255])
-            cfg['evaluation'] = dict(strict_constraints=True, attack_access='transfer')
-            pairs[key] = cfg
-        return copy.deepcopy(pairs[key])
-    return pair
-
-
-@pytest.mark.parametrize('case', CORRECTION_NEGATIVES + ['smoke_source'])
-def test_correction_lee_rejects_before_fit_and_publication(correction_pairs, monkeypatch, case):
-    from workflow.calibrate_detector import calibrate_detector_seed, LeeMultilayerMahalanobis
-    cfg, worker = _correction_caller(correction_pairs(case), case)
-    root = Path(cfg['experiment_dir'])
-    before = _artifact_bytes(root)
-    def no_fit(*args, **kwargs): raise AssertionError('contradiction reached Lee fit')
-    monkeypatch.setattr(LeeMultilayerMahalanobis, 'fit', no_fit)
-    try:
-        with pytest.raises(ConfigurationError): calibrate_detector_seed(config=cfg, seed=worker, gpu='cpu')
-    finally:
-        assert _artifact_bytes(root) == before
-
-
-@pytest.mark.parametrize('name', ['test_fraction', 'validation_fraction'])
-@pytest.mark.parametrize('value', BAD_FRACTIONS)
-def test_correction_lee_rejects_invalid_effective_fractions(correction_pairs, monkeypatch, name, value):
-    from workflow.calibrate_detector import calibrate_detector_seed, LeeMultilayerMahalanobis
-    cfg, worker = _correction_caller(correction_pairs('explicit'), 'explicit')
-    cfg['data_split'][name] = value
-    root = Path(cfg['experiment_dir'])
-    before = _artifact_bytes(root)
-    def no_fit(*args, **kwargs): raise AssertionError('invalid fraction reached Lee fit')
-    monkeypatch.setattr(LeeMultilayerMahalanobis, 'fit', no_fit)
-    try:
-        with pytest.raises(ConfigurationError): calibrate_detector_seed(config=cfg, seed=worker, gpu='cpu')
-    finally:
-        assert _artifact_bytes(root) == before
-
-
-@pytest.mark.parametrize('case', CORRECTION_POSITIVES)
-def test_correction_lee_accepts_and_preserves_train_val_roles(correction_pairs, tmp_path, monkeypatch, case):
-    import shutil
-    from core.provenance import _digest_strings
-    from workflow.calibrate_detector import calibrate_detector_seed, LeeMultilayerMahalanobis
-    # Relocate the complete registered experiment so each accepted calibration
-    # has its own unoccupied immutable detector path and matching classifier bytes.
-    cfg = correction_pairs(case)
-    original = cfg['experiment_dir']
-    destination = tmp_path / 'experiment'
-    shutil.copytree(original, destination)
-    cfg['experiment_dir'] = str(destination)
-    for block in ('model', 'surrogate_model'):
-        cfg[block]['checkpoint'] = cfg[block]['checkpoint'].replace(original, str(destination))
-    cfg, worker = _correction_caller(cfg, case)
-    observed = {}
-    fit, calibrate = LeeMultilayerMahalanobis.fit, LeeMultilayerMahalanobis.calibrate
-    def observe_fit(self, loader, *args, **kwargs):
-        observed['train'] = tuple(loader.dataset.ids)
-        return fit(self, loader, *args, **kwargs)
-    def observe_calibrate(self, clean, adversarial, *args, **kwargs):
-        observed['validation'] = tuple(clean.dataset.ids)
-        assert tuple(adversarial.dataset.ids) == observed['validation']
-        return calibrate(self, clean, adversarial, *args, **kwargs)
-    monkeypatch.setattr(LeeMultilayerMahalanobis, 'fit', observe_fit)
-    monkeypatch.setattr(LeeMultilayerMahalanobis, 'calibrate', observe_calibrate)
-    result = calibrate_detector_seed(config=cfg, seed=worker, gpu='cpu')
-    target = Path(cfg['model']['checkpoint'].format(seed=1))
-    manifest = json.loads(target.with_name('split_manifest.json').read_text())
-    assert observed['train'] == tuple(manifest['train_ids'])
-    saved = torch.load(target.with_name('detector.pt'),weights_only=False)
-    receipt = saved['state_dict']['calibration_receipt']
-    assert observed['validation'] == tuple(receipt['accepted_validation_ids'])
-    assert receipt['validation_ids'] == manifest['validation_ids']
-    assert 0 < len(observed['validation']) < len(manifest['validation_ids'])
-    assert all(c['used_pairs'] > 0 for c in receipt['summary']['per_class'].values())
-    assert not set(manifest['test_ids']) & (set(observed['train']) | set(observed['validation']))
-    saved = torch.load(target.with_name('detector.pt'), weights_only=False)
-    assert saved['validation_membership_sha256'] == _digest_strings(manifest['validation_ids'])
-    assert result['lee_detector_only'] == 1
-    from lee_test_contract import save_synthetic_receipt
-    save_synthetic_receipt('allclass-mlp-'+case,saved)
-
-
-def test_correction_all_114_fixed_research_profiles_remain_compatible(tmp_path):
+def test_metadata_only_detector_protocol_ignores_execution_budget_but_not_split(tmp_path):
     from core.provenance import validate_registered_split_protocol
-    dataset, labels, _, manifest = receipt(tmp_path)
-    manifest = load_split_manifest(tmp_path / 'split_manifest.json', dataset, labels, 42,
-                                   expected_hash=manifest_hash(manifest))
-    root = Path(__file__).resolve().parents[2]
-    # Historical resolved profiles are not in the supplied baseline or public tree.
-    # This evidence-only test can be run with the separately archived profiles.
-    directory = os.environ.get('NIDS_HISTORICAL_RESOLVED_PROFILES')
-    if directory is None:
-        pytest.skip('External historical 114-profile evidence not supplied')
-    paths = sorted(Path(directory).glob('*.json'))
-    assert len(paths) == 114
-    for path in paths:
-        cfg = json.loads(path.read_text())
-        for worker in SEEDS:
-            validate_registered_split_protocol(manifest, cfg, worker)
+    ds, labels, _, manifest = receipt(tmp_path)
+    for budget in ('smoke', 'research'):
+        cfg = {'budget': {'name': budget}, 'data_split': dict(OPTIONS), 'seed_roles': {'split': 42}}
+        validate_registered_split_protocol(manifest, cfg, 7)
+        cfg['data_split']['validation_fraction'] = .25
+        with pytest.raises(ConfigurationError, match='validation_fraction'):
+            validate_registered_split_protocol(manifest, cfg, 7)
+        cfg['data_split']['validation_fraction'] = .2
+        cfg['seed_roles']['split'] = 41
+        with pytest.raises(ConfigurationError, match='split seed'):
+            validate_registered_split_protocol(manifest, cfg, 7)
 
 
 @pytest.mark.parametrize('name', ['a2pm', 'nids_gan', 'tdtce'])
