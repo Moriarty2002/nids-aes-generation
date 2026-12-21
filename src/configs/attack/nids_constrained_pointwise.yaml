@@ -1,7 +1,8 @@
 budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
-# Brockmann et al. (LCN 2025): constrained random candidate followed by
-# Pointwise removal/magnitude minimization; source query caps were for a
-# different flow-feature schema. These normalized NIDS budgets are local.
+# Brockmann et al. (LCN 2025), Sec. IV-C/E: initial constrained random
+# search <=10 queries; successful candidates then undergo Pointwise
+# minimization. Source Pointwise has no specified numerical hyperparameters.
+# Here epsilon/total cap/binary precision are packet-level local choices.
 name: nids_constrained_pointwise
 immutable_features: ${dataset.immutable_features}
 clip_ranges: ${dataset.clip_ranges}
@@ -11,4 +12,4 @@ max_queries: 1000
 binary_steps: 10
 target_label: 0
 variant: "uniform_packet_pointwise_eps${.epsilon}_init${.init_queries}_q${.max_queries}_bs${.binary_steps}"
-physical_finalizer: auto
+physical_finalizer: hard_linf_budget_aware

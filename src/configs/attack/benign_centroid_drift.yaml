@@ -5,6 +5,9 @@ name: benign_centroid_drift
 variant: masked_packet_centroid_v1
 budget_mode: native  # strength is interpolation proportion, NOT an Lp radius
 physical_finalizer: lattice  # canonical discrete PL/WIN/TTL; independent gate is final
+# Shared post-generation physical clipping applies only to changed, applicable
+# fields; independent gatekeeper still validates protocol sentinels and support.
+clip_ranges: ${dataset.clip_ranges}
 immutable_features: [DIR, FLG]
 params:
   strength: 0.2

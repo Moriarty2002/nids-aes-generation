@@ -15,10 +15,13 @@ params:
       locked_features: [2, 4]
       probability: 0.4
   class_patterns: {}
-  max_iterations: 20
+  max_iterations: 50
   patience: 0
   target_label: 0
 # 0 disables early stopping
-physical_finalizer: continuous
+physical_finalizer: lattice
+# Apply the registered physical bounds after author-pattern generation; the
+# source applicability mask protects unchanged non-TCP sentinels.
+clip_ranges: ${dataset.clip_ranges}
 immutable_features: [DIR, FLG]
 checkpoint: "${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt"
