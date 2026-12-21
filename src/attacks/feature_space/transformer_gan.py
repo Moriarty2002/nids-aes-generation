@@ -426,6 +426,10 @@ class TransformerGANAttack(FeatureSpaceAttack):
         valid_tensor = None
         if valid is None:
             raise ConfigurationError("Authoritative occupancy is required")
+        # The registered occupancy mask is immutable source evidence.
+        # Give PyTorch independent storage without changing mask values.
+        if isinstance(valid, np.ndarray):
+            valid = valid.copy()
         valid_tensor = torch.as_tensor(valid, device=device)
         if valid_tensor.dtype != torch.bool or tuple(valid_tensor.shape) != sequences.shape[:2]:
             raise ValueError("valid_mask must have shape [batch, time] and boolean dtype")
