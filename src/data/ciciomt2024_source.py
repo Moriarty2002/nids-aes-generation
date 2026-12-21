@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Iterator
 import weakref
@@ -25,6 +26,7 @@ from core.packet_schema import CICIOMT2024_FIELDS, CICIOMT2024_PAD_VALUES
 from core.provenance import (create_split_manifest, load_split_manifest, manifest_hash,
                              split_indices, validate_split_manifest)
 from .base import NormalizationStats
+from .feature_evidence import FeatureEvidence
 from .pcap_collection import (Collection, Record, checked_path, header_parser,
                               pinned, read_json, require, sha)
 
@@ -288,6 +290,7 @@ class CuratedSource:
         self.sample_ids = dataset.sample_ids
         self.group_ids = dataset.group_ids
         self.collection = None
+        self._feature_evidence = None
         self.closed = False
         self.by_id = None
 
@@ -297,8 +300,21 @@ class CuratedSource:
             self.collection = self.registration.open_collection()
         return self.collection
 
+    def feature_evidence(self):
+        """Explicit feature-space backend; absent opt-in retains PCAP decoding."""
+        require(not self.closed, 'curated source closed')
+        directory = os.environ.get('CICIOMT2024_FEATURE_EVIDENCE_ROOT')
+        if not directory:
+            return None
+        if self._feature_evidence is None:
+            self._feature_evidence = FeatureEvidence(directory, self.registration)
+        return self._feature_evidence
+
     def close(self):
         self.closed = True
+        if self._feature_evidence is not None:
+            self._feature_evidence.close()
+            self._feature_evidence = None
         if self.collection is not None:
             self.collection.close()
             self.collection = None
@@ -548,14 +564,25 @@ def verified_applicability(bound_view: RawSourceView, physical: np.ndarray,
         raise ConfigurationError('EVIDENCE_HOLD: fixed source physical64/occupancy mismatch')
     rows = values.reshape(n, 20, 6)
     applicable = np.empty((n, 20, 6), dtype=np.bool_)
+    try:
+        evidence = bound_view.source.feature_evidence()
+    except Exception as exc:
+        raise ConfigurationError(f'EVIDENCE_HOLD: feature evidence: {exc}') from exc
     for index in range(n):
         try:
-            window = bound_view[index].canonical_window()
-            if (not np.array_equal(window.physical.view(np.uint64), rows[index].view(np.uint64))
-                    or not np.array_equal(window.occupied, real[index])):
-                raise ValueError('registered source physical/occupancy mismatch')
+            if evidence is not None:
+                # Same registered physical64/occupancy row and SOURCE-derived
+                # applicability as the PCAP path, in the bound stable-ID order.
+                applicable[index] = evidence.row(
+                    int(bound_view.rows[index]), rows[index], real[index],
+                    bound_view.reference_digests[index])
+            else:
+                window = bound_view[index].canonical_window()
+                if (not np.array_equal(window.physical.view(np.uint64), rows[index].view(np.uint64))
+                        or not np.array_equal(window.occupied, real[index])):
+                    raise ValueError('registered source physical/occupancy mismatch')
+                applicable[index] = window.applicable
         except Exception as exc:
             raise ConfigurationError(f'EVIDENCE_HOLD: source row {index}: {exc}') from exc
-        applicable[index] = window.applicable
     applicable.setflags(write=False)
     return applicable

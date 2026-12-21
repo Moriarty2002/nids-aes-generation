@@ -127,7 +127,7 @@ def make_miniature(root, mode, tcp_control=False):
             dataset = SequenceParquetDataset(parquet, flatten=layout == 'flat', **options)
             x, y = dataset.raw_arrays()
             for seed in range(1, 6):
-                manifest = create_split_manifest(dataset, y, seed, {'policy': 'research'})
+                manifest = create_split_manifest(dataset, y, seed)
                 folder = root / f'qualification/splits/{layout}/seed-{seed}'
                 mh = manifest_hash(manifest)
                 file_hash = write_json(folder / 'split_manifest.json', manifest)
@@ -370,9 +370,9 @@ def test_additional_seed_commitment(miniature, tmp_path, seed):
         stats = prepared.registered_normalization()
         np.testing.assert_array_equal(stats.mean, valid.mean(axis=0).astype(np.float32))
         np.testing.assert_array_equal(stats.std, np.maximum(valid.std(axis=0), 1e-12).astype(np.float32))
-        assert create_split_manifest(prepared, labels, seed, {'policy': 'research'}) == manifest
+        assert create_split_manifest(prepared, labels, seed) == manifest
         with pytest.raises(ConfigurationError, match='committed curated'):
-            create_split_manifest(prepared, labels, seed + 1, {'policy': 'research'})
+            create_split_manifest(prepared, labels, seed + 1)
         assert prepared.raw_traffic.source.collection is None
     assert source.sha(root / 'manifests/DATASET_MANIFEST.json') == pins['dataset_manifest_sha256']
     with pytest.raises(ValueError, match='never overwrite'):
@@ -427,7 +427,7 @@ def test_factory_resolves_default_worker_seed(miniature):
     with _instantiate_dataset(cfg, 4) as dataset:
         assert dataset.registration.seed == 3
     cfg['dataset']['params']['prepare_split'] = True
-    with pytest.raises(ConfigurationError, match='outside workflows'):
+    with pytest.raises(ConfigurationError, match='parent experiment service'):
         _instantiate_dataset(cfg, 4)
 
 
@@ -444,7 +444,7 @@ def test_committed_checkpoint_metadata(miniature, tmp_path):
                 ds.registration.verify_checkpoint_binding(dict(metadata, **{field: value}), 'sequence')
         ds.registered_split['train_ids'].reverse()
         with pytest.raises(ConfigurationError, match='Registered split identity'):
-            create_split_manifest(ds, ds.raw_arrays()[1], 42, {'policy': 'research'})
+            create_split_manifest(ds, ds.raw_arrays()[1], 42)
 
 
 def test_group_split_rejects_missing_class_support():
@@ -454,24 +454,34 @@ def test_group_split_rejects_missing_class_support():
     dataset = SimpleNamespace(group_ids=tuple(str(i) for i in range(100)),
                               classes=('benign', 'attack'), require_explicit_normalization=True)
     with pytest.raises(ConfigurationError, match='missing a class|missing classes'):
-        create_split_manifest(dataset, labels, 42, {'policy': 'research'})
+        create_split_manifest(dataset, labels, 42)
 
 
 def test_hydra_seed_configuration(miniature, monkeypatch, tmp_path):
     hydra = pytest.importorskip('hydra')
+    from main import _action
+    from runtime.experiment import ExperimentStore
+
     root, _, _, _ = miniature
     monkeypatch.setenv('CICIOMT2024_ROOT', str(root))
-    with dataset_for(miniature, 42, split_artifact_root=tmp_path / 'splits', prepare_split=True) as ds:
-        receipt = ds.registration.receipt_sha256
+    experiment = tmp_path / 'new-experiment'
     with hydra.initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[1] / 'configs'), version_base=None):
-        config = hydra.compose(config_name='config', overrides=['seeds=[1,42]', 'dataset.params.split_artifact_root=' + str(tmp_path / 'splits'),
-            "++dataset.params.split_receipts={42:'" + receipt + "'}"])
+        config = hydra.compose(config_name='config', overrides=[
+            'action=prepare_splits', 'budget=smoke', 'gpu=cpu',
+            'seeds=[31,32]', 'seed_roles.split=42',
+            'experiment_dir=' + str(experiment),
+        ])
     cfg = OmegaConf.to_container(config, resolve=True)
-    cfg['dataset']['params']['flatten'] = False
-    with _instantiate_dataset(cfg, 42) as dataset:
-        assert dataset.registration.receipt_sha256 == receipt
-    with _instantiate_dataset(cfg, 1) as dataset:
-        assert dataset.registration.qualified
+    assert 'split_artifact_root' not in cfg['dataset']['params']
+    assert 'split_receipts' not in cfg['dataset']['params']
+    _action(config)
+    store = ExperimentStore(experiment, dataset='ciciomt2024')
+    assert set(store.read()['splits']) == {'42'}
+    record = store.require_prepared_split(42)
+    assert record['origin'] == 'additional'
+    assert not list((experiment / 'checkpoints').rglob('*.pt'))
+    with _instantiate_dataset(dict(cfg, experiment_dir=str(experiment)), 31) as dataset:
+        assert dataset.registration.receipt_sha256 == record['receipt_sha256']
 
 
 def test_retired_preprocessing_has_no_configuration():
