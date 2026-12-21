@@ -4,7 +4,7 @@ defaults:
 
 name: random_forest
 requires_flatten: true
-checkpoint: null
+checkpoint: "${experiment_dir}/checkpoints/targets/random_forest/${model.training.defense_mode}/seed{seed}/nids.pt"
 
 params:
   n_estimators: 100

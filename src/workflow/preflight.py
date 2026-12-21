@@ -40,6 +40,11 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
     lee = enabled_detector and config['detector'].get('name') == 'mahalanobis_multilayer_val_calibrated'
     if lee:
         validate_config(config['detector'])
+    centroid = str(attack.get('name')) == 'benign_centroid_drift'
+    access = str((config.get('evaluation') or {}).get('attack_access', 'transfer'))
+    if action in {'train_attack', 'evaluate_attack'} and centroid:
+        if access != 'model_independent' or (surrogate and surrogate.get('enabled', True)):
+            raise ConfigurationError('Centroid drift requires model_independent access without a surrogate')
     for seed in seeds:
         if action == 'train_nids':
             path = store.model_path(model['name'],
@@ -73,7 +78,8 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
                                         source_seed, role='surrogate_model')
                 store.require('model', src_path, seed=source_seed)
             if (not registered_native and str(attack.get('name')) in
-                    {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm', 'mirage', 'deepred'}):
+                    {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm',
+                     'benign_centroid_drift', 'mirage', 'deepred'}):
                 attack_seed = role_seed(config, 'attack', seed)
                 generator = store.generator_path(attack['name'], attack.get('variant', 'default'), attack_seed)
                 configured = attack.get('checkpoint', (attack.get('params') or {}).get('checkpoint'))
@@ -118,8 +124,9 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
         elif action == 'train_attack':
             is_tantra = (str(dataset.get('name')) == 'ciciomt2024'
                          and str(attack.get('name')) == 'tantra')
-            access = str((config.get('evaluation') or {}).get('attack_access', 'transfer'))
-            if is_tantra:
+            if centroid:
+                store.require_prepared_split(role_seed(config, 'split', seed))
+            elif is_tantra:
                 if access != 'model_independent' or (surrogate and surrogate.get('enabled', True)):
                     raise ConfigurationError('TANTRA registered TRAIN requires model-independent access')
                 source_seed = role_seed(config, 'target', seed)
@@ -135,7 +142,8 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
                 src_path = store.model_path(surrogate['name'], 'none', source_seed, role='surrogates')
                 store.validate_template(surrogate.get('checkpoint'), src_path,
                                         source_seed, role='surrogate_model')
-            store.require('model', src_path, seed=source_seed)
+            if not centroid:
+                store.require('model', src_path, seed=source_seed)
             generator = store.generator_path(attack['name'], attack.get('variant', 'default'), seed)
             configured = attack.get('checkpoint', (attack.get('params') or {}).get('checkpoint'))
             store.validate_template(configured, generator, seed, role='attack')

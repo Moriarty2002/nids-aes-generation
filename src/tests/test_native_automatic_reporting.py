@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from test_native_recipe_reporting import _fixture
+from test_native_recipe_reporting import _fixture, _refresh_registered_outputs
 from scripts.native_recipe_report import (summarize_native_runs, summarize_comparisons,
                                          write_report, select_completed_executions, _md_value, _md_stat, _md_bound)
 
@@ -17,6 +17,7 @@ def _update_report(run, seed, f):
     obj = json.loads(path.read_text())
     f(obj)
     path.write_text(json.dumps(obj))
+    _refresh_registered_outputs(run.parent.parent)
 
 
 def _registered(root):
@@ -57,6 +58,7 @@ def test_wp1_duplicate_requires_explicit_selection(tmp_path):
     registry['executions']['pgd_copy'] = dict(action='evaluate_attack', status='completed',
         path='executions/pgd_copy', seeds=[1, 2])
     (root / 'experiment_manifest.json').write_text(json.dumps(registry))
+    _refresh_registered_outputs(root)
     with pytest.raises(ValueError, match='duplicate|Duplicate'):
         summarize_comparisons(experiment_dir=root, expected_seeds=[1, 2], discover=True)
     explicit = summarize_comparisons(experiment_dir=root, expected_seeds=[1, 2], runs=runs)
@@ -150,6 +152,7 @@ def _defense_fixture(tmp_path, *, detector=False):
     cfg['model']['training']['defense_mode'] = 'none' if detector else 'trades'
     cfg['detector']['name'] = 'mahalanobis' if detector else 'none'
     (run / 'resolved_config.json').write_text(json.dumps(cfg))
+    _refresh_registered_outputs(root)
     return root, {'clean': runs['pgd'], 'defense': run}
 
 
@@ -226,6 +229,7 @@ def test_wp1_discovery_separates_architectures_and_reports_unfinished(tmp_path):
     registry['executions']['failed'] = dict(action='evaluate_attack',
         path='executions/failed', status='failed', seeds=[1, 2])
     (root / 'experiment_manifest.json').write_text(json.dumps(registry))
+    _refresh_registered_outputs(root)
     report = summarize_comparisons(experiment_dir=root, expected_seeds=[1, 2], discover=True, mode='all')
     assert len(report['attack_groups']) == 2
     assert {g['context'].split('/')[0] for g in report['attack_groups']} == {'mlp', 'cnn'}
@@ -550,6 +554,7 @@ def test_followup_tiny_physical_and_normalized_budget_survive_markdown(tmp_path)
     config = json.loads(config_path.read_text())
     config['attack']['epsilon'] = 1e-8
     config_path.write_text(json.dumps(config))
+    _refresh_registered_outputs(root)
     result = summarize_comparisons(experiment_dir=root, runs=runs, mode='attack',
                                    expected_seeds=[1, 2], reference='pgd')
     group = result['attack_groups'][0]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Mapping
@@ -47,6 +48,29 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Cannot serialize {type(value)!r}")
 
 
+def _effective_constructor_params(model: torch.nn.Module, configured: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize declared architecture hyperparameters against constructor defaults.
+
+    Input dimensions, classes and packet topology are validated separately by
+    the registered dataset/checkpoint contract, not treated as tunable settings.
+    """
+    signature = inspect.signature(type(model))
+    excluded = {'input_dim', 'num_classes', 'sequence_features'}
+    effective = {}
+    for name, parameter in signature.parameters.items():
+        if name in excluded or parameter.kind in (inspect.Parameter.VAR_KEYWORD,
+                                                  inspect.Parameter.VAR_POSITIONAL):
+            continue
+        if name in configured:
+            effective[name] = configured[name]
+        elif parameter.default is not inspect.Parameter.empty:
+            effective[name] = parameter.default
+    # Do not silently drop extra semantic settings accepted through **kwargs.
+    effective.update({key: value for key, value in configured.items()
+                      if key not in excluded and key not in effective})
+    return effective
+
+
 def _load_checkpoint(
     wrapper: ModelWrapper,
     checkpoint: str | Path,
@@ -64,6 +88,16 @@ def _load_checkpoint(
     else:
         data = dict(checkpoint_data)
     if isinstance(wrapper, PyTorchModelWrapper):
+        requested_name = getattr(wrapper, '_requested_model_name', None)
+        if requested_name is not None:
+            saved_params = data.get('model_params')
+            if data.get('model_name') != requested_name or not isinstance(saved_params, Mapping):
+                raise ConfigurationError('Frozen checkpoint lacks matching model architecture identity')
+            requested = _effective_constructor_params(
+                wrapper.model, wrapper._requested_model_params)
+            recorded = _effective_constructor_params(wrapper.model, saved_params)
+            if requested != recorded:
+                raise ConfigurationError('Frozen checkpoint architecture parameters differ from requested model')
         model_state = data.get("model_state")
         if model_state is None:
             raise ConfigurationError(f"Checkpoint {checkpoint} has no PyTorch model_state")

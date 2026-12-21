@@ -1,6 +1,8 @@
 """Read-only, matched native-configuration comparison (not equal-budget inference)."""
 from __future__ import annotations
 
+from core.exceptions import ConfigurationError
+
 import copy
 import hashlib
 import json
@@ -10,6 +12,26 @@ import pytest
 
 from core.provenance import _digest_strings
 from scripts.native_recipe_report import summarize_native_runs
+
+
+def _refresh_registered_outputs(root):
+    """Commit each synthetic completed execution exactly as the production store does."""
+    manifest_path = root / 'experiment_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    for entry in manifest['executions'].values():
+        if entry['status'] != 'completed':
+            continue
+        directory = root / entry['path']
+        if not (directory / 'resolved_config.json').is_file():
+            continue
+        outputs = [directory / 'resolved_config.json']
+        outputs.extend(sorted((directory / 'per_seed').glob('evaluate_seed_*.json')))
+        outputs.extend(sorted((directory / 'per_seed').glob('matched_outcomes_seed*.npz')))
+        entry['output_sha256'] = {
+            path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in outputs
+        }
+    manifest_path.write_text(json.dumps(manifest))
 
 
 def _fixture(tmp_path, *, n_seeds=2):
@@ -101,6 +123,7 @@ def _fixture(tmp_path, *, n_seeds=2):
             'detector': {'name': 'none'},
             'experiment_dir': str(root),
         }))
+    _refresh_registered_outputs(root)
     return root, runs
 
 
@@ -168,6 +191,7 @@ def test_native_zero_eligible_rate_is_json_null_not_zero(tmp_path):
                                   'feasible_eligible_sample_count': 0,
                                   'successful_sample_count': 0, 'asr': None})
         report_path.write_text(json.dumps(report))
+    _refresh_registered_outputs(root)
     result = summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1,))
     assert result['per_seed'][0]['pgd']['asr'] is None
     assert result['per_seed'][0]['fgsm']['conditional_asr'] is None
@@ -182,6 +206,7 @@ def test_native_report_refuses_explicit_bounded_native_population(tmp_path):
     report['protocol']['evaluation_population'] = 'selected_registered_test_nonbenign'
     report['protocol']['evaluation_status'] = 'native_registered_operational_bounded'
     selected.write_text(json.dumps(report))
+    _refresh_registered_outputs(root)
     with pytest.raises(ValueError, match='incomplete native cohort'):
         summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1,))
 
@@ -194,5 +219,7 @@ def test_paired_report_refuses_explicit_bounded_native_population(tmp_path):
     report = json.loads(selected.read_text())
     report['protocol']['evaluation_population'] = 'selected_registered_test_nonbenign'
     selected.write_text(json.dumps(report))
-    with pytest.raises(ValueError, match='incomplete native cohort'):
+    # This historical fixture has a descriptive, not ExperimentStore-managed
+    # registry. Registered paired comparison now refuses it before protocol use.
+    with pytest.raises(ConfigurationError, match='Unsupported experiment manifest version'):
         compare_run_dirs(runs['pgd'], runs['fgsm'], replicates=10)

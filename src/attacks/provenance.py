@@ -70,16 +70,18 @@ def generator_artifact_provenance(
 ) -> dict[str, Any]:
     """Small immutable generator contract, independent of log directories.
 
-    `source_state_sha256` refers only to the *authorized surrogate* when
-    source_role=surrogate_model. A model-independent generator may use its
-    permitted partition's manifest but never receives target model weights.
+    `source_state_sha256` refers only to an authorized surrogate for transfer
+    attacks. Model-independent generators bind a registered TRAIN manifest,
+    not model weights or predictions; dataset-only fitting uses role='dataset'.
     """
-    if source_role not in {'surrogate_model', 'model'} or access_mode not in {'transfer', 'model_independent'}:
+    if source_role not in {'surrogate_model', 'model', 'dataset'} or access_mode not in {'transfer', 'model_independent'}:
         raise ConfigurationError('Unsupported generator provenance source/access mode')
-    if (source_role == 'model') != (access_mode == 'model_independent'):
+    if (source_role == 'surrogate_model') != (access_mode == 'transfer'):
         raise ConfigurationError('Generator source role and model-access policy contradict')
     if source_role == 'surrogate_model' and (not isinstance(source_state_sha256, str) or len(source_state_sha256) != 64):
         raise ConfigurationError('Generator requires exact authorized surrogate-state fingerprint')
+    if source_role != 'surrogate_model' and (source_state_sha256 or source_checkpoint_sha256 is not None):
+        raise ConfigurationError('Model-independent generator must not bind classifier weights or checkpoint bytes')
     if not manifest.get('train_ids'):
         raise ConfigurationError('Generator provenance requires explicit nonempty training IDs')
     attack = training_configuration(attack_config)

@@ -138,10 +138,11 @@ def _action(cfg: DictConfig) -> None:
             prepared = prepare_split_seeds(store, configured, seeds)
             (output_dir / 'prepared_splits.json').write_text(
                 json.dumps(prepared, indent=2, sort_keys=True), encoding='utf-8')
+            store.finish_execution(execution_id, success=True)
         except BaseException:
+            # Hashing the successful output may fail; never leave it 'running'.
             store.finish_execution(execution_id, success=False)
             raise
-        store.finish_execution(execution_id, success=True)
         print(json.dumps({'action': action, 'experiment_dir': str(store.root),
                           'prepared_splits': prepared}, indent=2))
         return
@@ -206,14 +207,14 @@ def _action(cfg: DictConfig) -> None:
     # 4. Freeze the path into the dictionary passed to workers
     config_dict = _resolved_config_dict(cfg)
     config_dict["output_dir"] = resolved_output_dir
-    preflight_action(store, config_dict, action, seeds)
-    if action == 'train_nids' and str(cfg.dataset.name) == 'ciciomt2024':
-        # One parent-owned preparation phase; workers only read committed artifacts.
-        prepare_split_seeds(store, config_dict, seeds)
-
-    # Log and identify even failed invocations, without registering partial weights.
+    # Register after snapshots, before preflight or parent-owned split preparation:
+    # an initialized invocation must leave a failed record even if no worker ran.
     store.record_execution(execution_id, action=action, seeds=seeds, output_dir=output_dir)
     try:
+        preflight_action(store, config_dict, action, seeds)
+        if action == 'train_nids' and str(cfg.dataset.name) == 'ciciomt2024':
+            # One parent-owned preparation phase; workers only read committed artifacts.
+            prepare_split_seeds(store, config_dict, seeds)
         seed_rows = run_seed_jobs(
             target=target, config=config_dict, seeds=seeds, gpus=devices,
             max_workers=workers, logger=run_logger,
@@ -233,12 +234,16 @@ def _action(cfg: DictConfig) -> None:
             first_ckpt = store.model_path(
                 str(cfg.model.name), str(cfg.model.training.defense_mode),
                 role_seed(config_dict, 'target', seeds[0]),
+                role=config_dict['model'].get('artifact_role'),
             )
             store.require('model', first_ckpt, seed=role_seed(config_dict, 'target', seeds[0]))
             meta = json.loads((first_ckpt.parent / 'training_provenance.json').read_text(encoding='utf-8'))
             class_names = meta.get('classes')
         elif action == "train_nids":
-            first_ckpt = store.model_path(str(cfg.model.name), str(cfg.model.training.defense_mode), seeds[0])
+            first_ckpt = store.model_path(
+                str(cfg.model.name), str(cfg.model.training.defense_mode), seeds[0],
+                role=config_dict['model'].get('artifact_role'),
+            )
             store.require('model', first_ckpt, seed=seeds[0])
             meta = json.loads((first_ckpt.parent / 'training_provenance.json').read_text(encoding='utf-8'))
             class_names = meta.get('classes')
@@ -259,14 +264,17 @@ def _action(cfg: DictConfig) -> None:
             reporter.save_aggregated_report(seed_rows, cms)
         
         elif action == "train_nids":
-            curve_files = [store.model_path(str(cfg.model.name), str(cfg.model.training.defense_mode), s).parent / "training_curve.csv" for s in seeds]
+            curve_files = [store.model_path(
+                str(cfg.model.name), str(cfg.model.training.defense_mode), s,
+                role=config_dict['model'].get('artifact_role'),
+            ).parent / "training_curve.csv" for s in seeds]
             reporter.plot_multi_seed_curves(curve_files)
         
+        # Include output hashing/publication in the same failure boundary.
+        store.finish_execution(execution_id, success=True)
     except BaseException:
         store.finish_execution(execution_id, success=False)
         raise
-    else:
-        store.finish_execution(execution_id, success=True)
 
     print(json.dumps({"action": action, "experiment_dir": str(store.root),
                       "output_dir": str(output_dir), "seed_count": len(seed_rows)}, indent=2))

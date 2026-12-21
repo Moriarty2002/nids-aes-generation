@@ -1,6 +1,6 @@
 # Atif & Ali (2026), Section 3.5, drift toward TRAIN benign centroid.
 # NIDS_ADAPTATION: packet-position/field centroid fitted only from authoritative
-# occupied/applicable first-sender TRAIN measurements, no fabricated support.
+# occupied/applicable TRAIN attacker measurements, no fabricated support.
 name: benign_centroid_drift
 variant: masked_packet_centroid_v1
 budget_mode: native  # strength is interpolation proportion, NOT an Lp radius

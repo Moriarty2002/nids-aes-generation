@@ -291,7 +291,7 @@ def test_canonical_finalizer_keeps_raw_optimizer_telemetry_and_costs(flat, targe
                 normalization_mean=mean, normalization_std=std,
                 _source_applicable=synthetic_applicability(mask), _clean_authoritative_physical=clean)
         assert meter.counts.gradient_forward_records == meter.counts.inference_records == 4
-        assert out.queries.tolist() == [0]*4
+        assert out.queries.tolist() == [1]*4
         outputs.append(out)
     assert torch.equal(outputs[0].success_mask, outputs[1].success_mask)
     assert 'physical_projection' not in outputs[0].metadata

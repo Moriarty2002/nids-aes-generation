@@ -31,6 +31,9 @@ from attacks.base import FeatureSpaceAttack
 from attacks.budget_mode import require_finite
 from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32
+from core.exceptions import ConfigurationError
+from core.packet_schema import CICIOMT2024_FIELDS
+from data.ciciomt2024_source import verified_applicability
 from attacks.provenance import (
     authorized_attack_training_indices,
     trained_generator_provenance,
@@ -38,6 +41,7 @@ from attacks.provenance import (
 )
 from core.registry import DATASETS, NIDS, register_attack
 from models.wrapper import PyTorchModelWrapper
+from runtime.factory import _instantiate_dataset
 from orchestrator.device import configure_process_device
 
 
@@ -661,6 +665,7 @@ def _load_classifier_checkpoint(
 def _instantiate_training_dataset(
     config: Mapping[str, Any],
     expected_input_shape: tuple[int, ...],
+    seed: int,
 ) -> Any:
     dataset_config_raw = config.get("dataset")
     if not isinstance(dataset_config_raw, Mapping):
@@ -680,7 +685,9 @@ def _instantiate_training_dataset(
             params["flatten"] = len(expected_input_shape) == 1
     except (TypeError, ValueError):
         pass
-    return constructor(**params)
+    configured = dict(config)
+    configured['dataset'] = {**dataset_config, 'params': params}
+    return _instantiate_dataset(configured, seed)
 
 
 def _forward_targeted_loss(logits: Tensor, labels: Tensor, target_label: int) -> Tensor:
@@ -862,12 +869,15 @@ class TDTCEAttack(FeatureSpaceAttack):
             if name in attack_cfg
         }
         settings = cls(**params)
+        benign_label = int((config.get('evaluation') or {}).get('benign_label', 0))
+        if benign_label != 0 or int(settings.target_label) != benign_label:
+            raise ConfigurationError('TDTCE fitting target must equal registered benign label 0')
 
         classifier_cfg, classifier_checkpoint, surrogate = _load_classifier_checkpoint(
             config, seed, device
         )
         input_shape = tuple(int(value) for value in classifier_checkpoint["input_shape"])
-        dataset = _instantiate_training_dataset(config, input_shape)
+        dataset = _instantiate_training_dataset(config, input_shape, seed)
         raw_features, labels = dataset.raw_arrays()
         raw_features = np.asarray(raw_features)
         if raw_features.dtype != np.float64:
@@ -989,6 +999,13 @@ class TDTCEAttack(FeatureSpaceAttack):
 
         if sequence_length > 20:
             raise ValueError("TDTCE supports the first 20 packet positions")
+        # TRAIN adversarial loss needs the same original-occurrence applicability
+        # as generation. Occupancy and WIN/FLG sentinels are not protocol evidence.
+        if canonical_feature_names != CICIOMT2024_FIELDS or sequence_length != 20:
+            raise ConfigurationError('EVIDENCE_HOLD: TDTCE TRAIN requires canonical first-20 packet source')
+        raw_source = getattr(dataset, 'raw_traffic', None)
+        if raw_source is None:
+            raise ConfigurationError('EVIDENCE_HOLD: registered TDTCE source view required')
         training_dataset = _NormalizedArrayDataset(
             raw_features, labels, train_indices, mean, std, valid_mask, feature_names=feature_names
         )
@@ -1094,9 +1111,20 @@ class TDTCEAttack(FeatureSpaceAttack):
                                          latent_log_variance, predicted_noise, noise, token_valid_mask)
                 reconstruction_loss, kl_loss, noise_loss = (components[k] for k in ('rec','kl','pre'))
 
+                # DataLoader shuffles TRAIN indices; bind each actual batch in
+                # its observed order to immutable physical64, occupancy and IDs.
+                batch_indices = record_indices.numpy()
+                source_physical = np.asarray(raw_features[batch_indices], dtype=np.float64)
+                source_occupied = np.asarray(valid_mask[batch_indices], dtype=np.bool_)
+                source_ids = tuple(str(dataset.sample_ids[int(i)]) for i in batch_indices)
+                bound_source = raw_source.select(batch_indices).bind_reference(
+                    source_physical, source_occupied, source_ids)
+                source_applicable = verified_applicability(
+                    bound_source, source_physical, source_occupied, source_ids)
                 perturbation_mask = settings.victim_packet_perturbation_mask(
                     x_batch_generator, canonical_feature_names, normalization_mean=mean,
                     normalization_std=std, valid_mask=token_valid_mask,
+                    source_applicable=source_applicable,
                 ).bool()
                 for j, name in enumerate(canonical_feature_names):
                     if name in immutable_features:
@@ -1301,6 +1329,8 @@ class TDTCEAttack(FeatureSpaceAttack):
                 or checkpoint.get('source_recipe_status') != self.source_recipe_status):
             raise ValueError('TDTCE checkpoint predates the versioned GI packet algorithm or has different recipe identity; retrain')
         verify_generator_artifact_provenance(checkpoint, getattr(self, 'expected_provenance', None))
+        if checkpoint.get('target_label') != int(self.target_label):
+            raise ConfigurationError('TDTCE fitted target differs from runtime benign target; retrain')
         input_shape = tuple(int(value) for value in checkpoint.get("input_shape", ()))
         model_cfg = dict(checkpoint.get("model_config", {}))
         feature_dim = int(checkpoint.get("feature_dim", model_cfg.get("feature_dim", 0)))
@@ -1399,6 +1429,8 @@ class TDTCEAttack(FeatureSpaceAttack):
             raise ValueError('TDTCE immutable_features differ from trained checkpoint')
 
         configured_target = int(kwargs.get("target_label", self.target_label))
+        if configured_target != int(self._generator_checkpoint['target_label']):
+            raise ConfigurationError('TDTCE generation target differs from fitted target')
         num_classes = int(self._generator_checkpoint["num_classes"])
         if not 0 <= configured_target < num_classes:
             raise ValueError(

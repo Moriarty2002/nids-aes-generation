@@ -28,6 +28,16 @@ from runtime.checkpoints import _strict_json_values
 
 # These properties must be identical for an attack-recipe comparison of a
 # common frozen target. Attack-specific normalization/budget/queries differ.
+# Descriptions distinguish attack mechanism from the broad `transfer` isolation
+# policy. Actual inference/gradient costs come from the saved oracle ledger.
+_TRANSFER_METHOD_MECHANISMS = {
+    'fgsm': 'surrogate gradients for one-step proposals',
+    'a2pm': 'surrogate decision queries for pattern proposals',
+    'nids_constrained_pointwise': 'surrogate decision queries for pointwise search',
+    'tdtce': 'surrogate-gradient offline fitting and surrogate inference during generation',
+    'transformer_gan': 'offline surrogate-output distillation; feed-forward generation',
+}
+
 _MATCHED_PROTOCOL = (
     'source_revision_sha256', 'experiment_id', 'dataset_source_sha256',
     'target_checkpoint_sha256', 'manifest_sha256', 'selected_test_ids_sha256',
@@ -280,6 +290,25 @@ def _within(experiment_dir: Path, relative: str) -> Path:
     return full
 
 
+def _verified_execution_output(directory: Path, entry: dict, relative: str) -> Path:
+    """Authenticate a consumed execution output against its completed registry entry."""
+    commitments = entry.get('output_sha256')
+    if not isinstance(commitments, dict) or relative not in commitments:
+        raise ValueError(f'Completed execution lacks registered output SHA-256 for {relative}')
+    expected = commitments[relative]
+    if not isinstance(expected, str) or len(expected) != 64 or any(
+            character not in '0123456789abcdef' for character in expected):
+        raise ValueError(f'Invalid registered output SHA-256 for {relative}')
+    path = _within(directory, relative)
+    if not path.is_file():
+        raise ValueError(f'Registered execution output is missing: {relative}')
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if digest != expected:
+        raise ValueError(f'Registered execution output SHA-256 mismatch: {relative}')
+    return path
+
+
 def _registered_run(root: Path, registry: dict, path: Path,
                     seeds: tuple[int, ...]) -> tuple[str, dict]:
     directory = Path(path).resolve()
@@ -315,7 +344,8 @@ def select_completed_executions(experiment_dir: Path, *,
             # Explicitly preserve incomplete/mismatched runs as ineligible.
             continue
         directory = _within(root, entry['path'])
-        config = _read_json(directory / 'resolved_config.json')
+        config = _read_json(_verified_execution_output(
+            directory, entry, 'resolved_config.json'))
         if (config.get('budget', {}).get('name') != 'research'
                 or config.get('evaluation', {}).get('strict_constraints') is not True
                 or config.get('evaluation', {}).get('max_samples') is not None):
@@ -326,8 +356,9 @@ def select_completed_executions(experiment_dir: Path, *,
 
 def _load_run(label: str, directory: Path, root: Path, registry: dict,
               seeds: tuple[int, ...]) -> dict:
-    execution_id, _ = _registered_run(root, registry, directory, seeds)
-    config = _read_json(directory / 'resolved_config.json')
+    execution_id, entry = _registered_run(root, registry, directory, seeds)
+    config = _read_json(_verified_execution_output(
+        directory, entry, 'resolved_config.json'))
     if config.get('attack', {}).get('budget_mode', 'native') != 'native':
         raise ValueError('Unbounded experimental treatments cannot enter the native-recipe report')
     if (config.get('budget', {}).get('name') != 'research'
@@ -345,7 +376,8 @@ def _load_run(label: str, directory: Path, root: Path, registry: dict,
         raise ValueError(f'Run {label}: incomplete or unexpected per-seed evaluation report set')
     reports = {}
     for seed in seeds:
-        report = _read_json(directory / 'per_seed' / f'evaluate_seed_{seed}.json')
+        report = _read_json(_verified_execution_output(
+            directory, entry, f'per_seed/evaluate_seed_{seed}.json'))
         p = report.get('protocol', {})
         # Native PCAP runs can share the registered evaluation protocol while
         # selecting a smaller non-benign cohort. Never compare their numbers
@@ -381,10 +413,15 @@ def _load_run(label: str, directory: Path, root: Path, registry: dict,
         reports[seed] = report
     digest = hashlib.sha256(json.dumps(config, sort_keys=True,
                         separators=(',', ':'), default=str).encode('utf-8')).hexdigest()
+    # The producer does not commit environment.json in output_sha256. Retain
+    # optional context, but never misrepresent it as registered evidence.
     environment = (_read_json(directory / 'environment.json')
                    if (directory / 'environment.json').is_file() else None)
     return {'label': label, 'directory': directory, 'execution_id': execution_id,
+            'execution_entry': entry,
             'environment': environment,
+            'environment_identity': ('unregistered_optional_context' if environment is not None
+                                     else 'absent'),
             'config': config, 'config_sha256': digest, 'reports': reports,
             'attack': config.get('attack', {}).get('name'),
             'attack_recipe_digest': hashlib.sha256(json.dumps(config.get('attack'), sort_keys=True,
@@ -452,7 +489,8 @@ def _validated_seed(run: dict, seed: int, root: Path, registry: dict) -> tuple[d
                            and int(e.get('seed', -1)) == int(roles['detector'])
                            for e in registry.get('artifacts', {}).values())):
             raise ValueError(f'Run {run["label"]} seed {seed}: fitted detector checkpoint not registered')
-    arrays = _required_arrays(run['directory'] / 'per_seed' / f'matched_outcomes_seed{seed}.npz')
+    arrays = _required_arrays(_verified_execution_output(
+        run['directory'], run['execution_entry'], f'per_seed/matched_outcomes_seed{seed}.npz'))
     ids = tuple(map(str, arrays['sample_ids'].tolist()))
     if ids != tuple(map(str, canonical['test_ids'])) or _digest_strings(ids) != p.get('selected_test_ids_sha256'):
         raise ValueError(f'Run {run["label"]} seed {seed}: ordered held-out IDs mismatch')
@@ -468,10 +506,14 @@ def _validated_seed(run: dict, seed: int, root: Path, registry: dict) -> tuple[d
         'final_hard_budget': p.get('final_hard_budget'),
         'budget': p.get('final_hard_budget'),
         'attack_access': p['attack_access'],
-        'attack_access_description': ('surrogate-query; no frozen-target query'
-             if p['attack_access'] == 'query'
-             else 'authorized surrogate-gradient transfer; no frozen-target gradient'
-             if p['attack_access'] == 'transfer' else 'model-independent; no frozen-target query'),
+        # `transfer` is an isolation policy, not a claim that every method
+        # obtains surrogate gradients; query and gradient costs are separate.
+        'attack_access_description': (
+            'authorized surrogate transfer; '
+            + _TRANSFER_METHOD_MECHANISMS.get(p['attack_name'], 'method-specific surrogate access')
+            + '; no frozen-target attack access; see separately recorded oracle telemetry'
+            if p['attack_access'] == 'transfer'
+            else 'model-independent; no frozen-target attack access'),
         'attack_name': p['attack_name'],
         'target_defense_mode': p.get('target_defense_mode', 'none'),
         'target_model': report.get('target_model'),
@@ -664,6 +706,7 @@ def _compare_group(runs: list[dict], *, mode: str, root: Path, registry: dict,
           'resolved_config_sha256': by_label[name]['config_sha256'],
           'execution_id': by_label[name]['execution_id'],
           'environment': by_label[name].get('environment'),
+          'environment_identity': by_label[name].get('environment_identity'),
           'access_description': outcomes[0]['attack_access_description'],
           'native_budget_by_seed': [o['final_hard_budget'] for o in outcomes],
           'defense_context': _defense_label(by_label[name]),

@@ -195,10 +195,13 @@ class PGDAttack(FeatureSpaceAttack):
         pred.zero_()
         del logits, pred
 
+        # One clean validation probe on record 0 and one final prediction for each record.
+        inference_queries = np.ones(len(adv), dtype=np.int64)
+        inference_queries[0] += 1
         return AttackResult(
             adversarial=adv,
             success_mask=success,
-            queries=np.zeros(len(adv), dtype=np.int64),
+            queries=inference_queries,
             intrinsic_feasible_mask=np.ones(len(adv), dtype=bool),
             feature_names=self.feature_names or None,
             metadata={

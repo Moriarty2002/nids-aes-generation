@@ -2,7 +2,7 @@
 
 The tables describe the default values in `src/configs/`. Choose a Hydra group with options such as `model=mlp`, `attack=pgd`, `detector=lee_multilayer` or `budget=smoke`. Individual settings can be overridden with `group.field=value`. For training-specific configurations, use `model/training=trades_at` or `model/training=empirical_at`. Hydra resolves expressions such as `${experiment_dir}` when the command runs.
 
-The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack parameter reference](ATTACK_PARAMETERS.md).
+The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack parameter reference](src/attacks/ATTACK_PARAMETERS.md).
 
 ## Global runtime and evaluation parameters
 
@@ -12,16 +12,16 @@ The provided defaults are starting points for configuring experiments, not paper
 | :--- | :--- | :--- |
 | `defaults` | `[{"dataset":"ciciomt2024"},{"model":"mlp"},{"attack":"pgd"},{"budget":"research"},{"detector":"none"},{"surrogate_model":"jmila_surrogate"},"_self_",{"override hydra/job_logging":"disabled"},{"override hydra/hydra_logging":"disabled"}]` | Hydra group composition order, including the selected component and logging configuration. |
 | `action` | `evaluate_attack` | Workflow action. Select from the registered workflow actions. |
-| `gpu` | `cpu` | Device requested for each worker (`cpu`, CUDA device selector). |
-| `gpu_partitions` | `["cpu"]` | Device pool used by the worker scheduler. |
+| `gpu` | `cpu` | Requested device (e.g. `cpu` or `cuda:0`); does not override the worker pool. |
+| `gpu_partitions` | `["cpu"]` | Actual device pool used to dispatch workers, independent of `gpu`. For CUDA workers override both: `gpu=cuda:0 'gpu_partitions=[cuda:0]'`. An explicitly configured CPU pool remains CPU. |
 | `seeds` | `[1,2,3,4,5]` | Identifiers used for repeated worker runs. They do not represent independent data captures. |
 | `parallel_workers` | `5` | Maximum concurrently spawned worker processes. |
 | `progress` | `true` | Terminal reporting mode (`auto`, `on`, `off`). File logging is independent. |
 | `seed_roles.split` | `null` | Fixed split seed, or worker seed when null. |
-| `seed_roles.target` | `null` | Seed for target training. When null, the worker seed is used. |
-| `seed_roles.surrogate` | `null` | Seed for surrogate training. When null, the worker seed is used. |
-| `seed_roles.attack` | `null` | Seed for attack generation. When null, the worker seed is used. |
-| `seed_roles.detector` | `null` | Seed for detector calibration. When null, the worker seed is used. |
+| `seed_roles.target` | `null` | Registered frozen target artifact selected for evaluation; null selects the evaluation worker seed. `train_nids` fitting uses its dispatched worker seed, not this evaluation selector. |
+| `seed_roles.surrogate` | `null` | Registered independent surrogate selected for evaluation or attack provenance; null selects the evaluation worker seed. Surrogate fitting uses its dispatched worker seed. |
+| `seed_roles.attack` | `null` | Attack RNG and registered generator artifact selected during evaluation; null selects the evaluation worker seed. Generator fitting uses its dispatched worker seed. |
+| `seed_roles.detector` | `null` | Registered detector selected for evaluation; null selects the evaluation worker seed. Detector fitting/calibration uses its dispatched worker seed. |
 | `evaluation.batch_size` | `256` | Records processed per attack/evaluation inference batch. |
 | `evaluation.max_samples` | `null` | Optional sample cap for diagnostic runs. Research evaluation uses the full registered TEST partition. |
 | `evaluation.sample_selection_seed` | `0` | Seed selecting consistent TEST IDs when diagnostic sample cap is used. |
@@ -46,7 +46,11 @@ The CICIoMT2024 adapter stores physical `float64` packet fields in the order `(P
 
 ### `dataset/ciciomt2024.yaml` (registered, model-free)
 
-Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historical handoff path is required. `params.split_seed` resolves `${seed_roles.split}` and defaults to the worker seed when the role is null. Seeds 1–5 reuse the frozen qualification; additional seeds require an external `params.split_artifact_root` and seed-to-receipt mapping `params.split_receipts`. `flatten` follows the target architecture in ordinary factory configuration; direct model-free library callers set it explicitly. Both layouts bind the same ordered registered membership and separately committed training-only statistics. No model or native operation is authorized; the ordinary workers reject this dataset before artifacts. No workflow automatically prepares a new split. See the dataset contract for the explicit model-free preparation API and receipt reuse.
+Set `CICIOMT2024_ROOT` to an absolute, intact external curated root; no historical handoff path is required. `params.split_seed` resolves `${seed_roles.split}` and defaults to the worker seed when the role is null. Qualified seeds 1–5 reuse frozen split and TRAIN-only normalization artifacts byte-for-byte; additional seeds use the same strict, budget-independent group-disjoint splitter and TRAIN-only statistics, provided the required class support is achieved.
+
+For registered workflows, the first `action=train_nids` command prepares all distinct requested split seeds in the parent process under its selected `experiment_dir` before model workers start. Optional `action=prepare_splits` performs only the same preparation. `dataset.params.split_artifact_root` and `dataset.params.split_receipts` are not valid workflow inputs. Evaluation, generator and detector consumers only load complete committed experiment-local split artifacts and fail closed otherwise. Both flat and sequence layouts bind the same ordered registered membership while retaining separately committed normalization statistics; `flatten` follows the target architecture in the ordinary factory and must be specified for direct model-free library use.
+
+Automatic split preparation is an accepted implementation contract, not independent authorization of research-scale training, native operations, production numerical compatibility or evaluation release. Existing scientific HOLDs remain in force. See `src/EXPERIMENT_RUNS.md` and `src/data/README_DATASETS.md`.
 
 The retained `clip_ranges` and generic `RuleSet.default()` are active method/calibration operational restrictions, not the registered clean representation contract. Canonical clean views share one checked `CanonicalWindow` constructor using `core.packet_schema.validate_clean_window` with separate decoded applicability and the existing forward32 encoder; no measurement clipping or profile-driven repair is performed. The accepted training-standard-deviation floor is a statistics policy, not measurement clipping. The generic profile still rejects occupied non-TCP WIN/FLG=-1, nine-bit FLG (e.g. 256), and captured PL above 1500 (e.g. 1510). The configured IAT ceiling is also a method bound, not canonical validity. A generic rejection establishes operational incompatibility, not an invalid clean observation. Independent numerical evidence remains required. Production numerical compatibility stays HOLD; no range is broadened.
 

@@ -45,10 +45,10 @@ def test_cw_source_tanh_parameterization_roundtrip_for_bounded_features():
     assert bool(((reconstructed >= lower) & (reconstructed <= upper)).all())
 
 
-def test_tdtce_registered_synthetic_train_reload_and_strict_evaluation(trained_active_pair):
-    """A complete small-budget train -> registered state -> held-out evaluator run."""
+def test_tdtce_unregistered_synthetic_source_cannot_publish_generator(trained_active_pair):
+    """Synthetic Parquet alone cannot authorize protocol-applicable TRAIN gradients."""
     from workflow.train import train_attack_seed
-    from workflow.evaluate import evaluate_attack_seed
+    from core.exceptions import ConfigurationError
     from runtime.experiment import ExperimentStore
     import copy
     config, surrogate, directory = trained_active_pair
@@ -68,12 +68,9 @@ def test_tdtce_registered_synthetic_train_reload_and_strict_evaluation(trained_a
         'checkpoint': str(store.generator_path('tdtce', 'equation_smoke_n6_p4_t2', 4)).replace('seed4.pt','seed{seed}.pt'),
     }
     cfg['output_dir'] = str(directory / 'tdtce_fit')
-    fit = train_attack_seed(config=cfg, seed=4, gpu='cpu')
-    assert store.require('generator', store.generator_path('tdtce', cfg['attack']['variant'], 4), seed=4)
-    cfg['output_dir'] = str(directory / 'tdtce_eval')
-    outcome = evaluate_attack_seed(config=cfg, seed=4, gpu='cpu')
-    assert outcome['full_test_sample_count'] == 8
-    assert outcome['target_adversarial_scored_inference_records'] == outcome['scored_sample_count']
+    with pytest.raises(ConfigurationError, match='registered TDTCE source view required'):
+        train_attack_seed(config=cfg, seed=4, gpu='cpu')
+    assert not store.generator_path('tdtce', cfg['attack']['variant'], 4).exists()
 
 
 def test_nidsgan_unregistered_synthetic_fixture_holds_before_generator_fit(trained_active_pair):

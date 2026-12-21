@@ -26,6 +26,8 @@ from evaluator.statistical import (
     paired_wilcoxon, corrected_repeated_holdout_t,
 )
 from runtime.checkpoints import _strict_json_values
+from runtime.experiment import ExperimentStore
+from core.provenance import _file_sha256
 
 _COMMON_PROTOCOL_KEYS = (
     'source_revision_sha256', 'dataset_source_sha256', 'target_checkpoint_sha256',
@@ -38,6 +40,36 @@ _COMMON_PROTOCOL_KEYS = (
     'query_accounting_policy_version',
     'classification_metric_policy_version', 'split_policy_version',
 )
+
+
+def _registered_comparison_files(directory: Path, reports: dict[int, Path]) -> None:
+    """Fail closed unless a completed registered evaluation commits every consumed byte."""
+    directory = directory.resolve()
+    root = directory.parent.parent
+    if directory.parent != root / 'executions':
+        raise ValueError(f'Paired comparison requires a registered execution directory: {directory}')
+    registry = ExperimentStore(root).read()
+    matches = [entry for entry in registry.get('executions', {}).values()
+               if entry.get('path') == directory.relative_to(root).as_posix()]
+    if len(matches) != 1 or matches[0].get('action') != 'evaluate_attack' or matches[0].get('status') != 'completed':
+        raise ValueError(f'Paired comparison requires a uniquely registered completed evaluation: {directory}')
+    entry = matches[0]
+    seeds = tuple(sorted(reports))
+    if sorted(map(int, entry.get('seeds', ()))) != list(seeds):
+        raise ValueError('Paired comparison execution seed membership differs from registry')
+    commitments = entry.get('output_sha256')
+    if not isinstance(commitments, dict):
+        raise ValueError('Paired comparison requires registered execution output SHA-256 commitments')
+    required = [directory / 'resolved_config.json']
+    for seed in seeds:
+        required.extend((reports[seed], directory / 'per_seed' / f'matched_outcomes_seed{seed}.npz'))
+    for path in required:
+        relative = path.relative_to(directory).as_posix()
+        registered = commitments.get(relative)
+        if (not isinstance(registered, str) or len(registered) != 64
+                or any(char not in '0123456789abcdef' for char in registered)
+                or not path.is_file() or _file_sha256(path) != registered):
+            raise ValueError(f'Paired comparison output SHA-256 missing or mismatched: {relative}')
 
 
 def _seed_reports(root: Path) -> dict[int, Path]:
@@ -173,6 +205,8 @@ def compare_run_dirs(
     left_reports, right_reports = _seed_reports(left), _seed_reports(right)
     if set(left_reports) != set(right_reports) or not left_reports:
         raise ValueError('Run directories must have the same nonempty seed set')
+    _registered_comparison_files(left, left_reports)
+    _registered_comparison_files(right, right_reports)
     per_seed = []
     evaluation_is_strict: bool | None = None
     observed_sources: dict[int, str] = {}

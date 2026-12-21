@@ -368,6 +368,9 @@ class ExperimentStore:
             raise ConfigurationError(f'Generator checkpoint has another writer: {path}') from exc
         os.close(fd)
         try:
+            # The first preflight may predate another writer's publication.
+            # Recheck under the exclusive claim, before the trainer can overwrite bytes.
+            self.preflight_new('generator', path)
             yield
         finally:
             claim.unlink(missing_ok=True)

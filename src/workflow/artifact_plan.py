@@ -14,13 +14,12 @@ from typing import Any, Mapping
 
 from core.exceptions import ConfigurationError
 from core.seed_roles import role_seed, validated_worker_seeds
-from core.provenance import source_revision_sha256
-from attacks.budget_mode import validate_configuration
+from attacks.budget_mode import training_configuration, validate_configuration
 from runtime.experiment import ExperimentStore
 
 _GENERATORS = frozenset({
     'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm',
-    'mirage', 'deepred', 'tantra',
+    'benign_centroid_drift', 'mirage', 'deepred', 'tantra',
 })
 _DEFERRED_GENERATORS = frozenset({'mirage', 'deepred', 'tantra'})
 _LEE = 'mahalanobis_multilayer_val_calibrated'
@@ -81,9 +80,8 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
     access = str((cfg.get('evaluation') or {}).get('attack_access', 'transfer'))
     need_surrogate = access == 'transfer'
     generator_needed = str(attack['name']) in _GENERATORS
-    capability = validate_configuration(attack, action='evaluate_attack')
-    revision_binding_required = (capability['physical_finalizer']['effective'] ==
-                                 'hard_linf_budget_aware')
+    centroid = str(attack['name']) == 'benign_centroid_drift'
+    validate_configuration(attack, action='evaluate_attack')
     detector_enabled = bool(detector.get('enabled', False))
     lee = detector_enabled and detector.get('name') == _LEE
     issues: list[str] = []
@@ -100,12 +98,16 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
             issues.append('Independent surrogate training must use defense_mode=none')
         if training_model.get('checkpoint') != surrogate.get('checkpoint'):
             issues.append('Surrogate training and evaluation checkpoint templates differ')
-    if generator_needed and not need_surrogate and str(attack['name']) != 'tantra':
+    if generator_needed and not need_surrogate and str(attack['name']) not in {'tantra', 'benign_centroid_drift'}:
         issues.append('Offline generator training requires transfer access and an independent surrogate')
     if access == 'model_independent' and surrogate and surrogate.get('enabled', True):
         issues.append('model_independent access cannot keep an enabled surrogate; disable it explicitly')
+    if access == 'model_independent' and str(attack['name']) not in {'benign_centroid_drift', 'tantra'}:
+        issues.append('This attack requires authorized surrogate access; model_independent evaluation is unsupported')
     if str(attack['name']) == 'tantra' and need_surrogate:
         issues.append('TANTRA is model-independent and must not use a surrogate')
+    if centroid and need_surrogate:
+        issues.append('Centroid drift is model-independent and must not use a surrogate')
     if access not in {'transfer', 'model_independent'}:
         issues.append(f'Artifact planner does not support attack_access={access!r}')
     role_map: list[dict[str, int]] = []
@@ -131,9 +133,15 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
                          'attack': attack_seed, 'detector': detector_seed if detector_enabled else -1,
                          'target_split': target_split,
                          'surrogate_split': surrogate_split if need_surrogate else -1})
+        if role_seed(cfg, 'split', worker) != target_split:
+            issues.append(f'Worker {worker}: dataset split does not match target split {target_split}')
         if need_surrogate and target_split != surrogate_split:
             issues.append(f'Worker {worker}: target split {target_split} and independent '
                           f'surrogate split {surrogate_split} differ; set seed_roles.split explicitly')
+        if generator_needed and need_surrogate and role_seed(cfg, 'surrogate', attack_seed) != surrogate_seed:
+            issues.append(f'Worker {worker}: generator seed {attack_seed} would train against a different surrogate seed')
+        if centroid and role_seed(cfg, 'split', attack_seed) != role_seed(cfg, 'split', worker):
+            issues.append(f'Worker {worker}: centroid generator TRAIN split differs from evaluation split')
         if detector_enabled and detector_seed != target_seed:
             issues.append(f'Worker {worker}: detector seed must equal frozen target seed')
 
@@ -142,7 +150,7 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
             role=model.get('artifact_role'))
         add('target', _check_artifact(store, 'model', target_path, target_seed,
                                     template=model.get('checkpoint')))
-        if need_surrogate and surrogate.get('enabled', True):
+        if need_surrogate and surrogate and surrogate.get('enabled', True):
             src_path = store.model_path(surrogate['name'], 'none', surrogate_seed,
                                         role='surrogates')
             add('surrogate', _check_artifact(store, 'model', src_path, surrogate_seed,
@@ -180,17 +188,6 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
                     or target['model_state_sha256'] == source['model_state_sha256']):
                 issues.append(f"Worker {mapping['worker']}: surrogate state is missing or not independent")
 
-    if revision_binding_required:
-        current_revision = source_revision_sha256()
-        for role in ('target', 'surrogate'):
-            for row in records(role):
-                if row['status'] != 'EXISTS_VERIFIED':
-                    continue
-                provenance = json.loads((Path(row['path']).parent / 'training_provenance.json').read_text())
-                if provenance.get('source_revision_sha256') != current_revision:
-                    issues.append(f"{role} seed {row['seed']}: hard-Linf finalizer requires "
-                                  'a checkpoint from the current source revision')
-
     # A registered detector is usable only with the exact target state and its
     # declared training-time fit parameters, not merely a matching seed number.
     for detector_record in records('detector'):
@@ -221,6 +218,7 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
     stages: list[dict[str, Any]] = []
     def add_stage(action: str, role: str, missing: list[dict[str, Any]],
                   *, training_model: Mapping[str, Any] | None = None,
+                  training_attack: Mapping[str, Any] | None = None,
                   fit_detector: bool = False) -> None:
         if not missing:
             return
@@ -230,6 +228,8 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
         stage_cfg['parallel_workers'] = 1  # bounded sequential publication
         if training_model is not None:
             stage_cfg['model'] = deepcopy(dict(training_model))
+        if training_attack is not None:
+            stage_cfg['attack'] = deepcopy(dict(training_attack))
         if role == 'surrogate':
             stage_cfg['detector'] = {'enabled': False, 'name': 'mahalanobis', 'checkpoint': None}
         if role == 'target' and not fit_detector:
@@ -249,6 +249,33 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
         missing_surrogate = [r for r in records('surrogate') if r['status'] == 'MISSING']
         missing_generator = [r for r in records('generator') if r['status'] == 'MISSING']
         missing_detector = [r for r in records('detector') if r['status'] == 'MISSING']
+        # Only a *new* transfer generator fit inherits the attack worker's split
+        # role. Already verified generators retain their registered provenance.
+        if missing_generator and need_surrogate:
+            missing_seeds = {row['seed'] for row in missing_generator}
+            for mapping in role_map:
+                if mapping['attack'] in missing_seeds:
+                    fit_split = role_seed(cfg, 'split', mapping['attack'])
+                    if fit_split != mapping['surrogate_split']:
+                        issues.append(f"Worker {mapping['worker']}: generator TRAIN split "
+                                      f"{fit_split} differs from surrogate TRAIN split "
+                                      f"{mapping['surrogate_split']}; set seed_roles.split explicitly")
+
+        # Unbounded is evaluation-only. Only a native fit with the *same* existing
+        # registry training identity may prepare a missing unbounded generator.
+        training_attack = None
+        if missing_generator and attack.get('budget_mode', 'native') == 'unbounded':
+            native_attack = {**attack, 'budget_mode': 'native'}
+            try:
+                validate_configuration(native_attack, action='train_attack')
+            except ValueError as exc:
+                issues.append(f'Native generator fitting is unsupported: {exc}')
+            else:
+                if training_configuration(native_attack) != training_configuration(attack):
+                    issues.append('Unbounded evaluation has no reusable native generator training '
+                                  'identity; no train_attack stage can be emitted')
+                else:
+                    training_attack = native_attack
         if lee and missing_detector:
             issues.append('Lee detector calibration is postponed: missing registered detector blocks the plan')
         if missing_detector and not missing_target:
@@ -266,7 +293,8 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
                       fit_detector=detector_enabled and not lee)
             add_stage('train_nids', 'surrogate', missing_surrogate,
                       training_model=surrogate_training_model)
-            add_stage('train_attack', 'generator', missing_generator)
+            add_stage('train_attack', 'generator', missing_generator,
+                      training_attack=training_attack)
 
     if issues:
         for artifact in artifacts.values():

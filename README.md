@@ -235,12 +235,12 @@ python src/main.py --help
 
 ## 4. CLI & Configuration Reference
 
-The framework uses Hydra configuration groups under `src/configs/`. Select components with options such as `model=mlp`, `attack=pgd` or `detector=lee_multilayer`, and override individual fields with dotted keys such as `attack.steps=20`. The [configuration reference](docs/CONFIGURATION.md) and [attack parameter reference](docs/ATTACK_PARAMETERS.md) explain the available settings and their defaults. These defaults provide starting configurations and should be selected according to the method and experiment being evaluated.
+The framework uses Hydra configuration groups under `src/configs/`. Select components with options such as `model=mlp`, `attack=pgd` or `detector=lee_multilayer`, and override individual fields with dotted keys such as `attack.steps=20`. The [configuration reference](CONFIGURATION.md) and [attack parameter reference](src/attacks/ATTACK_PARAMETERS.md) explain the available settings and their defaults. These defaults provide starting configurations and should be selected according to the method and experiment being evaluated.
 
 ### Core Global Parameters
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `action` | `str` | `evaluate_attack` | `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, or `evaluate_distribution_stress` (subject to authorization holds). |
+| `action` | `str` | `evaluate_attack` | `prepare_splits` (experiment-local split preparation only), `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, or `evaluate_distribution_stress` (subject to separate scientific authorization holds). |
 | `experiment_dir` | `str / null` | `null` | Registered experiment directory. Initial training can create one, and subsequent actions use its path. |
 | `gpu` / `gpu_partitions` | `str / list` | `cpu` / `[cpu]` | Requested device and worker allocation. |
 | `seeds` | `list[int]` | `[1,2,3,4,5]` | Worker replicates. |
@@ -267,7 +267,7 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 ### Defense & Training Flags (`model.training.*`)
 * `defense_mode` selects `none`, `pgd`, `trades` or `empirical_at` where supported by the model family.
 * Select `model/training=trades_at` for TRADES or `model/training=empirical_at` for scikit-learn empirical augmentation.
-* Training epochs, batches, optimizer settings and validation early stopping are defined by the selected training group. The full parameter list is in [configuration reference](docs/CONFIGURATION.md#model-and-training-parameters).
+* Training epochs, batches, optimizer settings and validation early stopping are defined by the selected training group. The full parameter list is in [configuration reference](CONFIGURATION.md#model-and-training-parameters).
 
 ### Inference-Time Detector Flags (`detector.*`)
 * Use `detector=none` to disable secondary detection or `detector=mahalanobis` to select clean-feature Mahalanobis scoring.
@@ -322,7 +322,7 @@ python src/main.py action=train_nids model=random_forest model/training=empirica
   budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
-Empirical augmentation must use an authorized independently trained source and physically feasible TRAIN candidates. Check the [training parameters](docs/CONFIGURATION.md#model-and-training-parameters) before comparing defense modes.
+Empirical augmentation must use an authorized independently trained source and physically feasible TRAIN candidates. Check the [training parameters](CONFIGURATION.md#model-and-training-parameters) before comparing defense modes.
 
 #### Inference-Time Detector Fitting
 After registering the target and independent source models, fit the Lee multilayer detector on TRAIN statistics and matched VALIDATION pairs:
@@ -407,7 +407,7 @@ The initial training action prints the registered experiment directory. Reuse th
 ### Statistical Protocol
 Registered TRAIN, VALIDATION and TEST memberships are recorded alongside independent target and surrogate checkpoint identities, attack seeds, finalization choices and generation costs. For a fixed registered group-disjoint nominal 64/16/20 split, use `data_split.test_fraction=0.2`, `data_split.validation_fraction=0.2` and `seed_roles.split=42`. The records still come from the same corpus, so running five worker seeds does not make them independent capture groups. Statistical tests and confidence intervals need a suitable sampling design and explicit assumptions about dependence. Synthetic tests and smoke runs are useful for verifying the workflow, but they do not measure genuine-data attack effectiveness.
 
-See the [configuration reference](docs/CONFIGURATION.md) for exact split, query and evaluation controls.
+See the [configuration reference](CONFIGURATION.md) for exact split, query and evaluation controls.
 
 ---
 
@@ -505,6 +505,6 @@ This framework builds upon concepts and foundational implementations from open-s
   * **Paper:** *Theoretically Principled Trade-off between Robustness and Accuracy* - Zhang et al., ICML 2019
   * **Repository:** [https://github.com/yaodongyu/TRADES](https://github.com/yaodongyu/TRADES)
 * **Deep Mahalanobis Detector:**
-  * The `detector=lee_multilayer` configuration fits TRAIN features and calibrates on matched VALIDATION pairs that have passed physical feasibility checks and changed both source and target inputs. See [detector parameters](docs/CONFIGURATION.md#detectors).
+  * The `detector=lee_multilayer` configuration fits TRAIN features and calibrates on matched VALIDATION pairs that have passed physical feasibility checks and changed both source and target inputs. See [detector parameters](CONFIGURATION.md#detectors).
   * **Paper:** *A Simple Unified Framework for Detecting Out-of-Distribution Samples and Adversarial Attacks* - Lee et al., NeurIPS 2018
   * **Repository:** [https://github.com/pokaxpoka/deep_Mahalanobis_detector](https://github.com/pokaxpoka/deep_Mahalanobis_detector)

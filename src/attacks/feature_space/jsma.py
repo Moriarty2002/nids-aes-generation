@@ -227,7 +227,7 @@ class JSMAAttack(FeatureSpaceAttack):
                 # No perturbation means no attack-induced success, even if the
                 # clean model had already misclassified a sample as the target.
                 success_mask=torch.zeros(batch_size, dtype=torch.bool, device=x0.device),
-                queries=np.zeros(batch_size, dtype=np.int64),
+                queries=np.ones(batch_size, dtype=np.int64),
                 intrinsic_feasible_mask=np.ones(batch_size, dtype=bool),
                 feature_names=self.feature_names or None,
                 metadata={
@@ -471,7 +471,7 @@ class JSMAAttack(FeatureSpaceAttack):
         return AttackResult(
             adversarial=adversarial.detach(),
             success_mask=success.detach(),
-            queries=np.zeros(batch_size, dtype=np.int64),
+            queries=np.full(batch_size, 2, dtype=np.int64),
             intrinsic_feasible_mask=np.ones(batch_size, dtype=bool),
             feature_names=self.feature_names or None,
             metadata={

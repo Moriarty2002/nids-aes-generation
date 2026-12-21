@@ -10,8 +10,6 @@ This is not a hard Lp-radius attack or a PCAP-realizability claim.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import inspect
-import json
 from pathlib import Path
 from typing import Any, ClassVar, Mapping
 
@@ -20,16 +18,16 @@ import torch
 
 from attacks.base import FeatureSpaceAttack
 from attacks.provenance import (
-    authorized_attack_training_indices,
-    trained_generator_provenance,
+    generator_artifact_provenance,
     verify_generator_artifact_provenance,
 )
 from attacks.result import AttackResult
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS
-from core.registry import DATASETS, register_attack
-from core.seed_roles import role_seed
+from core.provenance import split_indices, validate_registered_split_protocol
+from core.registry import register_attack
 from data.ciciomt2024_source import verified_applicability
+from runtime.factory import _inject_dynamic_dataset_shape, _instantiate_dataset
 
 _FORMAT_VERSION = 1
 
@@ -49,8 +47,8 @@ def _benign_centroid(
         raise ValueError('Benign centroid requires canonical physical64 and Boolean (20,6) masks')
     if np.any(applicable & ~occupied[..., None]):
         raise ConfigurationError('EVIDENCE_HOLD: applicable padding contradicts occupancy')
-    # The source direction defines endpoint ownership; do not average victim
-    # response packets into the attacker-controllable benign reference.
+    # Under the owner's threat model, the natural flow's first sender is the
+    # attacker. DIR=0 selects that side; DIR itself is not ownership evidence.
     allowed = applicable & occupied[..., None] & (packets[..., 2:3] == 0.0)
     allowed[..., 2] = False  # DIR: fixed, not a drift coordinate
     allowed[..., 4] = False  # FLG: fixed categorical/TCP semantics
@@ -93,39 +91,26 @@ class BenignCentroidDriftAttack(FeatureSpaceAttack):
 
     @classmethod
     def train(cls, *, config: Mapping[str, Any], seed: int, gpu: str) -> dict[str, float]:
-        """Fit a descriptive statistic from the source classifier's TRAIN only.
-
-        ``train_attack`` supplies a registered, independent surrogate solely
-        to attest split/schema provenance. Its weights/outputs are not used.
-        """
+        """Fit a TRAIN-only descriptive statistic, with no classifier access."""
         del gpu
         block = dict(config['attack'])
         params = {key: value for key, value in block.items()
                   if key not in {'name', 'params', 'variant', 'training'}}
         params.update(dict(block.get('params', {})))
         attack = cls(**params)
-        source = config.get('surrogate_model')
-        if not isinstance(source, Mapping) or not source.get('enabled', True) or not source.get('checkpoint'):
-            raise ConfigurationError('train_attack centroid fitting requires a registered surrogate split source')
         if str(config['dataset']['name']) != 'ciciomt2024':
             raise ConfigurationError('Packet centroid fitter requires registered CICIoMT2024 source')
+        if str((config.get('evaluation') or {}).get('attack_access')) != 'model_independent':
+            raise ConfigurationError('Centroid fitting requires model_independent attack access')
+        surrogate = config.get('surrogate_model') or {}
+        if surrogate and surrogate.get('enabled', True):
+            raise ConfigurationError('Centroid fitting must not bind a surrogate')
 
-        # Match the source checkpoint's flat/sequence topology, not a guessed
-        # normalization or a new random split. Only source metadata is read.
-        source_path = Path(str(source['checkpoint']).format(seed=role_seed(config, 'surrogate', seed)))
-        sidecar = source_path.parent / 'training_provenance.json'
-        if not sidecar.is_file():
-            raise ConfigurationError('Missing registered surrogate training provenance')
-        source_meta = json.loads(sidecar.read_text(encoding='utf-8'))
-        shape = tuple(int(v) for v in source_meta['input_shape'])
-        if shape not in {(120,), (20, 6)}:
-            raise ConfigurationError('Surrogate input shape is not the first-20 canonical packet schema')
-        dataset_cfg = dict(config['dataset'])
-        constructor = DATASETS.get(str(dataset_cfg['name']))
-        options = dict(dataset_cfg.get('params', {}))
-        if 'flatten' in inspect.signature(constructor).parameters:
-            options['flatten'] = len(shape) == 1
-        dataset = constructor(**options)
+        # The existing experiment-owned split resolver verifies registration,
+        # identity and TRAIN-only normalization for the model's tensor layout.
+        dataset_config = dict(config)
+        _inject_dynamic_dataset_shape(dataset_config)
+        dataset = _instantiate_dataset(dataset_config, seed)
         try:
             if tuple(dataset.feature_names) != CICIOMT2024_FIELDS:
                 raise ConfigurationError('Dataset feature identity differs from canonical six fields')
@@ -133,8 +118,9 @@ class BenignCentroidDriftAttack(FeatureSpaceAttack):
             if dict(dataset.class_mapping).get('benign') != 0:
                 raise ConfigurationError('Registered benign class mapping must be 0')
             labels = np.asarray(labels, dtype=np.int64)
-            chosen = authorized_attack_training_indices(dataset, labels, config, seed,
-                                                         role='surrogate_model')
+            manifest = dataset.committed_split_manifest()
+            validate_registered_split_protocol(manifest, config, seed)
+            chosen = split_indices(manifest, dataset, 'train')
             benign = chosen[labels[chosen] == attack.target_label]
             if not len(benign):
                 raise ConfigurationError('No benign records in authorized TRAIN partition')
@@ -146,8 +132,8 @@ class BenignCentroidDriftAttack(FeatureSpaceAttack):
             # IDs. No VAL/TEST samples can enter the fit or centroid support.
             for start in range(0, len(benign), 256):
                 indices = benign[start:start + 256]
-                # Preserve the registered source layout when binding the clean
-                # reference. A flat surrogate requires (B, 120), not (B, 20, 6).
+                # Preserve the registered target-compatible layout when binding
+                # clean source evidence, whether flat or sequence.
                 source_batch = np.asarray(original[indices], dtype=np.float64)
                 physical = source_batch.reshape(-1, 20, 6)
                 occupied = np.asarray(dataset.valid_mask)[indices]
@@ -158,9 +144,14 @@ class BenignCentroidDriftAttack(FeatureSpaceAttack):
                 totals += subtotal
                 counts += subcount
             center = np.divide(totals, counts, out=np.zeros_like(totals), where=counts > 0)
-            provenance = trained_generator_provenance(
-                dataset, labels, config, seed, source_role='surrogate_model',
-                input_shape=shape, feature_names=CICIOMT2024_FIELDS)
+            shape = tuple(int(v) for v in np.asarray(original).shape[1:])
+            if shape not in {(120,), (20, 6)}:
+                raise ConfigurationError('Centroid requires first-20 canonical packet layout')
+            provenance = generator_artifact_provenance(
+                manifest=manifest, source_state_sha256='', source_role='dataset',
+                attack_config=config['attack'], seed=seed, input_shape=shape,
+                feature_names=CICIOMT2024_FIELDS,
+                class_mapping=dict(dataset.class_mapping), access_mode='model_independent')
             payload = {
                 'attack_name': cls.attack_name, 'format_version': _FORMAT_VERSION,
                 'seed': int(seed), 'feature_names': CICIOMT2024_FIELDS,

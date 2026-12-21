@@ -29,7 +29,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from attacks.base import FeatureSpaceAttack
 from attacks.result import AttackResult
-from core.registry import DATASETS, register_attack
+from core.registry import register_attack
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
 from core.seed_roles import role_seed
@@ -537,7 +537,7 @@ class TransformerGANAttack(FeatureSpaceAttack):
         cfg["model"] = dict(surrogate_cfg)
         factory._inject_dynamic_dataset_shape(cfg)
         dataset_cfg = dict(cfg["dataset"])
-        dataset = DATASETS.get(str(dataset_cfg["name"])) (**dict(dataset_cfg.get("params", {})))
+        dataset = factory._instantiate_dataset(cfg, seed)
         names = tuple(str(v).upper() for v in dataset.feature_names)
         if names != ("PL", "IAT", "DIR", "WIN", "FLG", "TTL"):
             raise ConfigurationError("Expected canonical six packet fields")

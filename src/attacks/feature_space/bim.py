@@ -168,7 +168,7 @@ class BIMAttack(FeatureSpaceAttack):
         return AttackResult(
             adversarial=adversarial,
             success_mask=success.detach(),
-            queries=np.zeros(len(adversarial), dtype=np.int64),
+            queries=np.ones(len(adversarial), dtype=np.int64),
             intrinsic_feasible_mask=np.ones(len(adversarial), dtype=bool),
             feature_names=self.feature_names or None,
             metadata={

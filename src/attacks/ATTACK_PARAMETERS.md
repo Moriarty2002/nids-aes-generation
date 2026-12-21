@@ -1,10 +1,12 @@
 # Attack parameter reference
 
-The tables below list the fields and default values from `src/configs/attack/*.yaml`. They cover published attack mechanisms and their NIDS-specific adaptations. The defaults are starting values rather than verified optimal settings for CICIoMT2024. Final candidate feasibility is decided by the independent physical gatekeeper. Dataset, model, detector and experiment options are covered in the [configuration reference](CONFIGURATION.md).
+The tables below list the fields and default values from `src/configs/attack/*.yaml`. They cover published attack mechanisms and their NIDS-specific adaptations. The defaults are starting values rather than verified optimal settings for CICIoMT2024. Final candidate feasibility is decided by the independent physical gatekeeper. Dataset, model, detector and experiment options are covered in the [configuration reference](../../CONFIGURATION.md).
 
 ## Budget modes and physical finalization
 
 `budget_mode: native` keeps the method's registered hard perturbation radius, where one exists. The `unbounded` setting removes that radius for supported methods, while physical field ranges, packet ownership, model access and query limits still apply. Setting epsilon to zero does not enable unbounded mode. Some attacks already operate without a hard final Lp radius, and unsupported mode combinations are rejected.
+
+`evaluation.attack_access=transfer` is an isolation policy, not a claim that every transfer method uses gradients. A2PM and NIDS-constrained Pointwise use surrogate decision queries; TDTCE and Transformer-GAN have distinct training-time surrogate dependencies. Oracle inference and gradient costs are separately metered. Model-independent benign centroid drift uses no surrogate or target feedback for generation.
 
 `physical_finalizer: auto` selects the method's default finalization policy. The `continuous` setting does not round to an integer lattice, while `lattice` applies physical rounding and clipping. For compatible hard-Linf attacks, `hard_linf_budget_aware` selects a legal physical candidate within the registered norm budget. This final step does not replace projection inside the optimizer or the independent gatekeeper. Native FGSM uses the budget-aware finalizer by default, and any alternative should be recorded as a separate experimental treatment.
 
@@ -168,6 +170,23 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | `physical_finalizer` | `continuous` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 | `immutable_features` | `["DIR","FLG"]` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `checkpoint` | `${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt` | Registered artifact path, with `{seed}` replaced by the worker seed where applicable. |
+
+### `attack/benign_centroid_drift.yaml`
+
+This model-independent, first-sender-side attack fits an occupied/applicable physical float64 centroid exclusively from registered benign TRAIN records. It makes no surrogate or target-model query during fitting or proposal generation. DIR=0 is treated as attacker-owned under the owner's explicit first-sender threat-model assumption, not as independently authenticated packet ownership. The local YAML cites Atif & Ali (2026), Section 3.5; paper/code parity has not been independently established. The independent physical gatekeeper remains decisive.
+
+| Parameter | Shipped value | Meaning |
+| :--- | :--- | :--- |
+| `name` | `benign_centroid_drift` | Registered model-independent generator. |
+| `variant` | `masked_packet_centroid_v1` | Human-readable checkpoint variant identity. |
+| `budget_mode` | `native` | Interpolation strength is not an Lp radius. |
+| `physical_finalizer` | `lattice` | Physical lattice finalization followed by independent admission. |
+| `immutable_features` | `["DIR","FLG"]` | Immutable directional and flag fields. |
+| `params.strength` | `0.2` | Fraction of the distance toward the fitted benign centroid. |
+| `params.target_label` | `0` | Benign class used for TRAIN centroid fitting. |
+| `checkpoint` | `${experiment_dir}/checkpoints/generators/${attack.name}/${attack.variant}/seed{seed}.pt` | Registered experiment-local generator artifact path. |
+
+Use `evaluation.attack_access=model_independent` with `surrogate_model.enabled=false` for the registered evaluation workflow. This entry does not imply published-method equivalence or a research-qualified result.
 
 ### `attack/nids_gan.yaml`
 

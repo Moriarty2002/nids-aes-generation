@@ -171,7 +171,7 @@ class DeepFoolAttack(FeatureSpaceAttack):
             restore_saved_modes(saved_modes)
         return AttackResult(
             adversarial=current.detach(), success_mask=success.detach(),
-            queries=np.zeros(len(x0), dtype=np.int64),
+            queries=np.ones(len(x0), dtype=np.int64),
             intrinsic_feasible_mask=np.ones(len(x0), dtype=bool),
             feature_names=self.feature_names or None,
             metadata={'attack': self.attack_name, 'algorithm': 'untargeted_nearest_boundary',

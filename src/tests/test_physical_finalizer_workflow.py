@@ -111,18 +111,19 @@ def test_registered_finalizer_ablation_preserves_optimizer_and_costs(native_pair
 
 
 @pytest.mark.parametrize('role',['targets','surrogates'])
-def test_shared_finalizer_refuses_stale_registered_artifacts_before_inference(trained_active_pair,monkeypatch,role):
+def test_shared_finalizer_does_not_require_current_code_revision(trained_active_pair,monkeypatch,role):
     import workflow.evaluate as workflow
-    from core.exceptions import ConfigurationError
     cfg,_,directory=trained_active_pair
     cfg=copy.deepcopy(cfg);cfg['attack']=native('fgsm');cfg['output_dir']=str(directory/'stale')
     load=workflow._load_checkpoint_metadata
-    def stale(path):
+    def older_revision(path):
         result=load(path)
         if role in Path(path).parts:result['source_revision_sha256']='0'*64
         return result
-    def forbidden(*args,**kwargs):raise AssertionError('model inference preceded artifact validation')
-    monkeypatch.setattr(workflow,'_load_checkpoint_metadata',stale)
-    monkeypatch.setattr(PyTorchModelWrapper,'_forward',forbidden)
-    with pytest.raises(ConfigurationError,match='current source revision'):
+    from core.exceptions import ConfigurationError
+    monkeypatch.setattr(workflow,'_load_checkpoint_metadata',older_revision)
+    # This legacy synthetic fixture lacks authoritative PCAP source views.
+    # Source-revision mismatch must no longer be the blocker, while source
+    # attestation must *still* refuse the invalid fixture.
+    with pytest.raises(ConfigurationError,match='registered source view unavailable'):
         evaluate_attack_seed(config=cfg,seed=4,gpu='cpu')

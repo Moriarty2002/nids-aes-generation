@@ -58,7 +58,7 @@ def test_engine_layout_normalizer_costs_and_denominator(target_flat, source_flat
     assert out.metrics['surrogate_generation_gradient_forward_records'] == 4
     assert out.metrics['surrogate_generation_inference_records'] == 4
     assert out.metrics['attack_eligible_sample_count'] == 4
-    assert out.attack_result.queries.tolist() == [0]*4
+    assert out.attack_result.queries.tolist() == [1]*4
     assert out.metrics['asr'] == 0.
     receipt = out.attack_result.metadata['physical_projection']
     assert sum(receipt['counts'].values()) == 4

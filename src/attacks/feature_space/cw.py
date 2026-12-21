@@ -398,7 +398,7 @@ class CWL2Attack(FeatureSpaceAttack):
         return AttackResult(
             adversarial=adversarial.detach(),
             success_mask=success.detach(),
-            queries=np.zeros(batch_size, dtype=np.int64),
+            queries=np.full(batch_size, self.binary_search_steps + 1, dtype=np.int64),
             intrinsic_feasible_mask=np.ones(batch_size, dtype=bool),
             feature_names=self.feature_names or None,
             metadata={

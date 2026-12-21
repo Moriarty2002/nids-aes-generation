@@ -607,7 +607,7 @@ def test_e3_generator_load_rejects_incompatible_contract_before_inference(tmp_pa
     actual = copy.deepcopy(expected)
     actual[field] = 'contradictory registered dependency'
     path = tmp_path / 'seed1.pt'
-    version = {'a2pm': 5, 'nids_gan': 2, 'tdtce': 3}[name]
+    version = {'a2pm': 6, 'nids_gan': 2, 'tdtce': 3}[name]
     torch.save(dict(attack_name=name, format_version=version, seed=1,
                     source_recipe_status='paper_table1_GI_packet_adaptation',
                     artifact_provenance=actual), path)

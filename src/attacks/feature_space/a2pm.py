@@ -27,9 +27,10 @@ from attacks.provenance import (
 )
 from core.registry import DATASETS, register_attack
 from core.seed_roles import role_seed
+from data.ciciomt2024_source import verified_applicability
 from runtime.factory import _instantiate_dataset
 
-_FORMAT_VERSION = 5
+_FORMAT_VERSION = 6
 
 
 def _checkpoint_path(template: str | Path, seed: int) -> Path:
@@ -40,14 +41,38 @@ def _to_numpy(value: Any) -> np.ndarray:
     return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
 
 
-def _fit_patterns(observations: np.ndarray, specs: Sequence[Mapping[str, Any]]) -> list[dict[str, np.ndarray]]:
+def _fit_patterns(observations: np.ndarray, specs: Sequence[Mapping[str, Any]],
+                  applicable: np.ndarray | None = None) -> list[dict[str, np.ndarray]]:
+    """Fit ordered patterns using registered applicable TRAIN measurements."""
     states = []
+    if applicable is not None and applicable.shape != observations.shape:
+        raise ValueError('A2PM pattern applicability shape mismatch')
     for spec in specs:
         values = observations[:, spec['features']]
         if spec['type'] == 'interval':
-            states.append({'minimum': values.min(0), 'maximum': values.max(0)})
+            if applicable is None:
+                states.append({'minimum': values.min(0), 'maximum': values.max(0)})
+                continue
+            minimum = []
+            maximum = []
+            for column in spec['features']:
+                supported = observations[applicable[:, column], column]
+                if not len(supported):
+                    raise ConfigurationError(f'A2PM interval feature {column} has no applicable TRAIN support')
+                minimum.append(supported.min())
+                maximum.append(supported.max())
+            states.append({'minimum': np.asarray(minimum, dtype=np.float64),
+                           'maximum': np.asarray(maximum, dtype=np.float64)})
         else:
-            states.append({'combinations': np.unique(values, axis=0)})
+            # Keep each observed tuple together with its original applicability.
+            # Identical numerical tuples may have different protocol meaning.
+            source_applicable = (applicable[:, spec['features']] if applicable is not None
+                                 else np.ones(values.shape, dtype=np.bool_))
+            pairs = np.concatenate((values, source_applicable.astype(np.float64)), axis=1)
+            distinct = np.unique(pairs, axis=0)
+            width = len(spec['features'])
+            states.append({'combinations': distinct[:, :width],
+                           'combination_applicable': distinct[:, width:].astype(np.bool_)})
     return states
 
 
@@ -85,21 +110,25 @@ def _transform_patterns(values: np.ndarray, specs: Sequence[Mapping[str, Any]],
                     out[row, column] = proposed
         else:
             combinations = np.asarray(state['combinations'])
+            source_applicable = np.asarray(state['combination_applicable'], dtype=np.bool_)
+            if source_applicable.shape != combinations.shape:
+                raise ConfigurationError('A2PM combination source applicability shape mismatch')
             pattern_locks = [columns.index(i) for i in spec.get('locked_features', ())]
             mutable = [i for i in columns if i not in spec.get('locked_features', ())]
             for row in range(len(out)):
-                if not any(permitted[row, i] for i in mutable) or rng.random() >= probability:
+                editable = [columns.index(i) for i in mutable if permitted[row, i]]
+                if not editable or rng.random() >= probability:
                     continue
-                # Immutable coordinates become additional conditional locks;
-                # restoring them after an unconditional draw could invent a tuple.
+                # Only tuples observed with every edited coordinate applicable
+                # can supply that edit. Retain locked non-TCP context untouched.
+                matching_mask = np.all(source_applicable[:, editable], axis=1)
                 locks = sorted(set(pattern_locks) | {j for j,column in enumerate(columns) if not permitted[row,column]})
                 if locks:
-                    matching = np.flatnonzero(np.all(combinations[:, locks] == out[row, np.asarray(columns)[locks]], axis=1))
-                    if not len(matching):
-                        continue
-                    selected = int(rng.choice(matching, size=None, replace=False))
-                else:
-                    selected = int(rng.integers(0, len(combinations), endpoint=False))
+                    matching_mask &= np.all(combinations[:, locks] == out[row, np.asarray(columns)[locks]], axis=1)
+                matching = np.flatnonzero(matching_mask)
+                if not len(matching):
+                    continue
+                selected = int(rng.choice(matching, size=None, replace=False))
                 for column in mutable:
                     if permitted[row, column]:
                         out[row, column] = combinations[selected, columns.index(column)]
@@ -230,6 +259,9 @@ class A2PMAttack(FeatureSpaceAttack):
         cfg=dict(config['attack'])
         params={**dict(cfg.get('params',{})),**{k:v for k,v in cfg.items() if k not in {'name','variant','params','training'}}}
         settings=cls(**params,seed=seed)
+        benign_label = int((config.get('evaluation') or {}).get('benign_label', 0))
+        if benign_label != 0 or int(settings.target_label) != benign_label:
+            raise ConfigurationError('A2PM fitting target must equal registered benign label 0')
         source = config.get('surrogate_model')
         if not isinstance(source, Mapping) or source.get('enabled', True) is False:
             raise ConfigurationError('A2PM requires an independently trained surrogate_model')
@@ -276,7 +308,8 @@ class A2PMAttack(FeatureSpaceAttack):
             label=int(label)
             specs=overrides.get(label,None if label==settings.target_label else settings.patterns)
             class_specs[label]=specs
-            observations=packets[chosen[labels[chosen]==label]][valid[chosen[labels[chosen]==label]]]
+            class_indices=chosen[labels[chosen]==label]
+            observations=packets[class_indices][valid[class_indices]]
             if not len(observations):
                 if specs is not None:
                     raise ValueError(f'Class {label} has no training packet support')
@@ -284,11 +317,26 @@ class A2PMAttack(FeatureSpaceAttack):
             elif not np.isfinite(observations).all():
                 raise ValueError('Nonfinite training packets')
             else:
-                states[label]=None if specs is None else _fit_patterns(observations,specs)
+                applicable = None
+                if specs is not None and any(spec['type'] in {'interval', 'combination'} for spec in specs):
+                    source_view = getattr(dataset, 'raw_traffic', None)
+                    if source_view is None:
+                        raise ConfigurationError('EVIDENCE_HOLD: A2PM pattern fitting requires registered source view')
+                    masks = []
+                    for start in range(0, len(class_indices), 256):
+                        indices = class_indices[start:start + 256]
+                        source_physical = np.asarray(physical[indices], dtype=np.float64)
+                        occupied = valid[indices]
+                        ids = tuple(str(dataset.sample_ids[int(i)]) for i in indices)
+                        bound = source_view.select(indices).bind_reference(source_physical, occupied, ids)
+                        masks.append(verified_applicability(bound, source_physical, occupied, ids))
+                    applicable = np.concatenate(masks, axis=0)[valid[class_indices]]
+                states[label]=None if specs is None else _fit_patterns(observations,specs,applicable)
         origin=trained_generator_provenance(dataset,labels,config,seed,source_role='surrogate_model',input_shape=shape,feature_names=names)
         tensor_states={label:None if state is None else [{k:torch.from_numpy(v.copy()) for k,v in p.items()} for p in state]
                        for label,state in states.items()}
         payload=dict(attack_name='a2pm',format_version=_FORMAT_VERSION,seed=seed,artifact_provenance=origin,
+                     target_label=int(settings.target_label),
                      feature_names=names,input_shape=shape,patterns=settings.patterns,class_patterns=settings.class_patterns,
                      class_specs=class_specs,states=tensor_states,normalization_mean=torch.from_numpy(mean),normalization_std=torch.from_numpy(std))
         path=settings._checkpoint_for_seed(seed)
@@ -308,6 +356,8 @@ class A2PMAttack(FeatureSpaceAttack):
         if state.get('attack_name')!='a2pm' or state.get('format_version')!=_FORMAT_VERSION:
             raise ValueError('Unsupported A2PM checkpoint format; retrain')
         verify_generator_artifact_provenance(state,getattr(self,'expected_provenance',None))
+        if state.get('target_label') != int(self.target_label):
+            raise ConfigurationError('A2PM fitted target differs from runtime benign target; retrain')
         if state.get('seed')!=seed or (self.feature_names and tuple(state['feature_names'])!=tuple(self.feature_names)):
             raise ValueError('A2PM seed/schema mismatch')
         if state['patterns']!=self.patterns or state['class_patterns']!=self.class_patterns:
@@ -363,10 +413,12 @@ class A2PMAttack(FeatureSpaceAttack):
         for j,name in enumerate(self.feature_names):
             if name in set(self.immutable_features)|{'DIR','FLG','FEAT_PAD_MASK'}:
                 permitted[...,j]=False
+        target=int(kwargs.get('target_label',self.target_label))
+        if target != int(self.target_label):
+            raise ConfigurationError('A2PM generation target differs from fitted target')
         adv=original.copy()
         baseline=self._predict(adv,mean,std,valid)
         counts=np.ones(len(labels),np.int64)
-        target=int(kwargs.get('target_label',self.target_label))
         success=baseline==target
         active=~success & np.array([self._states[int(label)] is not None for label in labels])
         rngs={label:[np.random.default_rng(seed) for _ in specs] for label,specs in self._class_specs.items() if specs is not None}

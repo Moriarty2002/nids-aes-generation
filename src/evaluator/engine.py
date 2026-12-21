@@ -1670,12 +1670,12 @@ class EvaluationEngine:
                         )
             surrogate_counts.add(attack_meter.counts)
             # Per-sample plugin counts are *inference record evaluations*.
-            # Gradient forwards have their own category and are not disguised
-            # as black-box score queries. Validate query-based plugin claims
-            # against independently measured inference counts.
-            if (self.attack_model is not None and
-                    (self.attack.query_based or getattr(self.attack, 'attack_name', '') == 'tdtce')):
-                claimed = batch_result.queries
+            # Gradient forwards are separately metered. Every supplied per-record
+            # inference attribution must agree with the independent generation meter;
+            # query-based methods and TDTCE are required to supply it.
+            claimed = batch_result.queries
+            mandatory = self.attack.query_based or getattr(self.attack, 'attack_name', '') == 'tdtce'
+            if self.attack_model is not None and (mandatory or claimed is not None):
                 if claimed is None or np.asarray(claimed).ndim != 1 or (
                     int(np.asarray(claimed).sum()) != attack_meter.counts.inference_records
                 ):

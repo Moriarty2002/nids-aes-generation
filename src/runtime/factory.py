@@ -187,7 +187,11 @@ def _build_model(
 
     model = arch(input_dim=input_dim, num_classes=int(num_classes), **params)
     if isinstance(model, nn.Module):
-        return PyTorchModelWrapper(model, device)
+        wrapper = PyTorchModelWrapper(model, device)
+        # Checked against authenticated checkpoint construction metadata before load.
+        wrapper._requested_model_name = model_name
+        wrapper._requested_model_params = dict(model_cfg.get('params', {}))
+        return wrapper
     if callable(getattr(model, "fit", None)) and callable(getattr(model, "predict", None)):
         return SklearnModelWrapper(model)
     raise ConfigurationError(

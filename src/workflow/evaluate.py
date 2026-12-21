@@ -83,10 +83,11 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     require_action_release(cfg['dataset']['name'], 'evaluate_attack',
                            (cfg['dataset'].get('params') or {}).get('fields') or (),
                            attack_name=cfg['attack']['name'])
-    capability = validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
+    validate_configuration(cfg.get('attack', {}), action='evaluate_attack')
     require_problem_space_review(issubclass(ATTACKS.get(cfg["attack"]["name"]), ProblemSpaceAttack))
-    finalizer_revision = (source_revision_sha256()
-        if capability['physical_finalizer']['effective'] == 'hard_linf_budget_aware' else None)
+    # Source revision remains recorded in evaluation provenance, but frozen
+    # classifier reuse is checked by model/split/schema identities, not a
+    # blanket equality test against the currently edited source tree.
     if (cfg.get('detector') or {}).get('name') == 'mahalanobis_multilayer_val_calibrated':
         validate_config(cfg['detector'])
     device_info = configure_process_device(gpu)
@@ -122,12 +123,11 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     target_cfg = dict(cfg["model"])
     target_ckpt = store.model_path(
         target_cfg['name'], target_cfg.get('training', {}).get('defense_mode', 'none'), target_seed,
+        role=target_cfg.get('artifact_role'),
     )
     store.validate_template(target_cfg.get('checkpoint'), target_ckpt, target_seed, role='model')
     store.require('model', target_ckpt, seed=target_seed)
     target_meta = _load_checkpoint_metadata(target_ckpt)
-    if finalizer_revision is not None and target_meta.get('source_revision_sha256') != finalizer_revision:
-        raise ConfigurationError('Hard-Linf finalization requires target artifacts from the current source revision; retrain')
     if target_meta.get('experiment_id') != store.read()['experiment_id']:
         raise ConfigurationError('Target checkpoint belongs to another experiment version')
     target_split_seed = int((target_meta.get('seed_roles') or {}).get('split', target_seed))
@@ -251,8 +251,6 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         if surrogate_ckpt.resolve() == target_ckpt.resolve():
             raise ConfigurationError('Surrogate and evaluation target resolve to the same checkpoint path')
         surrogate_meta = _load_checkpoint_metadata(surrogate_ckpt)
-        if finalizer_revision is not None and surrogate_meta.get('source_revision_sha256') != finalizer_revision:
-            raise ConfigurationError('Hard-Linf finalization requires surrogate artifacts from the current source revision; retrain')
         if surrogate_meta.get('experiment_id') != store.read()['experiment_id']:
             raise ConfigurationError('Surrogate checkpoint belongs to another experiment version')
         if budget_profile == 'research' and surrogate_meta.get('training_budget_profile') != 'research':
@@ -338,6 +336,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             'Only transfer and model_independent generation are allowed by '
             'the target-isolation contract; target-model white-box access is prohibited'
         )
+    if cfg['attack']['name'] == 'benign_centroid_drift' and access_mode != 'model_independent':
+        raise ConfigurationError('Centroid drift requires model_independent access without a surrogate')
     if access_mode == 'transfer':
         if surrogate_wrapper is None:
             raise ConfigurationError('Transfer attack requires an explicitly configured surrogate_model')
@@ -354,7 +354,8 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # Never pass the frozen target's model state to an attack. The surrogate's
     # checkpoint is already verified independently above.
     if str(cfg['attack']['name']) in {'amd_gan', 'transformer_gan', 'nids_gan', 'tdtce', 'a2pm', 'benign_centroid_drift', 'mirage', 'deepred'}:
-        source_role = 'surrogate_model' if surrogate_meta is not None else 'model'
+        source_role = ('dataset' if cfg['attack']['name'] == 'benign_centroid_drift'
+                       else 'surrogate_model' if surrogate_meta is not None else 'model')
         source_manifest = surrogate_manifest if surrogate_meta is not None else manifest
         source_digest = surrogate_digest if surrogate_meta is not None else ''
         source_checkpoint_digest = _file_sha256(surrogate_ckpt) if surrogate_meta is not None else None

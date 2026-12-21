@@ -516,9 +516,14 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     store = ExperimentStore(cfg.get('experiment_dir'), dataset=cfg['dataset']['name'])
     native_tantra = (str(cfg['dataset']['name']).lower() == 'ciciomt2024'
                      and attack_name == 'tantra')
+    centroid = attack_name == 'benign_centroid_drift'
     has_surrogate = (isinstance(cfg.get('surrogate_model'), Mapping)
                      and cfg['surrogate_model'].get('enabled', True))
-    if native_tantra:
+    if centroid:
+        if has_surrogate or str((cfg.get('evaluation') or {}).get('attack_access')) != 'model_independent':
+            raise ConfigurationError('Centroid fitting requires model_independent access without a surrogate')
+        store.require_prepared_split(role_seed(cfg, 'split', seed))
+    elif native_tantra:
         if has_surrogate:
             raise ConfigurationError('TANTRA model-independent fitting must not bind a surrogate')
         source_role = 'model'
@@ -538,9 +543,10 @@ def train_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             raise ConfigurationError('Offline generator requires surrogate_model.checkpoint')
         source_seed = role_seed(cfg, 'surrogate', seed)
         source_path = store.model_path(source_cfg['name'], 'none', source_seed, role='surrogates')
-    store.validate_template(source_cfg['checkpoint'], source_path, source_seed, role=source_role)
-    store.require('model', source_path, seed=source_seed)
-    cfg[source_role] = {**dict(source_cfg), 'checkpoint': str(source_path)}
+    if not centroid:
+        store.validate_template(source_cfg['checkpoint'], source_path, source_seed, role=source_role)
+        store.require('model', source_path, seed=source_seed)
+        cfg[source_role] = {**dict(source_cfg), 'checkpoint': str(source_path)}
     # The generator's stable path is shared by training and evaluation.
     attack_cfg = cfg['attack']
     variant = str(attack_cfg.get('variant', 'default'))

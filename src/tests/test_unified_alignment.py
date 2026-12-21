@@ -160,7 +160,7 @@ def test_method_yaml_inventory_matches_current_native_settings():
 
 def test_a2pm_old_checkpoint_fails_closed_after_pattern_policy_change(tmp_path):
     from attacks.feature_space.a2pm import _FORMAT_VERSION
-    assert _FORMAT_VERSION==5
+    assert _FORMAT_VERSION==6
     checkpoint=tmp_path/'a2pm.pt'; torch.save(dict(attack_name='a2pm',format_version=4,seed=1),checkpoint)
     attack=A2PMAttack(feature_names=NAMES,checkpoint=str(checkpoint))
     with pytest.raises(ValueError,match='format'): attack._load_patterns(1)

@@ -1,7 +1,6 @@
 """Focused model-free fidelity and source-contract tests for benign centroid drift."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -209,34 +208,46 @@ def test_train_attack_checkpoint_uses_only_authorized_train_benign(monkeypatch, 
         def close(self):
             pass
 
-    def dataset_constructor(*, flatten=False):
-        return Dataset(flatten=flatten)
+    def _shape(cfg):
+        cfg['dataset']['params']['flatten'] = layout == 'flat'
 
-    monkeypatch.setattr(method.DATASETS, 'get', lambda name: dataset_constructor)
-    seen = []
+    def _dataset(cfg, seed):
+        assert seed == 7
+        assert cfg['dataset']['params']['flatten'] == (layout == 'flat')
+        return Dataset(flatten=layout == 'flat')
 
-    def authorized(dataset, labels, config, seed, *, role):
-        seen.append((role, seed))
+    def _split(manifest, dataset, partition):
+        assert partition == 'train'
         return np.array([0, 1, 3], dtype=np.int64)
 
-    monkeypatch.setattr(method, 'authorized_attack_training_indices', authorized)
-    monkeypatch.setattr(method, 'trained_generator_provenance', lambda *args, **kw: {'train': 'only'})
+    def _provenance(**kwargs):
+        assert kwargs['source_role'] == 'dataset'
+        assert kwargs['access_mode'] == 'model_independent'
+        assert kwargs['input_shape'] == ((120,) if layout == 'flat' else (20, 6))
+        return {'train': 'only', 'source_role': 'dataset'}
+
+    Dataset.committed_split_manifest = lambda self: {'seed': 7, 'train_ids': ['id0', 'id1', 'id3']}
+    monkeypatch.setattr(method, '_inject_dynamic_dataset_shape', _shape)
+    monkeypatch.setattr(method, '_instantiate_dataset', _dataset)
+    monkeypatch.setattr(method, 'split_indices', _split)
+    monkeypatch.setattr(method, 'validate_registered_split_protocol',
+                        lambda manifest, config, seed: None)
+    monkeypatch.setattr(method, 'generator_artifact_provenance', _provenance)
     monkeypatch.setattr(method, 'verified_applicability',
                         lambda bound, physical, occupied, ids: applicable[bound.indices])
-    root = tmp_path / 'surrogate'
-    root.mkdir()
-    (root / 'training_provenance.json').write_text(json.dumps({'input_shape': [120] if layout == 'flat' else [20, 6]}))
     destination = tmp_path / 'centroid_{seed}.pt'
     config = {
         'attack': {'name': 'benign_centroid_drift', 'checkpoint': str(destination),
                    'params': {'strength': .2}},
         'dataset': {'name': 'ciciomt2024', 'params': {}},
-        'surrogate_model': {'enabled': True, 'checkpoint': str(root / 'surrogate.pt')},
-        'seed_roles': {'surrogate': None},
+        'model': {'name': 'mlp', 'requires_flatten': layout == 'flat'},
+        'surrogate_model': {'enabled': False},
+        'evaluation': {'attack_access': 'model_independent'},
+        'seed_roles': {'split': 7},
     }
     metrics = BenignCentroidDriftAttack.train(config=config, seed=7, gpu='cpu')
     payload = torch.load(str(destination).format(seed=7), map_location='cpu', weights_only=True)
-    assert seen == [('surrogate_model', 7)]
+    assert payload['artifact_provenance']['source_role'] == 'dataset'
     assert metrics['benign_centroid_train_flows'] == 2
     assert payload['support_counts'][0, 0] == 2
     assert payload['support_counts'][0, 3] == 1

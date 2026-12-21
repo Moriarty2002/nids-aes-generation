@@ -372,7 +372,7 @@ def test_tdtce_reverse_generation_protects_victim_before_masked_surrogate(flat):
     attack=TDTCEAttack(feature_names=NAMES,immutable_features=('DIR','FLG'),timesteps=2,batch_size=2)
     attack._generator_checkpoint=dict(input_shape=list(x.shape[1:]),feature_names=NAMES,
         immutable_features=['DIR','FLG'],is_flattened_sequence=flat,sequence_length=20,
-        feature_dim=6,num_classes=3,model_config=dict(timesteps=2))
+        feature_dim=6,num_classes=3,target_label=0,model_config=dict(timesteps=2))
     attack._vae=VAE()
     attack._tdiT=Noise()
     attack._load_generator=lambda device,seed:None
