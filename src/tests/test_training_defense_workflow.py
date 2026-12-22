@@ -13,7 +13,9 @@ import torch
 from core.dual_representation import encode_normalized32
 from core.provenance import _digest_strings, _file_sha256
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import unregistered_pair
+
+pytestmark = pytest.mark.held_workstream
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
 
@@ -36,10 +38,10 @@ def empirical_config(config, directory):
 
 
 @pytest.mark.parametrize('mode', ['pgd', 'trades'])
-def test_registered_robust_training_uses_train_and_clean_validation_only(trained_active_pair, monkeypatch, mode):
+def test_registered_robust_training_uses_train_and_clean_validation_only(unregistered_pair, monkeypatch, mode):
     from workflow.train import train_nids_seed
     from defenses import robust_optimization as r
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = copy.deepcopy(cfg)
     cfg['seed_roles'] = dict(split=4, target=7, surrogate=4, attack=13)
     cfg['model']['checkpoint'] = str(directory/'experiment'/'checkpoints'/'targets'/'mlp'/mode/'seed{seed}'/'nids.pt')
@@ -81,12 +83,12 @@ def test_registered_robust_training_uses_train_and_clean_validation_only(trained
 
 
 @pytest.mark.parametrize('malformed', [False, True])
-def test_registered_empirical_admission_membership_provenance_and_actual_costs(trained_active_pair, monkeypatch, malformed):
+def test_registered_empirical_admission_membership_provenance_and_actual_costs(unregistered_pair, monkeypatch, malformed):
     from attacks.base import AttackResult
     from attacks.feature_space.trades import TRADESAttack
     from workflow.train import train_nids_seed
     from defenses import empirical_at as eat
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = empirical_config(cfg, directory)
     observed = {}; selected = []; accepted = []; costs = []
     fit_source = eat.train_classifier
@@ -181,12 +183,12 @@ def test_registered_empirical_admission_membership_provenance_and_actual_costs(t
 
 
 @pytest.mark.parametrize('magnitude', [0., .001])
-def test_registered_lee_fit_validation_reload_and_frozen_feature_isolation(trained_active_pair, monkeypatch, magnitude):
+def test_registered_lee_fit_validation_reload_and_frozen_feature_isolation(unregistered_pair, monkeypatch, magnitude):
     from workflow.calibrate_detector import calibrate_detector_seed
     from workflow.evaluate import evaluate_attack_seed
     from runtime.experiment import ExperimentStore
     from attacks.feature_space.fgsm import FGSMAttack
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = copy.deepcopy(cfg)
     cfg['dataset'].update(immutable_features=['DIR','FLG'], clip_ranges=dict(PL=[0,1500], IAT=[0,1e6], WIN=[0,65535], TTL=[0,255]))
     cfg['detector'] = dict(enabled=True, name='mahalanobis_multilayer_val_calibrated',
@@ -223,7 +225,7 @@ def test_registered_lee_fit_validation_reload_and_frozen_feature_isolation(train
     assert metrics['target_detector_clean_gradient_forward_records'] == (len(manifest['test_ids'])*2 if magnitude else 0)
 
 
-def test_f4_inventory_separates_original_multilayer_and_single_layer_diagnostic():
+def test_inventory_separates_original_multilayer_and_single_layer_diagnostic():
     import csv
     path = Path(__file__).resolve().parents[1]/'attacks'/'PRIMARY_METHOD_FIDELITY.csv'
     rows = {r['method']: r for r in csv.DictReader(path.open())}
@@ -231,11 +233,11 @@ def test_f4_inventory_separates_original_multilayer_and_single_layer_diagnostic(
     assert rows['mahalanobis_multilayer_val_calibrated']['publication_role'] == 'defense_only'
 
 
-def test_lee_registered_identical_target_weights_are_not_an_independent_source(trained_active_pair):
+def test_lee_registered_identical_target_weights_are_not_an_independent_source(unregistered_pair):
     from workflow.train import train_nids_seed
     from workflow.calibrate_detector import calibrate_detector_seed
     from core.exceptions import ConfigurationError
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = copy.deepcopy(cfg)
     source = copy.deepcopy(cfg)
     source['model']['artifact_role'] = 'surrogates'
@@ -278,11 +280,11 @@ def test_empirical_unregistered_membership_rejected_before_source_fit(tmp_path, 
     assert not list(tmp_path.iterdir())
 
 
-def test_empirical_tiny_physical_truth_survives_source_augmentation(trained_active_pair, monkeypatch):
+def test_empirical_tiny_physical_truth_survives_source_augmentation(unregistered_pair, monkeypatch):
     import pandas as pd
     from attacks.feature_space.trades import TRADESAttack
     from workflow.train import train_nids_seed
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = empirical_config(cfg, directory)
     reader = pd.read_parquet
     def tiny_reader(path):
@@ -306,12 +308,12 @@ def test_empirical_tiny_physical_truth_survives_source_augmentation(trained_acti
 
 
 @pytest.mark.parametrize('kind', ['poison_baseline', 'adaptive_queries'])
-def test_empirical_cannot_redefine_pristine_truth_or_invent_record_costs(trained_active_pair, monkeypatch, kind):
+def test_empirical_cannot_redefine_pristine_truth_or_invent_record_costs(unregistered_pair, monkeypatch, kind):
     from attacks.base import AttackResult
     from attacks.feature_space.trades import TRADESAttack
     from core.exceptions import ConfigurationError
     from workflow.train import train_nids_seed
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = empirical_config(cfg, directory)
     def malicious(self, x, y, **kw):
         physical = kw['_clean_authoritative_physical']
@@ -353,11 +355,11 @@ def _corrupt_mask_factory(original, corruption):
     return instantiate
 
 
-def test_corrections_review_registered_pgd_refuses_nonprefix(trained_active_pair, monkeypatch):
+def test_registered_pgd_refuses_nonprefix(unregistered_pair, monkeypatch):
     """Reconstructed registered control; no reviewer-owned probe file was supplied."""
     import workflow.train as workflow
     from core.exceptions import ConfigurationError
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = copy.deepcopy(cfg)
     cfg['model']['training'].update(defense_mode='pgd', pgd_steps=1, pgd_epsilon=.01, pgd_alpha=.005)
     cfg['model']['checkpoint'] = str(directory/'experiment'/'checkpoints'/'targets'/'mlp'/'pgd'/'seed{seed}'/'nids.pt')
@@ -367,12 +369,12 @@ def test_corrections_review_registered_pgd_refuses_nonprefix(trained_active_pair
     assert not Path(cfg['model']['checkpoint'].format(seed=7)).exists()
 
 
-def test_corrections_review_registered_lee_refuses_integer_two(trained_active_pair, monkeypatch):
+def test_registered_lee_refuses_integer_two(unregistered_pair, monkeypatch):
     """Reconstructed integer-to-bool laundering control."""
     import workflow.calibrate_detector as workflow
     from runtime.experiment import ExperimentStore
     from core.exceptions import ConfigurationError
-    cfg, _, directory = trained_active_pair
+    cfg, _, directory = unregistered_pair
     cfg = copy.deepcopy(cfg)
     cfg['dataset'].update(immutable_features=['DIR','FLG'], clip_ranges=dict(PL=[0,1500], IAT=[0,1e6], WIN=[0,65535], TTL=[0,255]))
     cfg['detector'] = dict(enabled=True, name='mahalanobis_multilayer_val_calibrated',
@@ -386,14 +388,14 @@ def test_corrections_review_registered_lee_refuses_integer_two(trained_active_pa
 
 @pytest.mark.parametrize('route', ['pgd', 'trades', 'empirical', 'lee'])
 @pytest.mark.parametrize('corruption', ['nonprefix', 'two', 'nan', 'missing', 'one_column', 'wrong_n', 'wrong_t'])
-def test_corrections_bad_mask_rejects_before_any_fit_or_model_access(trained_active_pair, monkeypatch, route, corruption):
-    _assert_correction_early_rejection(trained_active_pair, monkeypatch, route, corruption)
+def test_bad_mask_rejects_before_any_fit_or_model_access(unregistered_pair, monkeypatch, route, corruption):
+    _assert_correction_early_rejection(unregistered_pair, monkeypatch, route, corruption)
 
 
 @pytest.mark.parametrize('family', ['cnn', 'lstm', 'transformer'])
 @pytest.mark.parametrize('route', ['pgd', 'trades', 'lee'])
-def test_corrections_sequence_family_cannot_bypass_mask_admission(trained_active_pair, monkeypatch, family, route):
-    _assert_correction_early_rejection(trained_active_pair, monkeypatch, route, 'nonprefix', family)
+def test_sequence_family_cannot_bypass_mask_admission(unregistered_pair, monkeypatch, family, route):
+    _assert_correction_early_rejection(unregistered_pair, monkeypatch, route, 'nonprefix', family)
 
 
 def _assert_correction_early_rejection(pair, monkeypatch, route, corruption, family='mlp'):
@@ -441,7 +443,7 @@ def _assert_correction_early_rejection(pair, monkeypatch, route, corruption, fam
 
 @pytest.mark.parametrize('family', ['mlp', 'cnn'])
 @pytest.mark.parametrize('mode', ['pgd', 'trades'])
-def test_corrections_valid_registered_prefixes_survive_shuffle_and_publication(tmp_path, monkeypatch, family, mode):
+def test_valid_registered_prefixes_survive_shuffle_and_publication(tmp_path, monkeypatch, family, mode):
     import pandas as pd
     import workflow.train as workflow
     from core.registry import discover_all

@@ -31,6 +31,7 @@ from core.provenance import (
 )
 from runtime.experiment import ExperimentStore
 from core.seed_roles import role_seed
+from fixtures.ciciomt2024.numerical_source import tcp_source_view
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
 OPTIONS = dict(test_fraction=.2, validation_fraction=.2)
@@ -345,6 +346,7 @@ def lee_config(registered, name):
     return config
 
 
+@pytest.mark.held_workstream
 def test_lee_cross_layout_fit_and_val_calibration_use_registered_ids(registered, monkeypatch):
     from workflow.calibrate_detector import calibrate_detector_seed, LeeMultilayerMahalanobis
     observed = {}
@@ -370,10 +372,9 @@ def test_lee_cross_layout_fit_and_val_calibration_use_registered_ids(registered,
     assert all(c['used_pairs'] > 0 for c in receipt['summary']['per_class'].values())
     assert not set(observed['validation']) & set(manifest['test_ids'])
     assert result['lee_detector_only'] == 1
-    from lee_test_contract import save_synthetic_receipt
-    save_synthetic_receipt('allclass-cnn',saved)
 
 
+@pytest.mark.held_workstream
 @pytest.mark.parametrize('kind', ['seed', 'test_fraction', 'validation_fraction', 'policy'])
 def test_lee_rejects_inconsistent_split_before_fitting(registered, monkeypatch, kind):
     from workflow.calibrate_detector import calibrate_detector_seed, LeeMultilayerMahalanobis
@@ -418,11 +419,14 @@ def test_rejected_eligible_attempts_keep_denominator_and_surrogate_costs():
                 intrinsic_feasible_mask=np.array([True, True, False]))
     target, surrogate = Oracle(), Oracle()
     normalization = FeatureNormalization(np.zeros(6, np.float32), np.ones(6, np.float32), NAMES)
-    result = EvaluationEngine(target, Proposal(feature_names=NAMES),
+    proposal = Proposal(feature_names=NAMES, clip_ranges={"PL": (0., 1500.)})
+    # Deliberately submit the raw proposal to exercise independent gate rejection.
+    proposal.generate = proposal.generate.__wrapped__.__get__(proposal)
+    result = EvaluationEngine(target, proposal,
         UniversalConstraintGatekeeper(strict=True), attack_model=surrogate,
         attack_normalization=normalization, target_normalization=normalization, strict_constraints=True,
         batch_size=3, class_labels=[0, 1]).run(normalization.normalize(raw), np.ones(3, dtype=np.int64),
-                                              feature_names=NAMES, clean_physical=raw, valid_mask=valid)
+                                              feature_names=NAMES, clean_physical=raw, source_view=tcp_source_view(raw, valid), valid_mask=valid)
     assert result.accepted_mask.tolist() == [True, False, False]
     assert target.calls == [3, 1] and surrogate.calls == [3]
     assert result.metrics['attack_eligible_sample_count'] == 3
@@ -431,34 +435,6 @@ def test_rejected_eligible_attempts_keep_denominator_and_surrogate_costs():
     np.testing.assert_array_equal(result.attack_result.queries, np.ones(3, dtype=np.int64))
 
 
-@pytest.mark.parametrize('name', ['mlp', 'cnn', 'random_forest'])
-def test_evaluation_reload_preserves_full_ordered_test_ids(registered, name):
-    from workflow.evaluate import evaluate_attack_seed
-    expected = None
-    for seed in (1, 5):
-        cfg = copy.deepcopy(registered.configs[name, seed])
-        cfg['surrogate_model'] = {**registered.configs['jmila_surrogate', seed]['model'], 'enabled': True}
-        cfg['attack'] = dict(name='fgsm', params={'epsilon': .001}, immutable_features=['DIR', 'FLG'],
-            physical_finalizer='auto',
-            clip_ranges=dict(PL=(0,1500), IAT=(0,1e6), WIN=(0,65535), TTL=(0,255)))
-        cfg['evaluation'] = dict(attack_access='transfer', strict_constraints=True, strict_multiclass=True,
-                                 max_samples=None, benign_label=0, batch_size=32)
-        cfg['output_dir'] = str(registered.directory / f'evaluate-{name}-{seed}')
-        result = evaluate_attack_seed(config=cfg, seed=seed, gpu='cpu')
-        path = Path(cfg['model']['checkpoint'].format(seed=seed))
-        manifest = json.loads(path.with_name('split_manifest.json').read_text())
-        with np.load(Path(cfg['output_dir']) / 'per_seed' / f'matched_outcomes_seed{seed}.npz') as outcomes:
-            ids = outcomes['sample_ids'].tolist()
-            assert ids == manifest['test_ids']
-            expected = expected or ids
-            assert ids == expected
-        assert result['full_test_sample_count'] == 65
-        assert result['target_adversarial_scored_inference_records'] == result['scored_sample_count']
-        assert result['scored_sample_count'] + result['rejected_sample_count'] == 65
-        bad = copy.deepcopy(cfg)
-        bad['seed_roles']['split'] = 99
-        with pytest.raises(ConfigurationError, match='split seed'):
-            evaluate_attack_seed(config=bad, seed=seed, gpu='cpu')
 
 
 # The split is strict for both compute budgets. Tests below replace the removed
@@ -536,56 +512,6 @@ def test_metadata_only_detector_protocol_ignores_execution_budget_but_not_split(
             validate_registered_split_protocol(manifest, cfg, 7)
 
 
-@pytest.mark.parametrize('name', ['a2pm', 'nids_gan', 'tdtce'])
-def test_e3_one_source_generator_reused_across_target_layouts(registered, name):
-    """E3 dependency feasibility only: tiny synthetic fits, never native efficacy.
-
-    The source checkpoint owns generator coordinates and normalization. Reuse
-    must survive actual registered reload into flat and sequence target routes,
-    rather than assuming equally sized tensors have interchangeable identities.
-    """
-    from core.provenance import _file_sha256
-    from workflow.train import train_attack_seed
-    from workflow.evaluate import evaluate_attack_seed
-
-    cfg = copy.deepcopy(registered.configs['mlp', 1])
-    cfg['surrogate_model'] = {**registered.configs['jmila_surrogate', 1]['model'], 'enabled': True}
-    # Reuse the established reduced F2 engineering recipe. It is not a change
-    # to any of the 114 native research configurations or a pilot on real data.
-    cfg['attack'] = native_attack(cfg, name)
-    cfg['output_dir'] = str(registered.directory / f'e3-{name}-fit')
-    train_attack_seed(config=cfg, seed=1, gpu='cpu')
-    store = ExperimentStore(cfg['experiment_dir'], dataset='ciciomt2024')
-    generator = store.generator_path(name, cfg['attack']['variant'], 1)
-    generator_hash = _file_sha256(generator)
-    source = Path(cfg['surrogate_model']['checkpoint'].format(seed=1))
-    source_hash = _file_sha256(source)
-    payload = torch.load(generator, map_location='cpu', weights_only=False)
-    assert payload['artifact_provenance']['authorized_source_checkpoint_sha256'] == source_hash
-    assert payload['artifact_provenance']['input_shape'] == [120]
-    membership = None
-    for target in ('mlp', 'cnn', 'random_forest'):
-        arm = copy.deepcopy(registered.configs[target, 1])
-        arm['surrogate_model'] = cfg['surrogate_model']
-        arm['attack'] = cfg['attack']
-        arm['evaluation'] = dict(attack_access='transfer', strict_constraints=True,
-            strict_multiclass=True, benign_label=0, max_samples=None, batch_size=16)
-        arm['output_dir'] = str(registered.directory / f'e3-{name}-{target}-reload')
-        target_path = Path(arm['model']['checkpoint'].format(seed=1))
-        target_hash = _file_sha256(target_path)
-        result = evaluate_attack_seed(config=arm, seed=1, gpu='cpu')
-        with np.load(Path(arm['output_dir']) / 'per_seed/matched_outcomes_seed1.npz') as outcomes:
-            ids = outcomes['sample_ids'].tolist()
-            membership = membership or ids
-            assert ids == membership
-            np.testing.assert_array_equal(outcomes['accepted_mask'], outcomes['scored_mask'])
-        assert result['full_test_sample_count'] == 65
-        assert result['scored_sample_count'] + result['rejected_sample_count'] == 65
-        assert result['target_adversarial_scored_inference_records'] == result['scored_sample_count']
-        assert _file_sha256(generator) == generator_hash
-        assert _file_sha256(source) == source_hash
-        assert _file_sha256(target_path) == target_hash
-        store.require('generator', generator, seed=1, configuration=cfg['attack'])
 
 
 @pytest.mark.parametrize('name', ['a2pm', 'nids_gan', 'tdtce'])

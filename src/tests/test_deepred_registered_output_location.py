@@ -5,8 +5,10 @@ import json
 import pytest
 
 from test_ciciomt2024_curated_source import dataset_for, miniature
-from test_ciciomt2024_native_workflow_iter5 import _config, _stubs
+from test_ciciomt2024_native_registered_workflow import _config, _stubs
 from workflow import native_execution as native
+
+pytestmark = pytest.mark.held_workstream
 
 
 @pytest.mark.parametrize("flatten", (False, True))

@@ -4,32 +4,26 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from core.provenance import _file_sha256, source_revision_sha256
+from core.provenance import _file_sha256
 from core.registry import discover_all
 from core.exceptions import ConfigurationError
 from workflow.evaluate import evaluate_attack_seed
 from workflow.train import train_attack_seed
 from runtime.experiment import ExperimentStore
 from workflow.preflight import preflight_action
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 from test_packet_optimization_workflow import native
 from test_learned_feature_method_workflow import native_pair, native_attack
 from test_fgsm_physical_projection import NAMES, RANGES
-from test_lee_matched_v3 import registered_pairs, run_calibration
+from test_lee_calibration_lifecycle import registered_pairs, run_calibration
 
 
-def export(name, value):
-    destination=os.environ.get('G2_U1_RECEIPTS_DIR')
-    if destination:
-        path=Path(destination);path.mkdir(parents=True,exist_ok=True)
-        (path/f'{name}.json').write_text(json.dumps(value,indent=2,allow_nan=False)+'\n')
 
 
 def evaluated(cfg, directory, name, modes=('native','unbounded')):
@@ -59,8 +53,15 @@ def evaluated(cfg, directory, name, modes=('native','unbounded')):
             return result
     workflow.EvaluationEngine=Observed
     try:
+        native_finalizer = cfg['attack'].get('physical_finalizer', 'auto')
         for mode in modes:
             cfg['attack']['budget_mode']=mode
+            # The budget-aware projector requires a native hard Linf radius.
+            # Unbounded is a distinct, explicitly declared lattice-only ablation.
+            cfg['attack']['physical_finalizer'] = (
+                'lattice' if mode == 'unbounded' and native_finalizer == 'hard_linf_budget_aware'
+                else native_finalizer
+            )
             cfg['output_dir']=str(directory/f'{name}_{mode}')
             evaluate_attack_seed(config=cfg,seed=13 if 'seed_roles' in cfg else 4,gpu='cpu')
             seed=13 if 'seed_roles' in cfg else 4
@@ -83,8 +84,6 @@ def evaluated(cfg, directory, name, modes=('native','unbounded')):
         np.testing.assert_array_equal(outcomes['native'][key],outcomes['unbounded'][key])
     assert physical['native']['clean_physical_sha256']==physical['unbounded']['clean_physical_sha256']
     assert records['native']['protocol']['target_checkpoint_sha256']!=records['native']['protocol']['surrogate_checkpoint_sha256']
-    export(name,dict(source_revision_sha256=source_revision_sha256(),config=cfg,
-        physical=physical,reports=records,outcomes={m:{k:v.tolist() for k,v in values.items()} for m,values in outcomes.items()}))
     return records,outcomes,physical
 
 
@@ -121,10 +120,14 @@ def test_registered_generator_native_fit_shared_bytes_and_strict_reload(native_p
         assert physical['native']['final_physical_sha256']==physical['unbounded']['final_physical_sha256']
     elif name=='nids_gan':
         assert records['unbounded']['protocol']['budget_contract']['epsilon_role']=='retained_soft_l2_hinge'
-        assert physical['native']['final_physical_sha256']==physical['unbounded']['final_physical_sha256']
-        assert np.any(~outcomes['native']['accepted_mask'] & outcomes['unbounded']['accepted_mask'])
-        assert records['native']['metrics']['final_hard_budget_failure_count']>0
-        assert np.any(outcomes['unbounded']['normalized_perturbation_l2']>cfg['attack']['params']['epsilon'])
+        # Native NIDS-GAN runs its post-generation L2 projector; unbounded
+        # mode retains the learned proposal without that hard-radius stage.
+        assert records['native']['protocol']['final_hard_budget']['norm'] == 'l2'
+        assert records['unbounded']['protocol']['final_hard_budget'] is None
+        radius = cfg['attack']['params']['epsilon']
+        accepted = outcomes['native']['accepted_mask']
+        assert np.all(outcomes['native']['normalized_perturbation_l2'][accepted] <= radius)
+        assert np.any(outcomes['unbounded']['normalized_perturbation_l2'] > radius)
     else:
         assert physical['native']['final_physical_sha256']!=physical['unbounded']['final_physical_sha256']
         assert np.any(outcomes['unbounded']['accepted_mask'] &
@@ -137,9 +140,6 @@ def test_registered_generator_native_fit_shared_bytes_and_strict_reload(native_p
     params['epsilon' if name!='a2pm' else 'max_iterations']=.123 if name!='a2pm' else 4
     with pytest.raises(ConfigurationError,match='configuration differs'):
         preflight_action(store,wrong,'evaluate_attack',[13])
-    export(name+'-checkpoint',dict(source_revision_sha256=source_revision_sha256(),fit=fit,
-        checkpoint_sha256=before,artifact_provenance=payload['artifact_provenance'],
-        byte_identity_preserved=True,training_config=cfg['attack']))
 
 
 def test_validation_before_dataset_or_model_entry(monkeypatch):
@@ -149,7 +149,7 @@ def test_validation_before_dataset_or_model_entry(monkeypatch):
     monkeypatch.setattr(workflow,'_build_model',forbidden)
     for name in ('trades','deepred','mirage','tantra','problem_space_dummy','amd_gan'):
         with pytest.raises(ValueError,match='unbounded'):
-            evaluate_attack_seed(config={'attack':dict(name=name,budget_mode='unbounded')},seed=1,gpu='cpu')
+            evaluate_attack_seed(config={'dataset': {'name':'ciciot2023'}, 'attack':dict(name=name,budget_mode='unbounded')},seed=1,gpu='cpu')
 
 
 @pytest.mark.parametrize('cnn_source',[False,True])
@@ -176,6 +176,7 @@ def test_registered_cnn_mlp_mode_pair_preserves_topology_and_costs(trained_activ
         assert record['metrics']['surrogate_generation_inference_records']==9
 
 
+@pytest.mark.held_workstream
 def test_lee_private_producer_remains_native_with_unbounded_evaluation_config(registered_pairs,monkeypatch):
     from attacks.feature_space.fgsm import FGSMAttack
     cfg,_,_,_,directory=registered_pairs
@@ -188,4 +189,3 @@ def test_lee_private_producer_remains_native_with_unbounded_evaluation_config(re
     run_calibration(registered_pairs)
     assert observed and set(observed)=={('native',.01,'hard_linf_budget_aware_v1')}
     receipt=json.loads((directory/'calibration/lee_calibration_receipt.json').read_text())
-    export('lee-native-control',receipt)

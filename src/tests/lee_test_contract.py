@@ -46,15 +46,3 @@ def equation_receipt(detector, clean, adversarial, source_sha='b'*64):
         claim_scope='descriptive_coverage_only_no_efficacy_or_inference')
     receipt['summary'] = summarize(attempts, sorted(context['class_mapping'].values()), receipt['train_content'])
     return receipt
-
-
-def save_synthetic_receipt(name,payload):
-    """Optional review artifacts only; no repository product/reporting interface."""
-    import json,os
-    from pathlib import Path
-    import torch
-    destination=os.environ.get('E5D_SAVE_SYNTHETIC')
-    if destination:
-        out=Path(destination)/name;out.mkdir(parents=True,exist_ok=True)
-        torch.save(payload,out/'detector.pt')
-        (out/'calibration_receipt.json').write_text(json.dumps(payload['state_dict']['calibration_receipt'],indent=2)+'\n')

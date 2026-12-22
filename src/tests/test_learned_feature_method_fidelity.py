@@ -1,6 +1,5 @@
 """Independent source contracts for the learned feature-space packet adaptations (no user data)."""
 from pathlib import Path
-import inspect
 
 import numpy as np
 import pytest
@@ -19,7 +18,10 @@ def test_tdtce_paper_figure3_final_rms_normalization():
 
 @pytest.fixture
 def author_a2pm(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / 'research_sources/authors/a2pm-main'))
+    author_root = ROOT / 'research_sources/authors/a2pm-main'
+    if not (author_root / 'a2pm/a2pm.py').is_file():
+        pytest.skip('Optional local author A2PM reference is unavailable')
+    monkeypatch.syspath_prepend(str(author_root))
     # Author release predates NumPy 2. This alias only restores the removed
     # membership API; author algorithm files remain untouched.
     monkeypatch.setattr(np, 'in1d', np.isin, raising=False)
@@ -27,6 +29,7 @@ def author_a2pm(monkeypatch):
     return A2PMethod
 
 
+@pytest.mark.author_reference
 @pytest.mark.parametrize('reverse', [False, True])
 def test_a2pm_order_and_physical_draws_match_author(author_a2pm, reverse):
     from attacks.feature_space.a2pm import _fit_patterns, _transform_patterns
@@ -58,6 +61,7 @@ def test_a2pm_pattern_locks_do_not_globally_freeze_interval_features():
     np.testing.assert_array_equal(out, [[15.,100.]])
 
 
+@pytest.mark.author_reference
 def test_a2pm_public_candidate_matches_author_direction_draw(author_a2pm):
     from attacks.feature_space.a2pm import A2PMAttack
     physical=np.array([[100.,.5,0.,300.,2.,64.]],np.float64)
@@ -65,23 +69,16 @@ def test_a2pm_public_candidate_matches_author_direction_draw(author_a2pm):
     spec=[dict(type='interval',features=[1],probability=1.,ratio=.1)]
     author=author_a2pm(tuple(spec),seed=4).fit(training,np.ones(2,dtype=int))
     expected=author.transform(physical,np.ones(1,dtype=int))
-    # This test also runs against the read-only stage-start snapshot to retain
-    # an actual candidate mismatch, independently of newly introduced helpers.
-    modern='patterns' in inspect.signature(A2PMAttack).parameters
-    if modern:
-        from attacks.feature_space.a2pm import _fit_patterns
-        attack=A2PMAttack(patterns=spec,feature_names=NAMES,patience=0,max_iterations=1)
-        attack._states={1:_fit_patterns(training,spec)}; attack._class_specs={1:spec}
-    else:
-        attack=A2PMAttack(continuous_idx=[1],categorical_idx=[],interval_probability=1.,
-            combination_probability=0.,interval_ratio=.1,max_ratio=None,patience=0,max_iterations=1,feature_names=NAMES)
-        attack._states={1:dict(minimum=torch.tensor([.1],dtype=torch.float64),maximum=torch.tensor([.9],dtype=torch.float64),combinations=torch.empty((0,0),dtype=torch.float64))}
+    from attacks.feature_space.a2pm import _fit_patterns
+    attack = A2PMAttack(patterns=spec, feature_names=NAMES, patience=0, max_iterations=1)
+    attack._states = {1: _fit_patterns(training, spec)}
+    attack._class_specs = {1: spec}
     attack._input_shape=(6,); attack._normalization_mean=torch.zeros(6); attack._normalization_std=torch.ones(6)
     attack._load_patterns=lambda seed:None
     class Oracle:
         def predict(self,values,valid_mask=None): return np.ones(len(values),dtype=int)
     attack.bind_model(Oracle())
-    result=attack.generate(physical if modern else physical.astype(np.float32),np.ones(1,dtype=int),
+    result=attack.generate(physical,np.ones(1,dtype=int),
         seed=4,normalization_mean=np.zeros(6),normalization_std=np.ones(6),
         valid_mask=np.ones((1,1),bool),_clean_authoritative_physical=physical)
     np.testing.assert_allclose(np.asarray(result.authoritative_physical),expected,rtol=0,atol=1e-7)
@@ -225,6 +222,7 @@ def test_tdtce_six_blocks_execute_gru_conditioning_and_source_class():
         hook.remove()
 
 
+@pytest.mark.held_workstream
 def test_amd_author_densification_retains_original_and_noisy_copies():
     from attacks.feature_space.amd_gan import _densify
     x=np.array([[-1.,.1],[1.,.2]],dtype=np.float32)
@@ -235,6 +233,7 @@ def test_amd_author_densification_retains_original_and_noisy_copies():
     np.testing.assert_array_equal(out,_densify(x,factor=3,sigma=.02,rng=np.random.default_rng(4)))
 
 
+@pytest.mark.held_workstream
 def test_amd_large_regime_does_not_draw_or_shuffle_during_densification():
     from attacks.feature_space.amd_gan import _densify
     rng=np.random.default_rng(4)
@@ -245,6 +244,7 @@ def test_amd_large_regime_does_not_draw_or_shuffle_during_densification():
     np.testing.assert_array_equal(actual,x)
 
 
+@pytest.mark.held_workstream
 def test_amd_named_population_plan_and_native_support():
     from attacks.feature_space.amd_gan import plan_class_populations, ciciomt_scenarios
     populations=ciciomt_scenarios()
@@ -278,7 +278,7 @@ def test_transformer_exception_remains_single_and_excluded():
     assert source.count('@register_attack(')==1
 
 
-def test_f2_original_mechanism_admission_and_named_exceptions():
+def test_original_mechanism_admission_and_named_exceptions():
     import csv
     from scripts.native_recipe_report import _paper_admitted
     with (ROOT/'src/attacks/PRIMARY_METHOD_FIDELITY.csv').open() as stream:
@@ -288,6 +288,7 @@ def test_f2_original_mechanism_admission_and_named_exceptions():
     assert all(rows[name]['fidelity_label']!='paper_exact' for name in rows)
 
 
+@pytest.mark.author_reference
 @pytest.mark.parametrize('value', [-.2, 0., .5, 1., 1.2])
 def test_a2pm_author_interval_boundaries_and_missing_values(author_a2pm, value):
     from attacks.feature_space.a2pm import _fit_patterns, _transform_patterns
@@ -436,6 +437,7 @@ def test_tdtce_vae_stochastic_reparameterization_and_all_five_gradient_paths():
         assert all(g is None or torch.isfinite(g).all() for g in grads),name
 
 
+@pytest.mark.held_workstream
 def test_amd_multicategory_gumbel_sampling_is_seeded_and_restores_ambient_rng(monkeypatch):
     from attacks.feature_space.amd_gan import AMDGANFeatureAttack,_Generator
     attack=AMDGANFeatureAttack(continuous_idx=[1],categorical_idx=[0,2,3,4,5],latent_dim=4,feature_names=NAMES)
@@ -456,11 +458,16 @@ def test_amd_multicategory_gumbel_sampling_is_seeded_and_restores_ambient_rng(mo
     assert set(first[:,0])=={10.,20.}
 
 
+@pytest.mark.author_reference
+@pytest.mark.held_workstream
 def test_amd_author_scenario_counts_all_three_profiles():
     import ast
     from attacks.feature_space.amd_gan import plan_class_populations
     # Extract literal DATASETS only; never execute imports, TensorFlow, IO or main.
-    source=(ROOT/'research_sources/authors/AMD-GAN-main/tests/05_stress_test_nids.py').read_text()
+    reference = ROOT / 'research_sources/authors/AMD-GAN-main/tests/05_stress_test_nids.py'
+    if not reference.is_file():
+        pytest.skip('Optional local author AMD-GAN reference is unavailable')
+    source = reference.read_text()
     tree=ast.parse(source)
     assignment=next(n for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='DATASETS' for t in n.targets))
     # Only SCENARIOS is evaluated, with restricted builtins needed by the
@@ -505,6 +512,8 @@ def test_nidsgan_soft_hinge_does_not_bypass_independent_final_budget():
     from constraints.gatekeeper import UniversalConstraintGatekeeper
     from core.dual_representation import encode_normalized32
     physical=np.array([[100.,.5,0.,2048.,2.,64.],[120.,.5,0.,2048.,2.,64.]],np.float64)
+    from fixtures.ciciomt2024.numerical_source import single_tcp_rows, tcp_source_view
+    physical, occupied = single_tcp_rows(physical)
     stats=SimpleNamespace(mean=np.zeros(6,np.float32),std=np.ones(6,np.float32))
     class Generator(nn.Module):
         def forward(self,values):
@@ -518,22 +527,36 @@ def test_nidsgan_soft_hinge_does_not_bypass_independent_final_budget():
             self.calls.append(len(values))
             return np.ones(len(values),dtype=int)
     target=Target()
-    source=PyTorchModelWrapper(nn.Linear(6,2))
+    source=PyTorchModelWrapper(nn.Linear(120,2))
     attack=NIDSGANAttack(epsilon=.3,feature_names=NAMES)
     attack._generator=Generator()
     attack._loaded_seed=1
-    attack._input_shape=(6,)
-    attack._class_bounds={1:(torch.zeros(6),torch.full((6,),1e6))}
+    attack._input_shape=(120,)
+    attack._class_bounds={1:(torch.full((120,), -100.),torch.full((120,),1e6))}
+    # The independent gate must reject an over-budget raw optimizer proposal
+    # even if a producer bypasses its own native L2 finalizer.
+    # A deliberately noncompliant generator still returns both mandatory forms.
+    from attacks.result import AttackResult
+    def over_budget_pair(x, y, **kwargs):
+        candidate = np.array(kwargs['_clean_authoritative_physical'], dtype=np.float64, copy=True)
+        candidate[:, 1] += 5.0
+        return AttackResult(
+            adversarial=encode_normalized32(candidate, NAMES, stats.mean, stats.std),
+            authoritative_physical=candidate,
+            feature_names=NAMES,
+        )
+    attack.generate = over_budget_pair
     engine=EvaluationEngine(target,attack,UniversalConstraintGatekeeper(strict=True,
         normalization_mean=stats.mean,normalization_std=stats.std),attack_model=source,
         target_normalization=stats,attack_normalization=stats,class_labels=(0,1),strict_constraints=True)
     result=engine.run(encode_normalized32(physical,NAMES,stats.mean,stats.std),np.ones(2,dtype=int),
-        feature_names=NAMES,clean_physical=physical,valid_mask=np.ones((2,1),bool))
+        feature_names=NAMES,clean_physical=physical,valid_mask=occupied, source_view=tcp_source_view(physical, occupied))
     assert result.accepted_mask.tolist()==[False,False]
     assert target.calls==[2] and result.metrics['attack_eligible_sample_count']==2
     assert result.metrics['asr']==0 and result.metrics['scored_sample_count']==0
 
 
+@pytest.mark.held_workstream
 def test_amd_actual_training_uses_source_densification_and_isolated_optimizer_steps(monkeypatch):
     import attacks.feature_space.amd_gan as module
     attack=module.AMDGANFeatureAttack(continuous_idx=[1],categorical_idx=[0,2,3,4,5],
@@ -583,6 +606,7 @@ def test_amd_actual_training_uses_source_densification_and_isolated_optimizer_st
     assert next(iter(summary.values()))['sample_count']==2
 
 
+@pytest.mark.held_workstream
 def test_amd_fixed_real_train_diagnostic_metrics_and_missing_support(monkeypatch):
     from attacks.feature_space.amd_gan import AMDGANFeatureAttack
     attack=AMDGANFeatureAttack(continuous_idx=[1],categorical_idx=[0,2,3,4,5],feature_names=NAMES)

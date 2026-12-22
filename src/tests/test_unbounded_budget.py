@@ -1,4 +1,4 @@
-"""G2-U1 numerical and negative scientific fixtures; synthetic physical64 only."""
+"""Native and unbounded budget policies using controlled physical64 fixtures."""
 from __future__ import annotations
 
 import copy
@@ -16,6 +16,7 @@ from core.dual_representation import encode_normalized32
 from core.query_meter import ModelQueryMeter
 from models.wrapper import PyTorchModelWrapper
 from test_fgsm_physical_projection import NAMES, RANGES, fixture
+from fixtures.ciciomt2024.numerical_source import tcp_applicability, tcp_source_view
 
 
 class PLHead(nn.Module):
@@ -41,7 +42,8 @@ def run(a, flat=False, raw=False, seed=17):
     clean, mask, names, mean, std = fixture(flat=flat)
     clean.reshape(1, 20, 6)[0, 0, 1] = 1e-230
     z = encode_normalized32(clean, names, mean, std)
-    kwargs = dict(valid_mask=mask, normalization_mean=mean, normalization_std=std, seed=seed)
+    kwargs = dict(valid_mask=mask, normalization_mean=mean, normalization_std=std, seed=seed,
+                  _source_applicable=tcp_applicability(mask))
     result = (a.generate.__wrapped__(a, z, np.ones(1, np.int64), **kwargs) if raw else
               a.generate(z, np.ones(1, np.int64), _clean_authoritative_physical=clean, **kwargs))
     return result, clean, mask, mean, std
@@ -94,7 +96,7 @@ def test_fgsm_same_finite_raw_step_distinct_physical_ablation(flat):
     g=UniversalConstraintGatekeeper(normalization_mean=mean,normalization_std=std)
     p=np.asarray(free.authoritative_physical)
     assert g.validate(encode_normalized32(p,NAMES,mean,std),NAMES,authoritative_physical=p,
-        original_physical=clean,valid_mask=mask,attack_budget=None).accepted[0]
+        original_physical=clean,source_applicable=tcp_applicability(mask), valid_mask=mask,attack_budget=None).accepted[0]
 
 
 @pytest.mark.parametrize('cls', [BIMAttack, PGDAttack])
@@ -148,8 +150,8 @@ def test_unbounded_gate_still_rejects_illegal_wire_edits(field, value):
     encoded = encode_normalized32(physical, NAMES, mean, std)
     gate = UniversalConstraintGatekeeper(normalization_mean=mean, normalization_std=std)
     assert not gate.validate(encoded, NAMES, authoritative_physical=physical,
-        original_physical=clean, valid_mask=mask,
-        attack_budget=configured(mode='unbounded').final_budget_contract()).accepted[0]
+        original_physical=clean, source_applicable=tcp_applicability(mask), valid_mask=mask,
+        method_ranges=RANGES, attack_budget=configured(mode='unbounded').final_budget_contract()).accepted[0]
 
 
 def test_method_contract_no_hard_norm_and_training_projection():
@@ -182,7 +184,7 @@ def test_unbounded_optional_box_retained(cls):
 def test_unbounded_training_refuses_before_artifact_or_model_access(method):
     from workflow.train import train_attack_seed
     with pytest.raises(ValueError, match='evaluation-only'):
-        train_attack_seed(config={'attack':dict(name=method,budget_mode='unbounded')}, seed=3, gpu='cpu')
+        train_attack_seed(config={'dataset': {'name': 'ciciomt2024'}, 'attack':dict(name=method,budget_mode='unbounded')}, seed=3, gpu='cpu')
 
 
 def test_unbounded_pointwise_initializer_and_cap():
@@ -199,14 +201,14 @@ def test_unbounded_pointwise_initializer_and_cap():
     a=NIDSConstrainedPointwiseAttack(budget_mode='unbounded',feature_names=NAMES,
         immutable_features=('DIR','FLG','IAT','WIN','TTL'),clip_ranges=RANGES,
         max_queries=20,init_queries=10,binary_steps=3,epsilon=.01).bind_model(source)
-    out=a.generate(clean,np.ones(1,np.int64),valid_mask=mask,seed=7,
+    out=a.generate(clean,np.ones(1,np.int64),_source_applicable=tcp_applicability(mask), valid_mask=mask,seed=7,
         normalization_mean=mean,normalization_std=std,_clean_authoritative_physical=clean)
     assert max(source.values)>100.+a.epsilon
     assert len(source.values)==out.queries[0]<=20
     assert out.authoritative_physical[0,0,0]>110.
     assert out.metadata['initialization_distribution']=='uniform_declared_legal_physical_support_then_round'
     a.max_queries=1;source.values=[]
-    out=a.generate(clean,np.ones(1,np.int64),valid_mask=mask,seed=7,
+    out=a.generate(clean,np.ones(1,np.int64),_source_applicable=tcp_applicability(mask), valid_mask=mask,seed=7,
         normalization_mean=mean,normalization_std=std,_clean_authoritative_physical=clean)
     assert out.queries.tolist()==[1] and np.array_equal(out.authoritative_physical,clean)
 
@@ -265,7 +267,7 @@ def test_bad_box_refuses_before_any_forward(mode,cls):
             EvaluationEngine(target,a,UniversalConstraintGatekeeper(normalization_mean=mean,normalization_std=std),
                 attack_model=a.model,attack_normalization=normalization,target_normalization=normalization).run(
                 encode_normalized32(clean,NAMES,mean,std),np.ones(1,np.int64),feature_names=NAMES,
-                clean_physical=clean,valid_mask=mask)
+                clean_physical=clean,source_view=tcp_source_view(clean, mask), valid_mask=mask)
     assert target_meter.counts.inference_records==source_meter.counts.inference_records==0
 
 
@@ -305,29 +307,39 @@ def test_unbounded_target_feedback_is_forbidden():
             UniversalConstraintGatekeeper(normalization_mean=mean,normalization_std=std),
             attack_model=source,attack_normalization=norm,target_normalization=norm).run(
             encode_normalized32(clean,NAMES,mean,std),np.ones(1,np.int64),
-            feature_names=NAMES,clean_physical=clean,valid_mask=mask)
+            feature_names=NAMES,clean_physical=clean,source_view=tcp_source_view(clean, mask), valid_mask=mask)
 
 
-def test_native_report_rejects_unbounded_treatment(tmp_path,monkeypatch):
+def test_native_report_rejects_unbounded_treatment(tmp_path):
     import json
-    import scripts.native_recipe_report as report
-    (tmp_path/'resolved_config.json').write_text(json.dumps({'attack':{'budget_mode':'unbounded'}}))
-    monkeypatch.setattr(report,'_registered_run',lambda *args:('controlled',{}))
-    with pytest.raises(ValueError,match='Unbounded'):
-        report._load_run('controlled',tmp_path,tmp_path,{},(1,))
+    from scripts.native_recipe_report import summarize_native_runs
+    from test_native_recipe_reporting import _fixture, _refresh_registered_outputs
+
+    root, runs = _fixture(tmp_path, n_seeds=1)
+    path = runs['pgd'] / 'resolved_config.json'
+    config = json.loads(path.read_text())
+    config['attack']['budget_mode'] = 'unbounded'
+    path.write_text(json.dumps(config))
+    _refresh_registered_outputs(root)
+    with pytest.raises(ValueError, match='Unbounded'):
+        summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1,))
 
 
 def test_cross_mode_comparison_refuses_even_a_shared_comparable_budget_id(tmp_path):
     import json
     from scripts.paired_compare import compare_run_dirs
-    roots=[tmp_path/'native',tmp_path/'unbounded']
-    for root,mode in zip(roots,['native','unbounded']):
-        (root/'per_seed').mkdir(parents=True)
-        (root/'per_seed/evaluate_seed_1.json').write_text(json.dumps(dict(protocol=dict(
-            budget_mode_requested=mode,budget_mode_effective=mode,
-            comparable_budget_id='same_user_string'))))
-    with pytest.raises(ValueError,match='different threat models'):
-        compare_run_dirs(*roots)
+    from test_registered_comparison_reporting import _paired_fixture
+
+    store, (left, right) = _paired_fixture(tmp_path)
+    for directory, mode in ((left, 'native'), (right, 'unbounded')):
+        path = directory / 'per_seed/evaluate_seed_1.json'
+        report = json.loads(path.read_text())
+        report['protocol'].update(budget_mode_requested=mode, budget_mode_effective=mode,
+                                  comparable_budget_id='same_user_string')
+        path.write_text(json.dumps(report))
+        store.finish_execution(directory.name, success=True)
+    with pytest.raises(ValueError, match='different threat models'):
+        compare_run_dirs(left, right)
 
 
 @pytest.mark.parametrize('mode',['native','unbounded'])
@@ -337,6 +349,6 @@ def test_illegal_within_epsilon_is_rejected_in_both_modes(mode):
     assert check_final_budget(illegal,clean,NAMES,FinalAttackBudget('linf',.01),mean,std)[0]
     gate=UniversalConstraintGatekeeper(normalization_mean=mean,normalization_std=std)
     assert not gate.validate(encode_normalized32(illegal,NAMES,mean,std),NAMES,
-        authoritative_physical=illegal,original_physical=clean,valid_mask=mask,
+        authoritative_physical=illegal,original_physical=clean,source_applicable=tcp_applicability(mask), valid_mask=mask,
         attack_budget=configured(mode=mode).final_budget_contract(),
         budget_normalization_mean=mean,budget_normalization_std=std).accepted[0]

@@ -16,7 +16,7 @@ from evaluator.engine import EvaluationEngine
 from core.normalization import FeatureNormalization
 from models.wrapper import PyTorchModelWrapper
 from test_fgsm_physical_projection import NAMES, POLICY, RANGES, attack, fixture
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 
 
 class _Head(nn.Module):
@@ -37,9 +37,9 @@ class _FlatHead(_Head):
 @pytest.mark.parametrize('target_flat', [False, True])
 @pytest.mark.parametrize('source_flat', [False, True])
 @pytest.mark.parametrize('per_position', [False, True])
-def test_engine_layout_normalizer_costs_and_denominator(target_flat, source_flat, per_position):
+def test_contradictory_source_holds_before_oracle_work_across_layouts(target_flat, source_flat, per_position):
     clean, mask, names, mean, std = fixture(4, target_flat, per_position=per_position)
-    clean.reshape(4, 20, 6)[2, 0, 3] = -1.  # Invalid source remains an attempted row.
+    clean.reshape(4, 20, 6)[2, 0, 3] = -1.  # Contradictory TCP measurements cannot enter generation.
     target_std = std * np.float32(2.)
     target_mean = mean + np.float32(.25)
     encoded = encode_normalized32(clean, names, target_mean, target_std)
@@ -52,22 +52,17 @@ def test_engine_layout_normalizer_costs_and_denominator(target_flat, source_flat
         target_normalization=FeatureNormalization(target_mean, target_std, names),
         surrogate_input_shape=(120,) if source_flat else (20, 6), batch_size=2,
         class_labels=[0, 1], strict_constraints=True, target_label=0)
-    out = engine.run(encoded, np.ones(4, np.int64), feature_names=names, clean_physical=clean,
-                     valid_mask=mask, authoritative_physical_output=sink,
-                     attack_input_is_target_normalized=True)
-    assert out.metrics['surrogate_generation_gradient_forward_records'] == 4
-    assert out.metrics['surrogate_generation_inference_records'] == 4
-    assert out.metrics['attack_eligible_sample_count'] == 4
-    assert out.attack_result.queries.tolist() == [1]*4
-    assert out.metrics['asr'] == 0.
-    receipt = out.attack_result.metadata['physical_projection']
-    assert sum(receipt['counts'].values()) == 4
-    assert len(receipt['reasons']) == len(receipt['effective_mask']) == 4
-    assert receipt['counts'] == dict(invalid_source=1, physical_noop=1, source_encoded_noop=0, source_effective=2)
-    assert receipt['independent_gate_rejected_count'] == 1
-    assert out.accepted_mask.tolist() == [True, True, False, True]
-    np.testing.assert_array_equal(out.attack_result.adversarial,
-        encode_normalized32(sink, names, target_mean, target_std))
+    from fixtures.ciciomt2024.numerical_source import tcp_source_view
+    from core.query_meter import ModelQueryMeter
+    from core.exceptions import ConfigurationError
+
+    with ModelQueryMeter(target) as target_work, ModelQueryMeter(source) as source_work:
+        with pytest.raises((ValueError, ConfigurationError), match='(CONTRADICTORY_PROTOCOL_APPLICABILITY|EVIDENCE_HOLD|CANONICAL_INVALID|INVALID_WIN_FLG|Invalid clean)'):
+            engine.run(encoded, np.ones(4, np.int64), feature_names=names, clean_physical=clean,
+                       valid_mask=mask, source_view=tcp_source_view(clean, mask),
+                       authoritative_physical_output=sink, attack_input_is_target_normalized=True)
+    assert target_work.counts.inference_records == 0
+    assert source_work.counts.inference_records == source_work.counts.gradient_forward_records == 0
 
 
 def test_shipped_hydra_profile_and_factory_validation():
@@ -123,7 +118,7 @@ def test_registered_canonical_lifecycle_reload_and_nonzero_admission(trained_act
         gate = UniversalConstraintGatekeeper(normalization_mean=kwargs['normalization_mean'],
             normalization_std=kwargs['normalization_std']).validate(out.adversarial, NAMES,
             authoritative_physical=out.authoritative_physical, original_physical=clean,
-            valid_mask=kwargs['valid_mask'], attack_budget=self.final_budget_contract(),
+            source_applicable=kwargs['_source_applicable'], valid_mask=kwargs['valid_mask'], attack_budget=self.final_budget_contract(),
             budget_normalization_mean=kwargs['normalization_mean'], budget_normalization_std=kwargs['normalization_std'])
         physical = out.authoritative_physical
         if isinstance(physical, torch.Tensor): physical = physical.detach().cpu().numpy()
@@ -151,7 +146,7 @@ def test_registered_canonical_lifecycle_reload_and_nonzero_admission(trained_act
     repeated = evaluate_attack_seed(config=cfg, seed=4, gpu='cpu')
     again = json.loads((directory/'reload/per_seed/evaluate_seed_4.json').read_text())
     assert again['physical_projection'] == receipt
-    assert repeated['asr'] == result['asr']
+    np.testing.assert_equal(repeated['asr'], result['asr'])
     assert again['protocol']['manifest_sha256'] == report['protocol']['manifest_sha256']
     assert before == {str(path): _file_sha256(path) for path in checkpoints}
     assert normalization_calls == [('target model', True), ('surrogate model', True)] * 2

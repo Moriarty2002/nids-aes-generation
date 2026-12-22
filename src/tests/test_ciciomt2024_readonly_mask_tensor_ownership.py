@@ -220,8 +220,7 @@ def _run_case(case: str):
             # Execute only the real mask initialization expression extracted from
             # workflow/train.py; never start any training or dataset loading.
             from types import SimpleNamespace
-            source_dir = Path(os.environ.get("CI_MASK_SOURCE_DIR",
-                                             str(Path(__file__).resolve().parents[1])))
+            source_dir = Path(__file__).resolve().parents[1]
             source = (source_dir / "workflow" / "train.py").read_text()
             tree = ast.parse(source)
             expression = None
@@ -334,6 +333,7 @@ def test_authoritative_mask_path_in_fresh_process(case):
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--probe", case],
         capture_output=True, text=True, timeout=40,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
     )
     assert completed.returncode == 0, f"{case}: {completed.stderr}\n{completed.stdout}"
     result = json.loads(completed.stdout)

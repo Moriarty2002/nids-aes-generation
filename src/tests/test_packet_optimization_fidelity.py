@@ -26,6 +26,7 @@ from attacks._linf_utils import project_linf_delta
 from core.dual_representation import encode_normalized32
 from core.query_meter import ModelQueryMeter
 from models.wrapper import PyTorchModelWrapper
+from fixtures.ciciomt2024.numerical_source import tcp_applicability
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
 
@@ -75,8 +76,8 @@ def small_attack(name, **extra):
 
 @pytest.mark.parametrize('name', ['fgsm','bim','pgd','cw','deepfool','jsma','trades'])
 @pytest.mark.parametrize('classes', [2, 3])
-def test_f1_exact_mixed_packet_masks_and_protected_physical_truth(name, classes):
-    source, valid = packets([0, 1, 3, 19, 20])
+def test_exact_mixed_packet_masks_and_protected_physical_truth(name, classes):
+    source, valid = packets([1, 1, 3, 19, 20])
     mean, std = np.zeros(6), np.array([100., 1., 1., 1000., 1., 64.])
     x = encode_normalized32(source, NAMES, mean, std)
     network = PacketLogits(classes)
@@ -84,7 +85,7 @@ def test_f1_exact_mixed_packet_masks_and_protected_physical_truth(name, classes)
     target = PyTorchModelWrapper(PacketLogits(classes))
     attack = small_attack(name).bind_model(wrapper)
     with ModelQueryMeter(target, forbidden=True) as blocked, ModelQueryMeter(wrapper) as meter:
-        out = attack.generate(x, np.ones(5, dtype=int), valid_mask=valid, seed=9,
+        out = attack.generate(x, np.ones(5, dtype=int), _source_applicable=tcp_applicability(valid), valid_mask=valid, seed=9,
                               normalization_mean=mean, normalization_std=std,
                               _clean_authoritative_physical=source)
     assert blocked.counts.inference_records == blocked.counts.gradient_forward_records == 0
@@ -101,7 +102,7 @@ def test_f1_exact_mixed_packet_masks_and_protected_physical_truth(name, classes)
 
 
 @pytest.mark.parametrize('budget', [0, 1, 4])
-def test_f1_jsma_pair_only_reuses_unsaturated_coordinates(budget):
+def test_jsma_pair_only_reuses_unsaturated_coordinates(budget):
     class Pair(nn.Module):
         def forward(self, x):
             score = x[:,0] + x[:,1]
@@ -116,7 +117,7 @@ def test_f1_jsma_pair_only_reuses_unsaturated_coordinates(budget):
 
 
 @pytest.mark.parametrize('direction,sign', [('increase',1.),('decrease',-1.)])
-def test_f1_jsma_multiclass_pair_ties_saturation_and_exhaustion(direction,sign):
+def test_jsma_multiclass_pair_ties_saturation_and_exhaustion(direction,sign):
     class Scores(nn.Module):
         def forward(self,x):
             # Equal pair scores: first upper-triangle pair wins, then saturates.
@@ -131,7 +132,7 @@ def test_f1_jsma_multiclass_pair_ties_saturation_and_exhaustion(direction,sign):
 
 
 @pytest.mark.parametrize('targeted', [False,True])
-def test_f1_cw_confidence_best_l2_and_per_record_constant_search(monkeypatch,targeted):
+def test_cw_confidence_best_l2_and_per_record_constant_search(monkeypatch,targeted):
     class Scores(nn.Module):
         def forward(self,x):
             s=x[:,0]-x[:,1]
@@ -160,7 +161,7 @@ def test_f1_cw_confidence_best_l2_and_per_record_constant_search(monkeypatch,tar
     assert meter.counts.inference_records == 2 * (2 + 1)
 
 
-def test_f1_cw_final_upper_constant_retry_and_abort(monkeypatch):
+def test_cw_final_upper_constant_retry_and_abort(monkeypatch):
     seen=[]
     class Scores(nn.Module):
         def forward(self,x): return torch.cat((x,1.-x),dim=1)
@@ -182,7 +183,7 @@ def test_f1_cw_final_upper_constant_retry_and_abort(monkeypatch):
 @pytest.mark.parametrize('targeted', [False,True])
 @pytest.mark.parametrize('classes', [1,2,3])
 @pytest.mark.parametrize('name', ['fgsm','bim','pgd'])
-def test_f1_sign_equations_projection_seed_and_exact_cost(name,classes,targeted):
+def test_sign_equations_projection_seed_and_exact_cost(name,classes,targeted):
     weight=torch.tensor([[1.,-2.,0.],[-1.,.5,0.],[.2,1.,0.]])[:classes]
     bias=torch.tensor([.2,.8,-.5])[:classes]
     class Linear(nn.Module):
@@ -219,26 +220,26 @@ def test_f1_sign_equations_projection_seed_and_exact_cost(name,classes,targeted)
 
 
 @pytest.mark.parametrize('lower,upper', [(1.,-1.),(float('nan'),1.),([0.,0.],[1.,1.])])
-def test_f1_invalid_linf_bounds_fail_closed(lower,upper):
+def test_invalid_linf_bounds_fail_closed(lower,upper):
     with pytest.raises(ValueError):
         project_linf_delta(torch.zeros((1,3)),torch.zeros((1,3)),torch.ones((1,3)),epsilon=.1,
                            clip_min=lower,clip_max=upper,feature_names=())
 
 
 @pytest.mark.parametrize('field,value', [('epsilon',float('nan')),('alpha',float('inf')),('steps',1.5)])
-def test_f1_pgd_invalid_parameters(field,value):
+def test_pgd_invalid_parameters(field,value):
     with pytest.raises(ValueError): PGDAttack(**{field:value})
 
 
 @pytest.mark.parametrize('bounds', [(1.,0.),(float('nan'),1.)])
-def test_f1_cw_invalid_physical_bounds_are_not_an_unbounded_relaxation(bounds):
+def test_cw_invalid_physical_bounds_are_not_an_unbounded_relaxation(bounds):
     with pytest.raises(ValueError):
         _normalized_wire_bounds(torch.zeros((1,1)),('IAT',),{'IAT':bounds},
                                 np.zeros(1),np.ones(1),torch.ones((1,1),dtype=torch.bool))
 
 
 @pytest.mark.parametrize('classes', [1,2,3])
-def test_f1_trades_kl_equation_gaussian_start_and_exact_meter(classes):
+def test_trades_kl_equation_gaussian_start_and_exact_meter(classes):
     class Scores(nn.Module):
         def __init__(self): super().__init__();self.inputs=[]
         def forward(self,x):
@@ -268,7 +269,7 @@ def test_f1_trades_kl_equation_gaussian_start_and_exact_meter(classes):
     assert float(delta.abs().max())>.01
 
 
-def test_f1_training_trades_inner_gaussian_start_only():
+def test_training_trades_inner_gaussian_start_only():
     from defenses.robust_optimization import trades_loss
     class Scores(nn.Module):
         def __init__(self): super().__init__();self.inputs=[]
@@ -280,13 +281,13 @@ def test_f1_training_trades_inner_gaussian_start_only():
     torch.testing.assert_close(net.inputs[1],x+expected)
 
 
-def test_f1_pointwise_sequence_oracle_receives_record_mask_and_exact_query_cost():
-    source,valid=packets([0,1,3,19,20]);mean=np.zeros(6);std=np.ones(6)*100
+def test_pointwise_sequence_oracle_receives_record_mask_and_exact_query_cost():
+    source,valid=packets([1,1,3,19,20]);mean=np.zeros(6);std=np.ones(6)*100
     net=PacketLogits(2);wrapper=PyTorchModelWrapper(net)
     attack=NIDSConstrainedPointwiseAttack(feature_names=NAMES,epsilon=.2,init_queries=2,
         max_queries=3,immutable_features=('DIR','FLG')).bind_model(wrapper)
     with wrapper.attack_mask_context(valid),ModelQueryMeter(wrapper) as meter:
-        out=attack.generate(source,np.ones(5,dtype=int),valid_mask=valid,seed=12,
+        out=attack.generate(source,np.ones(5,dtype=int),_source_applicable=tcp_applicability(valid), valid_mask=valid,seed=12,
             normalization_mean=mean,normalization_std=std,_clean_authoritative_physical=source)
     assert sum(out.queries)==meter.counts.inference_records
     assert meter.counts.gradient_forward_records==0
@@ -294,7 +295,7 @@ def test_f1_pointwise_sequence_oracle_receives_record_mask_and_exact_query_cost(
     assert all(any(np.array_equal(m,valid[i:i+1]) for i in range(5)) for m in net.seen)
 
 
-def test_f1_deepfool_linear_distance_zero_gradient_and_exact_cost():
+def test_deepfool_linear_distance_zero_gradient_and_exact_cost():
     layer=nn.Linear(2,3)
     with torch.no_grad():
         layer.weight.copy_(torch.tensor([[1.,0.],[0.,0.],[2.,0.]]))
@@ -310,7 +311,7 @@ def test_f1_deepfool_linear_distance_zero_gradient_and_exact_cost():
     assert torch.equal(out.adversarial,torch.zeros((2,2)))
 
 
-def test_f1_tantra_is_explicitly_unverified_and_never_paper_admitted():
+def test_tantra_is_explicitly_unverified_and_never_paper_admitted():
     from scripts.native_recipe_report import _method_publication_evidence,_paper_admitted
     evidence=_method_publication_evidence('tantra')
     assert evidence['source_fidelity_status']=='source_fidelity_unverified'
@@ -318,7 +319,7 @@ def test_f1_tantra_is_explicitly_unverified_and_never_paper_admitted():
 
 
 @pytest.mark.parametrize('name',['fgsm','bim','jsma','cw','trades'])
-def test_f1_zero_gradients_do_not_create_updates(name):
+def test_zero_gradients_do_not_create_updates(name):
     class Plateau(nn.Module):
         def forward(self,x):
             z=x.sum(1)*0
@@ -335,7 +336,7 @@ def test_f1_zero_gradients_do_not_create_updates(name):
     else: torch.testing.assert_close(actual,x)
 
 
-def test_f1_jsma_no_valid_pair_and_untargeted_target_selection():
+def test_jsma_no_valid_pair_and_untargeted_target_selection():
     class Scores(nn.Module):
         def forward(self,x):
             s=x[:,0]+x[:,1]
@@ -353,7 +354,7 @@ def test_f1_jsma_no_valid_pair_and_untargeted_target_selection():
 
 @pytest.mark.parametrize('classes',[2,3])
 @pytest.mark.parametrize('targeted',[False,True])
-def test_f1_cw_hinge_and_confidence_boundary_author_ties(classes,targeted):
+def test_cw_hinge_and_confidence_boundary_author_ties(classes,targeted):
     scores=torch.tensor([[1.,0.,-1.],[.5,0.,-1.]])[:,:classes]
     labels=torch.ones(2,dtype=torch.long)
     attack=CWL2Attack(confidence=1.)
@@ -364,8 +365,8 @@ def test_f1_cw_hinge_and_confidence_boundary_author_ties(classes,targeted):
     assert success.tolist()==[True,False]
 
 
-def test_f1_jsma_zero_budget_forward_still_receives_exact_mask():
-    source,valid=packets([0,1,3,19,20])
+def test_jsma_zero_budget_forward_still_receives_exact_mask():
+    source,valid=packets([1,1,3,19,20])
     net=PacketLogits();wrapper=PyTorchModelWrapper(net)
     attack=JSMAAttack(feature_names=NAMES,max_perturbed_features=0,target_label=0).bind_model(wrapper)
     out=raw(attack,torch.as_tensor(source,dtype=torch.float32),np.ones(5,dtype=int),
@@ -375,7 +376,7 @@ def test_f1_jsma_zero_budget_forward_still_receives_exact_mask():
     assert not out.success_mask.any()
 
 
-def test_f1_trades_single_logit_seed_is_independent_of_global_rng():
+def test_trades_single_logit_seed_is_independent_of_global_rng():
     class Binary(nn.Module):
         def forward(self,x): return x.sum(1,keepdim=True)
     attack=TRADESAttack(steps=1).bind_model(PyTorchModelWrapper(Binary()))
@@ -388,7 +389,7 @@ def test_f1_trades_single_logit_seed_is_independent_of_global_rng():
     assert np.all(np.abs(first.adversarial-noise.numpy())>.009)
 
 
-def test_f1_jsma_chunked_jacobian_cost_counts_forwards_not_classes():
+def test_jsma_chunked_jacobian_cost_counts_forwards_not_classes():
     class Scores(nn.Module):
         def forward(self, x):
             score = x[:, 0] + x[:, 1]
@@ -406,7 +407,7 @@ def test_f1_jsma_chunked_jacobian_cost_counts_forwards_not_classes():
     assert meter.counts.inference_records == 6
 
 
-def test_f1_cw_large_protected_coordinates_do_not_disable_finite_tanh_box():
+def test_cw_large_protected_coordinates_do_not_disable_finite_tanh_box():
     # Constant-field normalization can map immutable/padded fields to 1e12.
     # Their dummy interval must stay nondegenerate in float32; the edit mask
     # (rather than those irrelevant bounds) restores the exact protected truth.

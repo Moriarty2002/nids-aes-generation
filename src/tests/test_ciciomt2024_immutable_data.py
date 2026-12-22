@@ -604,11 +604,6 @@ def test_mask_preparation_rejects_nonbinary_without_calling_model():
 def test_retired_preprocessing_denied(name, fields):
     with pytest.raises(ConfigurationError, match='REGISTERED_PHYSICAL_PREPROCESSING_HOLD'):
         require_action_release(name, 'preprocess', fields)
-    for action in ('evaluate_attack', 'train_attack', 'train_nids'):
-        require_action_release('ciciomt2024', action)
-    for action in ('evaluate_distribution_stress', 'calibrate_detector'):
-        with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
-            require_action_release('ciciomt2024', action)
 
 
 @pytest.mark.parametrize('attack', ['deepred', 'mirage', 'tantra', 'problem_space_dummy'])
@@ -616,9 +611,9 @@ def test_no_operational_raw_capture_adapter(attack):
     discover_all()
     assert 'offline_pcap_study' not in DATASETS.names()
     assert attack in ATTACKS.names()
-    with pytest.raises(ConfigurationError, match='PROBLEM_SPACE_HOLD: no maintained operational raw-capture adapter'):
-        evaluate_attack_seed(config={'dataset': {'name': 'ciciot2023'}, 'attack': {'name': attack}},
+    with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
+        evaluate_attack_seed(config={'dataset': {'name': 'ciciomt2024'}, 'attack': {'name': attack}},
                              seed=1, gpu='forbidden')
-    with pytest.raises(ConfigurationError, match='PROBLEM_SPACE_HOLD: no maintained operational raw-capture adapter'):
-        preflight_action(None, {'dataset': {'name': 'ciciot2023'}, 'attack': {'name': attack}},
+    with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
+        preflight_action(None, {'dataset': {'name': 'ciciomt2024'}, 'attack': {'name': attack}},
                          'evaluate_attack', [1])

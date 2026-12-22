@@ -8,7 +8,7 @@ import pytest
 from ciciomt_evidence.barrier import require_action_release, require_problem_space_review
 from core.exceptions import ConfigurationError
 from core.packet_schema import CICIOMT2024_FIELDS
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 
 
 @pytest.mark.parametrize('action', ['train_nids', 'evaluate_attack', 'train_attack'])
@@ -22,6 +22,7 @@ def test_deferred_workstreams_stay_out_of_scope(action):
         require_action_release('ciciomt2024', action, CICIOMT2024_FIELDS)
 
 
+@pytest.mark.held_workstream
 def test_lee_action_is_released_without_releasing_distribution_stress():
     require_action_release('ciciomt2024', 'calibrate_detector', CICIOMT2024_FIELDS)
 

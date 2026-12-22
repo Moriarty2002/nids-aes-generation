@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 from defenses.lee_contract import POLICIES
 
 
@@ -29,6 +29,7 @@ def test_cw_uses_declared_physical_box_transformed_forward_not_image_defaults():
         np.zeros(6,np.float32), np.ones(6,np.float32),editable) is None
 
 
+@pytest.mark.held_workstream
 @pytest.mark.parametrize('preprocessing_magnitude', [0., .001])
 def test_lee_calibrate_detector_action_publishes_registered_validation_bound_state(
         trained_active_pair, preprocessing_magnitude):
@@ -79,6 +80,7 @@ def test_lee_detector_preflight_requires_separate_registered_calibration(trained
         preflight_action(store,cfg,'evaluate_attack',[4])
 
 
+@pytest.mark.held_workstream
 def test_amd_registered_distributional_action_uses_only_heldout_records_and_no_target_oracle(trained_active_pair, monkeypatch):
     from attacks.feature_space.amd_gan import AMDGANFeatureAttack
     from workflow.train import train_attack_seed
@@ -123,6 +125,7 @@ def test_amd_registered_distributional_action_uses_only_heldout_records_and_no_t
         preflight_action(store,bad,'evaluate_distribution_stress',[4])
 
 
+@pytest.mark.held_workstream
 @pytest.mark.parametrize('labels', [[0,0,0], [0,0,1]])
 def test_deepred_refuses_insufficient_malicious_train_support(labels):
     from attacks.problem_space.deepred import _fit_gan

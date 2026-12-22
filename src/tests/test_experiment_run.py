@@ -11,7 +11,10 @@ from omegaconf import OmegaConf
 
 from core.exceptions import ConfigurationError
 from runtime.experiment import ExperimentStore, create_experiment_dir
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
+import torch
+from runtime.checkpoints import _load_checkpoint
+from runtime.factory import _build_model
 
 
 def _manifest(seed=7, *, flatten=False, test_ids=('flow-8', 'flow-9')):
@@ -185,25 +188,8 @@ def test_real_training_two_seeds_use_distinct_models_and_test_ids(trained_active
 
 
 def test_main_orchestration_selects_one_experiment_for_multiple_seeds(tmp_path, monkeypatch):
-    """Exercise main's path lifecycle without claiming real Hydra is installed."""
-    import importlib.util
-    import sys
-    import types
-    from pathlib import Path
-
-    # Runtime Hydra is unavailable in this CPU test environment; the shim only
-    # replaces the CLI decorator. Configuration resolution remains OmegaConf.
-    hydra_stub = types.ModuleType('hydra')
-    hydra_stub.main = lambda **_kwargs: lambda function: function
-    monkeypatch.setitem(sys.modules, 'hydra', hydra_stub)
-    main_file = Path(__file__).resolve().parents[1] / 'main.py'
-    spec = importlib.util.spec_from_file_location('experiment_main_under_test', main_file)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    for name in ('uuid', 'eval_path'):
-        if OmegaConf.has_resolver(name):
-            OmegaConf.clear_resolver(name)
-    spec.loader.exec_module(module)
+    """Exercise the real parent entrypoint with deterministic worker results."""
+    import main as module
 
     store = ExperimentStore(tmp_path / 'versioned', dataset='ciciomt2024', create=True)
     _publish_fake(store, 'mlp', seed=1, split=_manifest(seed=1))
@@ -341,3 +327,59 @@ def test_generator_round_trip_after_relocation_ignores_locator_not_hyperparamete
     with pytest.raises(ConfigurationError, match='configuration differs'):
         moved_store.require('generator', moved_path, seed=2,
                             configuration={**evaluation_config, 'epochs': 6})
+
+
+def test_transformer_head_count_is_bound_to_frozen_checkpoint():
+    torch.manual_seed(29)
+    base = {'name': 'transformer', 'params': {'d_model': 32, 'heads': 4, 'layers': 1}}
+    shape = (2, 20, 6)
+    trained = _build_model(base, shape, device=torch.device('cpu'), num_classes=2)
+    checkpoint = {'model_name': 'transformer', 'model_params': base['params'],
+                  'model_state': trained.model.state_dict()}
+    matching = _build_model(base, shape, device=torch.device('cpu'), num_classes=2)
+    _load_checkpoint(matching, 'synthetic.pt', checkpoint_data=checkpoint)
+    changed = _build_model({'name': 'transformer',
+                            'params': {'d_model': 32, 'heads': 8, 'layers': 1}},
+                           shape, device=torch.device('cpu'), num_classes=2)
+    with pytest.raises(ConfigurationError, match='architecture parameters'):
+        _load_checkpoint(changed, 'synthetic.pt', checkpoint_data=checkpoint)
+
+
+def test_transformer_implicit_default_heads_equal_explicit_default():
+    torch.manual_seed(4)
+    default = {'name': 'transformer', 'params': {'d_model': 32, 'layers': 1}}
+    source = _build_model(default, (1, 20, 6), device=torch.device('cpu'), num_classes=2)
+    configured = _build_model({'name': 'transformer', 'params':
+                               {'d_model': 32, 'layers': 1, 'heads': 4}},
+                              (1, 20, 6), device=torch.device('cpu'), num_classes=2)
+    _load_checkpoint(configured, 'synthetic.pt', checkpoint_data={
+        'model_name': 'transformer', 'model_params': default['params'],
+        'model_state': source.model.state_dict()})
+
+
+def test_generator_claim_refuses_waiting_writer_after_publication(tmp_path, monkeypatch):
+    store = ExperimentStore(tmp_path / 'exp', dataset='ciciomt2024', create=True)
+    path = store.generator_path('a2pm', 'v1', 3)
+    configuration = {'name': 'a2pm', 'variant': 'v1'}
+    original = store.preflight_new
+    initial = True
+
+    def interleaved(kind, candidate):
+        nonlocal initial
+        if initial:
+            initial = False
+            original(kind, candidate)
+            # Writer A finishes between writer B's first preflight and claim.
+            with store.claim_generator(candidate):
+                candidate.write_bytes(b'first publication')
+                store.publish_generator(candidate, seed=3, configuration=configuration)
+            return
+        return original(kind, candidate)
+
+    monkeypatch.setattr(store, 'preflight_new', interleaved)
+    with pytest.raises(ConfigurationError, match='already exists'):
+        with store.claim_generator(path):
+            path.write_bytes(b'forbidden second publication')
+    assert path.read_bytes() == b'first publication'
+    assert store.require('generator', path, seed=3, configuration=configuration)['seed'] == 3
+    assert not path.with_suffix(path.suffix + '.claim').exists()

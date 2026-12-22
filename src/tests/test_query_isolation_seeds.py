@@ -19,7 +19,9 @@ from core.normalization import FeatureNormalization
 from models.wrapper import PyTorchModelWrapper
 from core.seed_roles import role_seed
 
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
+from fixtures.ciciomt2024.numerical_source import tcp_source_view
+from test_ciciomt2024_curated_source import miniature
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
 PAD = np.array([0., 0., -1., -1., -1., 0.], dtype=np.float64)
@@ -65,7 +67,7 @@ def test_scoped_independent_surrogate_and_target_record_counts():
         attack_model=surrogate, target_normalization=normalizer, attack_normalization=normalizer,
         batch_size=2, strict_constraints=True,
     ).run(normalizer.normalize(raw), np.ones(3,dtype=np.int64),feature_names=NAMES,
-          clean_physical=raw,valid_mask=valid)
+          clean_physical=raw,source_view=tcp_source_view(raw, valid), valid_mask=valid)
     metrics = report.metrics
     assert metrics['surrogate_generation_inference_calls'] == 2
     assert metrics['surrogate_generation_inference_records'] == 3
@@ -129,7 +131,7 @@ def test_hidden_attack_target_call_is_blocked_before_adversarial_scoring():
     with pytest.raises(RuntimeError, match='Frozen evaluation target'):
         EvaluationEngine(target,BadAttack(feature_names=NAMES),UniversalConstraintGatekeeper(),
             target_normalization=normalizer).run(normalizer.normalize(raw),np.ones(1,dtype=np.int64),
-                                                  feature_names=NAMES,clean_physical=raw,valid_mask=valid)
+                                                  feature_names=NAMES,clean_physical=raw,source_view=tcp_source_view(raw, valid), valid_mask=valid)
     assert target.pred_batches == [1]  # clean evaluation only
 
 
@@ -145,7 +147,8 @@ def test_seed_role_resolution_and_replicate_defaults():
 
 def test_paired_report_refuses_different_surrogate_identity(tmp_path):
     from scripts.paired_compare import compare_run_dirs, _COMMON_PROTOCOL_KEYS
-    roots=(tmp_path/'a',tmp_path/'b')
+    from fixtures.ciciomt2024.comparison_registry import comparison_directories, commit_comparison_fixtures
+    roots = comparison_directories(tmp_path, ('a', 'b'))
     p={key:'same' for key in _COMMON_PROTOCOL_KEYS}
     p.update({'target_label':0,'strict_constraints':True,'comparable_budget_id':'verified_equal_budget'})
     for root in roots:
@@ -158,46 +161,38 @@ def test_paired_report_refuses_different_surrogate_identity(tmp_path):
     obj=json.loads((roots[1]/'per_seed'/'evaluate_seed_1.json').read_text())
     obj['protocol']['surrogate_checkpoint_sha256']='different'
     (roots[1]/'per_seed'/'evaluate_seed_1.json').write_text(json.dumps(obj),encoding='utf-8')
+    commit_comparison_fixtures(*roots)
     with pytest.raises(ValueError,match='surrogate_checkpoint_sha256'):
         compare_run_dirs(*roots,replicates=20)
 
 
-def test_fixed_classifier_seeds_and_shared_split_allow_repeated_attack_replicates(monkeypatch,tmp_path):
+def test_fixed_classifier_seeds_and_shared_split_allow_repeated_attack_replicates(miniature,tmp_path):
     """Full active-CICIoMT synthetic CPU train/eval across four independent seed roles."""
     from core.registry import discover_all
     from workflow.train import train_nids_seed
     from workflow.evaluate import evaluate_attack_seed
     discover_all()
     torch.set_num_threads(1)
-    lengths=([0,1,3,5,10,19,20,21,30,4] * 4)
-    rows={'Index':[str(i) for i in range(len(lengths))],
-          'LABEL':['benign' if i%2==0 else 'attack' for i in range(len(lengths))],
-          'FEAT_PAD':[100-n for n in lengths]}
-    for name in NAMES:
-        rows[name]=[[
-            float(k+1)+ (1e-12 if name=='IAT' else 0.) if name not in ('DIR','FLG')
-            else (0. if name=='DIR' else 2.) for k in range(n)
-        ] for n in lengths]
-    frame=pd.DataFrame(rows)
-    path=tmp_path/'fixture.parquet';path.write_bytes(b'source identity; reader is mocked')
-    monkeypatch.setattr(pd,'read_parquet',lambda _p:frame.copy())
+    collection, options, _, frame = miniature
+    from runtime.experiment import ExperimentStore
+    from workflow.split_artifacts import prepare_split_seeds
     root=tmp_path/'experiment'
     def config(name):
         params=({'n_estimators':8,'max_depth':4,'n_jobs':1} if name=='random_forest'
                 else {'hidden_dims':[12,6], 'dropout':0.0})
         strategy='sklearn' if name=='random_forest' else 'pytorch'
-        return {'dataset':{'name':'ciciomt2024','params':{'path':str(path),'fields':NAMES,
-                 'label_column':'LABEL','benign_string':'benign','id_column':'Index',
-                 'max_length':20, 'strict_feat_pad':True}},
+        return {'dataset':{'name':'ciciomt2024','params':dict(options, collection_root=str(collection), split_seed=None, fields=NAMES)},
                 'model':{'name':name,'requires_flatten':True,'params':params,
                    'checkpoint':str(root/'checkpoints'/('surrogates' if name=='jmila_surrogate' else 'targets')/name/'none'/'seed{seed}'/'nids.pt'),
                    'training':{'strategy':strategy,'defense_mode':'none','batch_size':8,
                                'epochs':1,'lr':1e-3}},
-                'experiment_dir':str(root), 'data_split':{'test_fraction':.2,'validation_fraction':.25},
+                'experiment_dir':str(root), 'data_split':{'test_fraction':.2,'validation_fraction':.2},
                 'seed_roles':{'split':17},'detector':{'enabled':False},
                 'output_dir':str(tmp_path/'training_logs'/name), 'budget':{'name':'smoke'}}
     surrogate=config('jmila_surrogate')
     target=config('random_forest')
+    store = ExperimentStore(root, dataset='ciciomt2024', create=True)
+    prepare_split_seeds(store, target, [21, 22])
     train_nids_seed(config=surrogate,seed=21,gpu='cpu')
     train_nids_seed(config=target,seed=22,gpu='cpu')
     cfg={**target,'surrogate_model':{'enabled':True,'name':'jmila_surrogate','requires_flatten':True,
@@ -331,7 +326,7 @@ def test_torch_target_logit_retrieval_during_attack_generation_is_blocked():
         EvaluationEngine(target,BadLogitAttack(feature_names=NAMES),UniversalConstraintGatekeeper(),
             target_normalization=normalizer,batch_size=1).run(
                 normalizer.normalize(raw),np.array([1]),feature_names=NAMES,
-                clean_physical=raw,valid_mask=valid)
+                clean_physical=raw,source_view=tcp_source_view(raw, valid), valid_mask=valid)
 
 
 def test_tdtce_declares_surrogate_scoring_query_dependency():

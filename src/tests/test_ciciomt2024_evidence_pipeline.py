@@ -280,18 +280,12 @@ def test_evaluator_keeps_surrogate_separate_from_frozen_target():
     with pytest.raises(ValueError, match='never bind the target model'):
         EvaluationEngine(target, attack, UniversalConstraintGatekeeper(),
                          attack_model=target, dataset_name='ciciomt2024')
-    for action in ('train_nids', 'train_attack', 'evaluate_attack'):
-        require_action_release('CICIoMT2024', action)
-    for action in ('evaluate_distribution_stress', 'calibrate_detector'):
-        with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
-            require_action_release('CICIoMT2024', action)
-    with pytest.raises(ConfigurationError, match='REGISTERED_PHYSICAL_PREPROCESSING_HOLD'):
-        require_action_release('ciciomt2024', 'preprocess')
 
 
 @pytest.mark.parametrize('module,func,expected', [
     ('workflow.distribution_stress', 'distribution_stress_seed', 'DEFERRED_WORKSTREAM'),
-    ('workflow.calibrate_detector', 'calibrate_detector_seed', 'DEFERRED_WORKSTREAM'),
+    pytest.param('workflow.calibrate_detector', 'calibrate_detector_seed', 'DEFERRED_WORKSTREAM',
+                 marks=pytest.mark.held_workstream),
 ])
 def test_direct_deferred_workers_are_not_admitted(module, func, expected):
     target = getattr(importlib.import_module(module), func)

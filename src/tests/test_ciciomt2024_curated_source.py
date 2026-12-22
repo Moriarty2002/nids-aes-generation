@@ -41,10 +41,10 @@ def miniature(tmp_path_factory, request):
     yield from make_miniature(tmp_path_factory.mktemp('curated'), request.param)
 
 
-def make_miniature(root, mode, tcp_control=False):
+def make_miniature(root, mode, tcp_control=False, *, training_rows=None):
     ids, groups, rows, occurrences, metadata = [], [], [], [[], [], []], []
     originals = [identity('source-' + str(i)) for i in range(3)]
-    for row in range(100):
+    for row in range(100 if training_rows is None else len(training_rows)):
         sid = identity(row)
         n = 105 if row == 0 else 3
         records = [(i * 1_000_000 + (59_000_000 if i == 104 else 0),
@@ -58,19 +58,23 @@ def make_miniature(root, mode, tcp_control=False):
                          if position < 2 else tcp(b'', src=B, dst=A, sport=80, dport=1000,
                                                  seq=0, ack=seq+4, flags=16))
                 records.append((i * 1_000_000, frame))
+        label = 'benign' if row % 2 == 0 else 'attack'
+        if training_rows is not None:
+            label, records = training_rows[row]
+            n = len(records)
         packets = [frozen.decode_frame(frozen.Frame(t, i, raw)) for i, (t, raw) in enumerate(records)]
         group = source.conversation_group_id(packets[0].bidirectional_key)
         flow, = frozen.flow_rows(iter(packets))
         ids.append(sid)
         groups.append(group)
         rows.append(dict(zip(CICIOMT2024_FIELDS, flow.physical.T.tolist()), Index=sid, Group_ID=group,
-                         LABEL='benign' if row % 2 == 0 else 'attack', FEAT_PAD=100 - min(n, 100)))
+                         LABEL=label, FEAT_PAD=100 - min(n, 100)))
         first_src = 0 if row == 0 else 2
         metadata.append((row, bytes.fromhex(sid), bytes.fromhex(group), n, bytes.fromhex(originals[first_src]),
                          len(occurrences[first_src]), records[0][0], records[-1][0], 'synthetic',
                          sum(16 + len(raw) for _, raw in records)))
         for k, (t, raw) in enumerate(records):
-            src = (0 if k < 60 else 1) if row == 0 else 2
+            src = (0 if k < min(60, n - 1) else 1) if row == 0 else 2
             occurrences[src].append((row, k, t, raw))
     parquet = root / 'flows.parquet'
     frame = pd.DataFrame(rows)
@@ -144,6 +148,30 @@ def make_miniature(root, mode, tcp_control=False):
         write_json(pin_path, pins)
         mp.setattr(source, 'REGISTRATION_PATH', pin_path)
         yield root, options, pins, frame
+
+
+def make_training_miniature(root, classes, rows_per_class):
+    """Real synthetic TCP occurrences with distinct class/flow measurements."""
+    training_rows = []
+    lengths = (3, 1, 19, 20, 2, 6, 7, 15, 4, 5)
+    for i in range(rows_per_class):
+        for label, name in enumerate(classes):
+            row = len(training_rows)
+            n = lengths[i % len(lengths)]
+            records = []
+            for position in range(n):
+                payload = b'x' * (40 + 10 * label + 3 * i + position)
+                reverse = position == n - 1 and n > 1
+                frame = tcp(payload, src=B if reverse else A, dst=A if reverse else B,
+                            sport=80 if reverse else 1000 + row,
+                            dport=1000 + row if reverse else 80,
+                            seq=100 + position * 200, flags=2, win=2048 + 100 * i,
+                            ttl=64 + label)
+                records.append((position * (1 + i), frame))
+            training_rows.append((name, records))
+    root.mkdir()
+    mode = 'parquet' if importlib.util.find_spec('pyarrow') else 'frame_control'
+    yield from make_miniature(root, mode, training_rows=training_rows)
 
 
 def dataset_for(miniature, seed=1, flatten=False, **overrides):
@@ -299,11 +327,6 @@ def test_training_provenance_requires_a_registered_checkpoint(miniature):
             ds.registered_normalization().mean.setflags(write=True)
         with pytest.raises(ConfigurationError, match='model.checkpoint'):
             authorized_attack_training_indices(ds, ds.raw_arrays()[1], from_context, 1)
-    for action in ('train_nids', 'train_attack', 'evaluate_attack'):
-        require_action_release('ciciomt2024', action)
-    for action in ('calibrate_detector', 'evaluate_distribution_stress'):
-        with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
-            require_action_release('ciciomt2024', action)
 
 
 @pytest.mark.parametrize('defect', ['layout_identity', 'ordered_membership', 'fit_membership', 'stats_layout'])
@@ -493,7 +516,7 @@ def test_retired_preprocessing_has_no_configuration():
     assert 'preprocessing' not in default
 
 
-def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
+def test_current_default_config_uses_registered_schema(monkeypatch, tmp_path):
     hydra = pytest.importorskip('hydra')
     from main import _action
     monkeypatch.chdir(tmp_path)
@@ -516,11 +539,6 @@ def test_current_default_config_is_registered_and_held(monkeypatch, tmp_path):
             assert 'path' not in params and params['flatten'] is None
             assert cfg.model.requires_flatten is flatten
             assert 'num_classes' not in cfg.model
-            for action in ('train_nids', 'train_attack', 'evaluate_attack'):
-                require_action_release(cfg.dataset.name, action)
-            for action in ('calibrate_detector', 'evaluate_distribution_stress'):
-                with pytest.raises(ConfigurationError, match='DEFERRED_WORKSTREAM'):
-                    require_action_release(cfg.dataset.name, action)
     # The CLI guard must deny the retired action before discovery or output writes.
     for name in ('ciciomt2024', 'ciciot2023'):
         retired = OmegaConf.create({'dataset': {'name': name}, 'action': 'preprocess'})

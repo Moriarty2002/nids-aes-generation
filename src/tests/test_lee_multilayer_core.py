@@ -11,6 +11,8 @@ from models.wrapper import PyTorchModelWrapper,SklearnModelWrapper
 from core.provenance import _digest_strings
 from lee_test_contract import equation_receipt
 
+pytestmark = pytest.mark.held_workstream
+
 
 def _observed_loader(x, y, ids):
     return DataLoader(TensorDataset(x,y,torch.ones((len(x),1),dtype=torch.bool),

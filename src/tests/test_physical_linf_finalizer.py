@@ -10,6 +10,7 @@ from constraints.budget import FinalAttackBudget, check_final_budget
 from core.dual_representation import encode_normalized32
 from test_fgsm_physical_projection import fixture, NAMES, RANGES
 from attacks.base import FeatureSpaceAttack
+from fixtures.ciciomt2024.numerical_source import tcp_source_view
 
 
 @pytest.mark.parametrize('cls,mode,effective', [
@@ -137,7 +138,7 @@ def test_exact_attribution_at_actual_gate_boundary(policy, step, conversion_loss
     gate=Gate(strict=True,normalization_mean=mean,normalization_std=target_stats.std);gate.inputs=[]
     output=EvaluationEngine(Target(),a,gate,target_normalization=target_stats,attack_normalization=stats,
         batch_size=2).run(target_stats.normalize(clean),np.ones(5,np.int64),feature_names=names,
-                         clean_physical=clean,valid_mask=mask,attack_input_is_target_normalized=True)
+                         clean_physical=clean,source_view=tcp_source_view(clean, mask), valid_mask=mask,attack_input_is_target_normalized=True)
     raw=np.concatenate(a.proposals);final=np.concatenate(gate.inputs)
     O=encoded_budget_failures(raw,stats.normalize(clean),a.final_budget_contract())
     C=~check_final_budget(decode_physical64(raw,names,mean,std),clean,names,a.final_budget_contract(),mean,std)
@@ -162,7 +163,7 @@ def test_exact_attribution_at_actual_gate_boundary(policy, step, conversion_loss
     audit=dict(policy=policy,step=step,conversion_loss=conversion_loss,target_scale=target_scale,
                optimizer=O.tolist(),conversion=C.tolist(),final=F.tolist(),
                accepted=output.accepted_mask.tolist(),diagnostics=receipt)
-    destination=Path(os.environ.get('G2_P1_RECEIPTS_DIR',str(tmp_path)))
+    destination = tmp_path
     destination.mkdir(parents=True,exist_ok=True)
     (destination/f'attribution-{policy}-{step}-{conversion_loss}-{target_scale}.json').write_text(json.dumps(audit,indent=2)+'\n')
 
@@ -191,7 +192,7 @@ def test_no_final_radius_has_no_fabricated_zero_counts(mode,name,norm):
     output=EvaluationEngine(Target(),Proposal(feature_names=names,budget_mode=mode),
         UniversalConstraintGatekeeper(normalization_mean=mean,normalization_std=std),
         target_normalization=stats,attack_normalization=stats).run(stats.normalize(clean),np.ones(1,np.int64),
-            feature_names=names,clean_physical=clean,valid_mask=mask)
+            feature_names=names,clean_physical=clean,source_view=tcp_source_view(clean, mask), valid_mask=mask)
     receipt=output.attack_result.metadata['budget_stage_diagnostics']
     assert receipt==dict(applicable=False,attempted_count=1,reason='no_registered_final_hard_budget')
 
@@ -214,5 +215,5 @@ def test_bad_hard_configuration_fails_before_clean_target_inference():
         target_normalization=stats,attack_normalization=stats)
     with ModelQueryMeter(source) as meter,pytest.raises(ValueError,match='physical bounds'):
         engine.run(stats.normalize(clean),np.ones(1,np.int64),feature_names=names,
-                   clean_physical=clean,valid_mask=mask)
+                   clean_physical=clean,source_view=tcp_source_view(clean, mask), valid_mask=mask)
     assert meter.counts.inference_records==meter.counts.gradient_forward_records==0

@@ -13,6 +13,8 @@ from torch.nn import functional as F
 
 from attacks.problem_space import mirage as m, deepred as d
 
+pytestmark = pytest.mark.held_workstream
+
 
 def block(times=(0., 1., 3.), sizes=(3, 3, 3), seq=100):
     packets=[]
@@ -41,7 +43,7 @@ def reconstruct(flow,policy=None,**kw):
     return m._reconstruct_flow(flow,m._parse_blocks(flow,1,8),policy or Policy(),**options)
 
 
-def test_f3_mirage_state_transition_reflects_chosen_action():
+def test_mirage_state_transition_reflects_chosen_action():
     flow=block();changed,trace=reconstruct(flow)
     assert [len(p['payload']) for p in changed[:3]]==[3,4,2]
     np.testing.assert_allclose([p['timestamp'] for p in changed[:3]],[0.,1.5,3.])
@@ -53,7 +55,7 @@ def test_f3_mirage_state_transition_reflects_chosen_action():
         assert done==(i==2)
 
 
-def test_f3_mirage_in_memory_block_invariants():
+def test_mirage_in_memory_block_invariants():
     flow=block(seq=2**32-4); original=copy.deepcopy(flow)
     changed,trace=reconstruct(flow)
     assert flow==original and changed[-1] is flow[-1]
@@ -65,7 +67,7 @@ def test_f3_mirage_in_memory_block_invariants():
 
 
 @pytest.mark.parametrize('times',[(0.,0.,1e-13),(0.,1e-13,2e-13),(0.,0.,0.)])
-def test_f3_mirage_zero_and_tiny_intervals(times):
+def test_mirage_zero_and_tiny_intervals(times):
     flow=block(times=times);changed,trace=reconstruct(flow)
     assert changed[0]['timestamp']==times[0] and changed[2]['timestamp']==times[-1]
     gaps=np.diff([p['timestamp'] for p in changed[:3]])
@@ -75,14 +77,14 @@ def test_f3_mirage_zero_and_tiny_intervals(times):
     assert m._statistics(flow).dtype==np.float64
 
 
-def test_f3_mirage_two_packet_structural_limit():
+def test_mirage_two_packet_structural_limit():
     flow=block(times=(0.,1.),sizes=(3,3))
     changed,trace=reconstruct(flow,Policy((1,)))
     assert changed==flow and len(trace)==1 and trace[0][3]
 
 
 @pytest.mark.parametrize('scale',[1e-210,1e-300])
-def test_f3_mirage_causal_timing_preserves_float64_tiny_intervals(scale):
+def test_mirage_causal_timing_preserves_float64_tiny_intervals(scale):
     flow=block(times=(0.,scale,3*scale))
     changed,_=reconstruct(flow)
     # Compute the dimensionless ratio first; multiplying R*w first underflows.
@@ -93,7 +95,7 @@ def test_f3_mirage_causal_timing_preserves_float64_tiny_intervals(scale):
 
 
 @pytest.mark.parametrize('valid_length',[0,1,3,19,20])
-def test_f3_mirage_horizon_and_mask(valid_length):
+def test_mirage_horizon_and_mask(valid_length):
     flow=block();mask=np.arange(20)<valid_length
     changed,trace=reconstruct(flow,valid_mask=mask)
     if valid_length<3: assert changed==flow and trace==[]
@@ -105,11 +107,11 @@ def test_f3_mirage_horizon_and_mask(valid_length):
 
 @pytest.mark.parametrize('histories',[[],[np.empty((0,3))],[np.ones((2,2))],
                                      [np.array([[1.,np.nan,0.]])]])
-def test_f3_mirage_invalid_histories_fail_closed(histories):
+def test_mirage_invalid_histories_fail_closed(histories):
     with pytest.raises(ValueError): m._to_batch(histories,torch.device('cpu'))
 
 
-def test_f3_mirage_bilstm_packed_histories():
+def test_mirage_bilstm_packed_histories():
     torch.manual_seed(3);net=m._BiLSTMQ(6,hidden=4).eval()
     histories=[np.ones((n,3),dtype=np.float32)*n for n in (3,1,5)]
     x,lens=m._to_batch(histories,torch.device('cpu'))
@@ -122,11 +124,11 @@ def test_f3_mirage_bilstm_packed_histories():
 
 
 @pytest.mark.parametrize('p',[0.,.5,1.])
-def test_f3_mirage_reward_source_equation(p):
+def test_mirage_reward_source_equation(p):
     assert m._confidence_reward(p)==pytest.approx(2/(1+math.exp(1-p))-1,abs=1e-15)
 
 
-def test_f3_mirage_surrogate_only_reward():
+def test_mirage_surrogate_only_reward():
     class Simulator(nn.Module):
         def forward(self,x): return torch.tensor([[0.,math.log(3.),math.log(6.)]])
     selected=np.arange(20);mean=np.zeros(20);scale=np.ones(20)
@@ -134,7 +136,7 @@ def test_f3_mirage_surrogate_only_reward():
     assert reward==pytest.approx(2/(1+math.exp(.4))-1,abs=1e-7)
 
 
-def test_f3_mirage_prefix_rewards_and_block_terminals():
+def test_mirage_prefix_rewards_and_block_terminals():
     flow=block();second=block(times=(5.,6.,8.),seq=109)
     flow.extend(second)
     changed,trace=reconstruct(flow,Policy((1,0,1,0)))
@@ -146,7 +148,7 @@ def test_f3_mirage_prefix_rewards_and_block_terminals():
     assert [row[4] for row in replay]==[False,True,False,True]
 
 
-def test_f3_mirage_bellman_terminal_nonterminal():
+def test_mirage_bellman_terminal_nonterminal():
     class Q(nn.Module):
         def __init__(self,values): super().__init__();self.values=nn.Parameter(torch.tensor(values))
         def forward(self,x,lengths): return self.values.expand(len(x),-1)
@@ -162,25 +164,25 @@ def test_f3_mirage_bellman_terminal_nonterminal():
     torch.testing.assert_close(target.values,torch.tensor([.3,.4]))
 
 
-def test_f3_mirage_source_vs_local_action_schema_disclosed():
+def test_mirage_source_vs_local_action_schema_disclosed():
     assert m._FORMAT_VERSION==2
     assert 'discret' in m.__doc__.lower() and 'privacy' in m.__doc__.lower()
 
 
 @pytest.mark.parametrize('bad',[float('nan'),float('inf'),-1.])
-def test_f3_mirage_statistical_transform_rejects_invalid(bad):
+def test_mirage_statistical_transform_rejects_invalid(bad):
     values=np.ones(len(m._STAT_NAMES),dtype=np.float64);values[0]=bad
     with pytest.raises(ValueError):
         m._transform_statistics(values,np.arange(20),np.zeros(20),np.ones(20))
 
 
-def test_f3_mirage_empty_statistics_are_finite():
+def test_mirage_empty_statistics_are_finite():
     values=m._statistics([])
     assert values.dtype==np.float64 and values.shape==(len(m._STAT_NAMES),)
     assert np.array_equal(values,np.zeros_like(values))
 
 
-def test_f3_mirage_selected_feature_transform_fit_and_frozen_missing_class():
+def test_mirage_selected_feature_transform_fit_and_frozen_missing_class():
     x=np.arange(2*len(m._STAT_NAMES),dtype=np.float64).reshape(2,-1)*1e-12
     selected=np.arange(20)
     net,mean,std,_=m._fit_simulator(x,np.array([2,2]),selected,[0,2,5],
@@ -194,7 +196,7 @@ def test_f3_mirage_selected_feature_transform_fit_and_frozen_missing_class():
     assert not any(p.requires_grad for p in net.parameters())
 
 
-def test_f3_deepred_source_generator_input_output_and_shape():
+def test_deepred_source_generator_input_output_and_shape():
     assert list(inspect.signature(d._Generator.forward).parameters)==['self','noise']
     net=d._Generator(4,2).eval()
     assert [(l.in_features,l.out_features) for l in net.layers if isinstance(l,nn.Linear)]==[(4,64),(64,128),(128,256),(256,2)]
@@ -205,7 +207,7 @@ def test_f3_deepred_source_generator_input_output_and_shape():
     assert [l.out_features for l in d._Discriminator(2).layers if isinstance(l,nn.Linear)]==[128,64,32,1]
 
 
-def test_f3_deepred_replace_not_unverified_additive_semantics():
+def test_deepred_replace_not_unverified_additive_semantics():
     x=torch.tensor([[10.,20.,30.]],requires_grad=True)
     replacement=torch.tensor([[3.,7.]],requires_grad=True)
     out=d._create_candidate(x,replacement,(2,0))
@@ -215,7 +217,7 @@ def test_f3_deepred_replace_not_unverified_additive_semantics():
     torch.testing.assert_close(replacement.grad,torch.ones_like(replacement))
 
 
-def test_f3_deepred_primary_secondary_consistency():
+def test_deepred_primary_secondary_consistency():
     x=torch.tensor([[10.,20.,999.]],requires_grad=True)
     result=d._post_modify(x,('src2dst_bytes','dst2src_bytes','bidirectional_bytes'))
     torch.testing.assert_close(result,torch.tensor([[10.,20.,30.]]))
@@ -223,7 +225,7 @@ def test_f3_deepred_primary_secondary_consistency():
     with pytest.raises(ValueError): d._post_modify(x,('src2dst_bytes','stddev_bytes','bidirectional_bytes'))
 
 
-def test_f3_deepred_discriminator_three_populations():
+def test_deepred_discriminator_three_populations():
     net=nn.Linear(2,1,bias=False);net.weight.data[:]=torch.tensor([[.2,-.1]])
     class Flat(nn.Module):
         def __init__(self): super().__init__();self.net=net
@@ -239,7 +241,7 @@ def test_f3_deepred_discriminator_three_populations():
     torch.testing.assert_close(net.weight,torch.tensor([[.2,-.1]])-.1*gradient)
 
 
-def test_f3_deepred_optimizer_isolation_and_gradients():
+def test_deepred_optimizer_isolation_and_gradients():
     torch.manual_seed(5);g=d._Generator(4,1);disc=d._Discriminator(2)
     go=torch.optim.Adam(g.parameters(),lr=.001);do=torch.optim.Adam(disc.parameters(),lr=.001)
     bad=torch.tensor([[3.,5.],[4.,6.]])
@@ -258,7 +260,7 @@ def test_f3_deepred_optimizer_isolation_and_gradients():
     assert all(p.grad is None for p in disc.parameters())
 
 
-def test_f3_deepred_generator_loss_independent_gradient_golden():
+def test_deepred_generator_loss_independent_gradient_golden():
     class G(nn.Module):
         def __init__(self): super().__init__();self.value=nn.Parameter(torch.tensor(2.))
         def forward(self,noise): return self.value.expand(len(noise),1)
@@ -271,7 +273,7 @@ def test_f3_deepred_generator_loss_independent_gradient_golden():
     assert g.value.item()==pytest.approx(2.-.2/(1+math.exp(-4.5)))
 
 
-def test_f3_deepred_eight_coordinate_math_is_not_packet_mapping():
+def test_deepred_eight_coordinate_math_is_not_packet_mapping():
     original=torch.arange(1.,9.).reshape(1,8)
     replacement=torch.tensor([[100.,200.]])
     expected=original.clone();expected[0,0]=100.;expected[0,7]=200.
@@ -279,7 +281,7 @@ def test_f3_deepred_eight_coordinate_math_is_not_packet_mapping():
     with pytest.raises(ValueError): d.DeepRed(attack_features=['src2dst_packets'])
 
 
-def test_f3_deepred_source_populations_do_not_swap_true_class_roles():
+def test_deepred_source_populations_do_not_swap_true_class_roles():
     # Known benign and known malicious source pools must remain distinct even
     # when the authorized surrogate makes a mistake. No target oracle exists.
     truth=np.array([0,1,0,1,2,0])
@@ -288,7 +290,7 @@ def test_f3_deepred_source_populations_do_not_swap_true_class_roles():
                                   [True,True,False,False,True,True])
 
 
-def test_f3_deepred_fractional_baseline_measurement_fails_closed():
+def test_deepred_fractional_baseline_measurement_fails_closed():
     class Constant(nn.Module):
         def forward(self,noise): return torch.tensor([[40.]])
     attack=d.DeepRed(latent_dim=4);attack._generator=Constant()
@@ -297,24 +299,24 @@ def test_f3_deepred_fractional_baseline_measurement_fails_closed():
 
 
 @pytest.mark.parametrize('indices',[(0,0),(),(-1,),(2,)])
-def test_f3_deepred_invalid_reassembly_subset(indices):
+def test_deepred_invalid_reassembly_subset(indices):
     with pytest.raises(ValueError):
         d._create_candidate(torch.ones(2,2),torch.ones(2,len(indices)),indices)
 
 
 @pytest.mark.parametrize('features',[('src2dst_bytes',),('src2dst_max_ps',),('src2dst_bytes','src2dst_max_ps')])
-def test_f3_deepred_single_pair_subset_policy(features):
+def test_deepred_single_pair_subset_policy(features):
     attack=d.DeepRed(attack_features=features)
     assert attack.attack_features==features
 
 
 @pytest.mark.parametrize('features',[(),('src2dst_bytes',)*2,('dst2src_bytes',),('src2dst_packets',),('src2dst_min_ps',)])
-def test_f3_deepred_unavailable_flow_protocol_features_fail_closed(features):
+def test_deepred_unavailable_flow_protocol_features_fail_closed(features):
     with pytest.raises(ValueError): d.DeepRed(attack_features=features)
 
 
 @pytest.mark.parametrize('target',[9.,float('nan'),700.])
-def test_f3_deepred_replacement_action_rejects_invalid(target):
+def test_deepred_replacement_action_rejects_invalid(target):
     class Constant(nn.Module):
         def forward(self,noise): return torch.tensor([[target]])
     attack=d.DeepRed(latent_dim=4);attack._generator=Constant()
@@ -322,7 +324,7 @@ def test_f3_deepred_replacement_action_rejects_invalid(target):
     with pytest.raises(ValueError): attack._delta(np.array([10.,5.],dtype=np.float64),7)
 
 
-def test_f3_deepred_replacement_action_uses_physical_truth():
+def test_deepred_replacement_action_uses_physical_truth():
     class Constant(nn.Module):
         def forward(self,noise): return torch.tensor([[40.2]])
     attack=d.DeepRed(latent_dim=4);attack._generator=Constant()
@@ -332,7 +334,7 @@ def test_f3_deepred_replacement_action_uses_physical_truth():
     np.testing.assert_array_equal(truth,[10.,5.])
 
 
-def test_f3_adapted_roles_do_not_imply_original_evasion_admission():
+def test_adapted_roles_do_not_imply_original_evasion_admission():
     from scripts.native_recipe_report import _method_publication_evidence, _paper_admitted
     for name in ('mirage','deepred'):
         evidence=_method_publication_evidence(name)

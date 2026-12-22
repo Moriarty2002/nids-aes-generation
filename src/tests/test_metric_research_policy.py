@@ -13,6 +13,7 @@ from evaluator.metrics import (
     attack_success_rate, attack_success_rate_by_class, classification_metrics,
     classification_support,
 )
+from test_ciciomt2024_curated_source import miniature
 
 
 def test_valid_predicted_only_class_is_counted_and_metric_is_finite():
@@ -130,6 +131,7 @@ def test_classification_population_support_and_strict_asr_are_separate():
     from evaluator.engine import EvaluationEngine
     from core.normalization import FeatureNormalization
     from core.dual_representation import encode_normalized32
+    from fixtures.ciciomt2024.numerical_source import tcp_source_view
 
     names = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
     clean = np.zeros((3, 20, 6), dtype=np.float64)
@@ -153,7 +155,7 @@ def test_classification_population_support_and_strict_asr_are_separate():
         attack_normalization=FeatureNormalization(np.zeros(6, np.float32), np.ones(6, np.float32), names),
     ).run(encode_normalized32(clean, names, None, None),
           np.array([1, 1, 1], dtype=np.int64), feature_names=names,
-          clean_physical=clean, valid_mask=mask)
+          clean_physical=clean, valid_mask=mask, source_view=tcp_source_view(clean, mask))
     m = report.metrics
     assert m['full_test_clean_support_class_0'] == 0
     assert m['full_test_clean_support_class_1'] == 3
@@ -212,14 +214,13 @@ def test_research_configuration_requires_full_evaluation_and_research_checkpoint
         evaluate_attack_seed(config=cfg, seed=4, gpu='cpu')
 
 
-def test_active_ciciomt_research_training_and_full_test_evaluation(monkeypatch, tmp_path):
+def test_active_ciciomt_research_training_and_full_test_evaluation(miniature, tmp_path):
     """Research-policy CPU integration: actual trainer + transfer evaluator.
 
     The data are synthetic and pd.read_parquet is stubbed; this verifies
     workflow contracts, NOT the physical meaning of real CICIoMT source data.
     """
     import copy
-    import pandas as pd
     import torch
     from core.registry import discover_all
     from workflow.train import train_nids_seed
@@ -229,26 +230,15 @@ def test_active_ciciomt_research_training_and_full_test_evaluation(monkeypatch, 
     discover_all()
     torch.set_num_threads(1)
     names = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
-    # Every record has one real packet and nineteen canonical physical pads.
-    fields = {'PL': 100., 'IAT': .125, 'DIR': 0., 'WIN': 1024., 'FLG': 2., 'TTL': 64.}
-    frame = pd.DataFrame({
-        'Index': [f'flow{i}' for i in range(100)],
-        'LABEL': ['benign' if i % 2 == 0 else 'attack' for i in range(100)],
-        'FEAT_PAD': [99] * 100,
-        **{name: [[value] for _ in range(100)] for name, value in fields.items()},
-    })
-    path = tmp_path / 'synthetic.parquet'
-    path.write_bytes(b'synthetic parquet stub for provenance')
-    monkeypatch.setattr(pd, 'read_parquet', lambda _path: frame.copy())
+    collection, options, _, frame = miniature
+    from runtime.experiment import ExperimentStore
+    from workflow.split_artifacts import prepare_split_seeds
     root = tmp_path / 'experiment'
 
     def cfg_for(name):
         surrogate = name == 'jmila_surrogate'
         return {
-            'dataset': {'name': 'ciciomt2024', 'params': {
-                'path': str(path), 'fields': names, 'label_column': 'LABEL',
-                'benign_string': 'benign', 'id_column': 'Index', 'max_length': 20,
-            }},
+            'dataset': {'name': 'ciciomt2024', 'params': dict(options, collection_root=str(collection), split_seed=None, fields=names)},
             'model': {'name': name, 'requires_flatten': True,
                       'params': ({'hidden_dims': [12, 8], 'dropout': 0.}
                                  if surrogate else {'n_estimators': 8, 'max_depth': 4, 'n_jobs': 1}),
@@ -257,7 +247,7 @@ def test_active_ciciomt_research_training_and_full_test_evaluation(monkeypatch, 
                       'training': {'strategy': 'pytorch' if surrogate else 'sklearn',
                                    'defense_mode': 'none', 'epochs': 1, 'batch_size': 16,
                                    'lr': 1e-3}},
-            'data_split': {'test_fraction': .2, 'validation_fraction': .25},
+            'data_split': {'test_fraction': .2, 'validation_fraction': .2},
             'budget': {'name': 'research'}, 'experiment_dir': str(root),
             'output_dir': str(tmp_path / ('train_surr' if surrogate else 'train_target')),
             'detector': {'enabled': False},
@@ -265,6 +255,8 @@ def test_active_ciciomt_research_training_and_full_test_evaluation(monkeypatch, 
 
     surrogate = cfg_for('jmila_surrogate')
     target = cfg_for('random_forest')
+    store = ExperimentStore(root, dataset='ciciomt2024', create=True)
+    prepare_split_seeds(store, target, [3])
     train_nids_seed(config=surrogate, seed=3, gpu='cpu')
     train_nids_seed(config=target, seed=3, gpu='cpu')
     target['surrogate_model'] = {
@@ -326,7 +318,8 @@ def test_paired_report_versions_and_dependency_aware_intervals(tmp_path):
     protocol['target_label'] = 0
     protocol['strict_constraints'] = True
     protocol['comparable_budget_id'] = 'scientifically_verified_comparable_budget'
-    runs = (tmp_path / 'a', tmp_path / 'b')
+    from fixtures.ciciomt2024.comparison_registry import comparison_directories, commit_comparison_fixtures
+    runs = comparison_directories(tmp_path, ('a', 'b'))
     for side, run in enumerate(runs):
         directory = run / 'per_seed'
         directory.mkdir(parents=True)
@@ -342,6 +335,7 @@ def test_paired_report_versions_and_dependency_aware_intervals(tmp_path):
                 accepted_mask=np.ones(3, dtype=bool), scored_mask=np.ones(3, dtype=bool),
                 group_ids=np.asarray([], dtype=str),
             )
+    commit_comparison_fixtures(*runs)
     report = compare_run_dirs(*runs, replicates=40)
     assert report['across_seed_delta']['delta_asr_mean'] == .5
     assert np.isnan(report['across_seed_delta']['delta_asr_ci95_low'])
@@ -351,5 +345,6 @@ def test_paired_report_versions_and_dependency_aware_intervals(tmp_path):
     corrupted = json.loads(path.read_text())
     corrupted['protocol']['classification_metric_policy_version'] = 'obsolete_version'
     path.write_text(json.dumps(corrupted), encoding='utf-8')
+    commit_comparison_fixtures(*runs)
     with pytest.raises(ValueError, match='classification_metric_policy_version'):
         compare_run_dirs(*runs, replicates=20)

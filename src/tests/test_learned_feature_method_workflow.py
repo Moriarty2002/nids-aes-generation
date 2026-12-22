@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -21,45 +20,46 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def native_pair(monkeypatch,tmp_path):
+def native_pair(tmp_path, request):
     from attacks.feature_space.amd_gan import ciciomt_scenarios
+    from test_ciciomt2024_curated_source import make_training_miniature
+    from workflow.split_artifacts import prepare_split_seeds
+
     discover_all()
     torch.set_num_threads(1)
-    classes=tuple(ciciomt_scenarios()['Scenario_A'])
-    rows={'Index':[],'LABEL':[],'FEAT_PAD':[],**{name:[] for name in NAMES}}
-    for label,name in enumerate(classes):
-        for i in range(10):
-            length=[1,3,19,20,2][i%5]
-            rows['Index'].append(f'class{label}-record{i}')
-            rows['LABEL'].append(name)
-            rows['FEAT_PAD'].append(20-length)
-            for feature in NAMES:
-                rows[feature].append([{'PL':float(80+10*label+i+t),'IAT':(t+1)*1e-13,
-                    'DIR':float(t==length-1 and length>1),'WIN':2048.,'FLG':2.,'TTL':64.}[feature] for t in range(length)])
-    frame=pd.DataFrame(rows)
-    path=tmp_path/'controlled.parquet'
-    path.write_bytes(b'F2 thirteen-class synthetic fixture')
-    monkeypatch.setattr(pd,'read_parquet',lambda path:frame.copy())
-    experiment=tmp_path/'experiment'
-    def model(name,role):
-        return dict(name=name,requires_flatten=True,params=dict(hidden_dims=[12,8],dropout=0.),
-            checkpoint=str(experiment/'checkpoints'/role/name/'none'/'seed{seed}'/'nids.pt'),
-            training=dict(defense_mode='none',strategy='pytorch',epochs=1,batch_size=16,lr=.001,early_stopping_patience=0))
-    cfg=dict(dataset=dict(name='ciciomt2024',params=dict(path=str(path),fields=list(NAMES),
-        label_column='LABEL',id_column='Index',benign_string='benign',max_length=20,strict_feat_pad=True)),
-        model=model('mlp','targets'),data_split=dict(test_fraction=.2,validation_fraction=.25),
-        experiment_dir=str(experiment),output_dir=str(tmp_path/'target_fit'),
-        detector=dict(enabled=False),budget=dict(name='smoke'),
-        seed_roles=dict(split=5,target=7,surrogate=11,attack=13))
-    source=copy.deepcopy(cfg)
-    source['model']=model('jmila_surrogate','surrogates')
-    source['output_dir']=str(tmp_path/'source_fit')
-    train_nids_seed(config=source,seed=11,gpu='cpu')
-    train_nids_seed(config=cfg,seed=7,gpu='cpu')
-    cfg['surrogate_model']={**source['model'],'enabled':True}
-    cfg['evaluation']=dict(attack_access='transfer',strict_constraints=True,strict_multiclass=True,
-                           benign_label=0,batch_size=7)
-    return cfg,tmp_path
+    # Five well-supported classes exercise multiclass admission in every split.
+    # The separately held AMD-GAN case retains its specific scenario labels.
+    amd_case = getattr(getattr(request.node, 'callspec', None), 'params', {}).get('name') == 'amd_gan'
+    classes = (tuple(ciciomt_scenarios()['Scenario_A']) if amd_case else
+               ('benign', 'attack_a', 'attack_b', 'attack_c', 'attack_d'))
+    rows_per_class = 40 if amd_case else 26
+    for collection, options, _, _ in make_training_miniature(
+            tmp_path / 'collection', classes, rows_per_class):
+        experiment = tmp_path / 'experiment'
+        store = ExperimentStore(experiment, dataset='ciciomt2024', create=True)
+
+        def model(name, role):
+            return dict(name=name, requires_flatten=True, params=dict(hidden_dims=[12, 8], dropout=0.),
+                        checkpoint=str(experiment / 'checkpoints' / role / name / 'none' / 'seed{seed}' / 'nids.pt'),
+                        training=dict(defense_mode='none', strategy='pytorch', epochs=1,
+                                      batch_size=16, lr=.001, early_stopping_patience=0))
+
+        cfg = dict(dataset=dict(name='ciciomt2024', params=dict(options,
+                   collection_root=str(collection), split_seed=None, fields=list(NAMES))),
+                   model=model('mlp', 'targets'), data_split=dict(test_fraction=.2, validation_fraction=.2),
+                   experiment_dir=str(experiment), output_dir=str(tmp_path / 'target_fit'),
+                   detector=dict(enabled=False), budget=dict(name='smoke'),
+                   seed_roles=dict(split=5, target=7, surrogate=11, attack=13))
+        source = copy.deepcopy(cfg)
+        source['model'] = model('jmila_surrogate', 'surrogates')
+        source['output_dir'] = str(tmp_path / 'source_fit')
+        prepare_split_seeds(store, cfg, [7, 11])
+        train_nids_seed(config=source, seed=11, gpu='cpu')
+        train_nids_seed(config=cfg, seed=7, gpu='cpu')
+        cfg['surrogate_model'] = {**source['model'], 'enabled': True}
+        cfg['evaluation'] = dict(attack_access='transfer', strict_constraints=True,
+                                 strict_multiclass=True, benign_label=0, batch_size=7)
+        yield cfg, tmp_path
 
 
 def native_attack(cfg,name):
@@ -87,8 +87,10 @@ def native_attack(cfg,name):
     return OmegaConf.to_container(context,resolve=True)['attack']
 
 
-@pytest.mark.parametrize('name',['a2pm','nids_gan','tdtce','amd_gan','transformer_gan'])
-def test_f2_native_registered_fit_reload_heldout(native_pair,monkeypatch,name):
+@pytest.mark.parametrize('name', ['a2pm', 'nids_gan', 'tdtce',
+                                  pytest.param('amd_gan', marks=pytest.mark.held_workstream),
+                                  'transformer_gan'])
+def test_native_registered_fit_reload_heldout(native_pair,monkeypatch,name):
     from models.wrapper import PyTorchModelWrapper
     from attacks.feature_space.amd_gan import AMDGANFeatureAttack
     cfg,directory=native_pair
@@ -119,8 +121,12 @@ def test_f2_native_registered_fit_reload_heldout(native_pair,monkeypatch,name):
         assert sum(payload['surrogate_gradient_forward_costs'])==fit['surrogate_training_gradient_forward_records']
         assert sum(payload['surrogate_inference_costs'])==fit['surrogate_training_inference_records']
         assert len(payload['training_sample_ids'])==len(payload['surrogate_gradient_forward_costs'])
+    elif name == 'transformer_gan':
+        assert calls and not any(gradient for _, gradient in calls)
+        assert sum(n for n, _ in calls) == fit['surrogate_training_inference_records']
+        assert fit['surrogate_training_gradient_records'] == 0
     else:
-        assert calls==[]
+        assert calls == []
     cfg['output_dir']=str(directory/f'{name}_evaluate')
     if name=='amd_gan':
         cfg['distribution_stress']=dict(samples_per_class=3,classifier_trees=5,count_scale=.001)

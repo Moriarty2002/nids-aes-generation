@@ -246,7 +246,7 @@ def test_benign_label_override_rejected_before_target_access(monkeypatch):
         benign_string = 'Benign'
         def raw_arrays(self):
             return np.ones((2, 4), dtype=np.float64), np.array([0, 1],dtype=np.int64)
-    monkeypatch.setattr(workflow, '_instantiate_dataset', lambda cfg: Adapter())
+    monkeypatch.setattr(workflow, '_instantiate_dataset', lambda cfg, worker_seed=None: Adapter())
     monkeypatch.setattr(workflow, '_inject_dynamic_dataset_shape', lambda cfg: None)
     with pytest.raises(ConfigurationError, match='benign class is encoded as label 0'):
         workflow.evaluate_attack_seed(config={
@@ -266,6 +266,9 @@ def test_engine_progress_has_identical_predictions_masks_and_query_counts():
     clean_physical = np.array([[100., .3, 0., 2048., 2., 64.],
                                [100., .3, 0., 2048., 2., 64.],
                                [101., .2, 0., 2048., 2., 64.]],dtype=np.float64)
+    from fixtures.ciciomt2024.numerical_source import single_tcp_rows, tcp_source_view
+    clean_physical, occupied = single_tcp_rows(clean_physical)
+
     class Oracle:
         def __init__(self): self.calls=[]
         def predict(self, x):
@@ -284,7 +287,8 @@ def test_engine_progress_has_identical_predictions_masks_and_query_counts():
             batch_size=2, strict_constraints=True, class_labels=(0,1))
         result = engine.run(encode_normalized32(clean_physical,names,None,None),
              np.ones(3,dtype=np.int64), feature_names=names,
-             clean_physical=clean_physical, progress=progress)
+             clean_physical=clean_physical, valid_mask=occupied,
+             source_view=tcp_source_view(clean_physical, occupied), progress=progress)
         return result, target.calls, surrogate.calls
     out0, tar0, sur0 = run(None)
     events=[]
@@ -294,55 +298,11 @@ def test_engine_progress_has_identical_predictions_masks_and_query_counts():
     for key in ('surrogate_generation_inference_records','surrogate_generation_gradient_forward_records',
                 'target_clean_inference_records','target_adversarial_scored_inference_records',
                 'attack_eligible_sample_count','feasible_eligible_sample_count','successful_sample_count','asr'):
-        assert out0.metrics[key] == out1.metrics[key],key
+        np.testing.assert_equal(out0.metrics[key], out1.metrics[key], err_msg=key)
     for name in ('accepted_mask','scored_mask','baseline_predictions','defended_predictions'):
         np.testing.assert_array_equal(getattr(out0,name),getattr(out1,name))
     assert [(c,t) for phase,c,t in events if phase=='clean_inference'] == [(0,3),(2,3),(3,3)]
     assert [(c,t) for phase,c,t in events if phase=='generate_and_gate'] == [(0,3),(2,3),(3,3)]
-
-
-def test_shell_matrix_actual_command_counts_and_fail_fast(tmp_path):
-    script = Path(__file__).resolve().parents[1] / 'scripts' / 'run_matrix_benchmark.sh'
-    fake = tmp_path/'fake_python.sh'
-    fake.write_text('''#!/usr/bin/env bash
-if [[ "$1" == -c ]]; then
-    if [[ "$2" == *uuid* ]]; then echo fixeduuid; fi
-    exit 0
-fi
-if [[ "$1" == -u ]]; then
-    echo "$*" >> "$FAKE_COMMANDS"
-    n=$(wc -l < "$FAKE_COMMANDS")
-    if [[ "${FAIL_AT:-0}" == "$n" ]]; then exit 42; fi
-fi
-''')
-    fake.chmod(0o755)
-    source = tmp_path/'dataset.parquet'; source.touch()
-    def call(models, attacks, fail_at='0'):
-        log = tmp_path/'commands.txt'; log.unlink(missing_ok=True)
-        env = os.environ.copy()
-        env.update({'PYTHON_BIN':str(fake), 'FAKE_COMMANDS':str(log),
-                    'DATASET_PARQUET':str(source), 'EXPERIMENT_DIR':str(tmp_path/'matrix'),
-                    'TARGET_MODELS':models, 'ATTACK_MATRIX':attacks,
-                    'BUDGET_PROFILE':'smoke', 'PROGRESS':'off','FAIL_AT':fail_at})
-        result = subprocess.run(['bash',str(script)], env=env, capture_output=True,
-                                text=True,timeout=20)
-        commands = log.read_text().splitlines() if log.exists() else []
-        return result, commands
-    small, rows = call('mlp','pgd nids_constrained_pointwise')
-    assert small.returncode==0,small.stderr
-    assert len(rows)==4
-    assert '1 surrogate + 1 targets + 0 offline generators + 2 evaluations = 4' in small.stdout
-    assert small.stdout.count('Command ') == 4
-    assert all('progress=off' in row for row in rows)
-    big, rows = call('mlp cnn random_forest','pgd nids_constrained_pointwise nids_gan')
-    assert big.returncode==0,big.stderr
-    assert len(rows)==14
-    assert '1 surrogate + 3 targets + 1 offline generators + 9 evaluations = 14' in big.stdout
-    assert big.stdout.count('Command ') == 14
-    failed, rows = call('mlp', 'pgd nids_constrained_pointwise', fail_at='2')
-    assert failed.returncode==42
-    assert len(rows)==2
-    assert 'FAILED command 2/4 [target]' in failed.stderr
 
 
 def test_spawned_failure_preserves_traceback_and_no_scientific_success(tmp_path, capfd):

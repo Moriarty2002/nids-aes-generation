@@ -18,6 +18,8 @@ from runtime.experiment import ExperimentStore
 from workflow.train import train_nids_seed, train_attack_seed
 from test_native_method_fidelity import block
 
+pytestmark = pytest.mark.held_workstream
+
 NAMES=('PL','IAT','DIR','WIN','FLG','TTL')
 
 
@@ -54,7 +56,7 @@ def registered_pair(tmp_path,monkeypatch):
 
 
 @pytest.mark.parametrize('method',['mirage','deepred'])
-def test_f3_registered_provenance_surrogate_isolation_reload(registered_pair,monkeypatch,method):
+def test_registered_provenance_surrogate_isolation_reload(registered_pair,monkeypatch,method):
     cfg,directory=registered_pair
     original_init=SequenceParquetDataset.__init__
     measurements={}

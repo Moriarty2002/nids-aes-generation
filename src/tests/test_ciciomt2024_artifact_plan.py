@@ -223,3 +223,34 @@ def test_stage_yaml_preserves_role_seeds_and_exact_model_template(tmp_path):
         assert '{seed}' in restored['model']['checkpoint']
     assert stages[0]['config']['action'] == 'train_nids'
     assert stages[-1]['config']['action'] == 'train_attack'
+
+
+def test_transfer_without_surrogate_is_structured_hold(tmp_path):
+    store = ExperimentStore(tmp_path / 'exp', dataset='ciciomt2024', create=True)
+    cfg = _config(store.root, attack='fgsm')
+    cfg.pop('surrogate_model')
+    result = plan_seed_artifacts(store, cfg, [31], surrogate_training_model=None)
+    assert result['status'] == 'HOLD' and result['stages'] == []
+    assert any('surrogate' in blocker.lower() for blocker in result['blockers'])
+
+
+def test_model_independent_fgsm_has_no_fitting_stages(tmp_path):
+    store = ExperimentStore(tmp_path / 'exp', dataset='ciciomt2024', create=True)
+    cfg = _config(store.root, attack='fgsm')
+    cfg['evaluation']['attack_access'] = 'model_independent'
+    cfg['surrogate_model']['enabled'] = False
+    result = plan_seed_artifacts(store, cfg, [31], surrogate_training_model=None)
+    assert result['status'] == 'HOLD' and result['stages'] == []
+    assert any('surrogate' in blocker.lower() or 'model_independent' in blocker.lower()
+               for blocker in result['blockers'])
+
+
+def test_valid_model_independent_centroid_can_plan(tmp_path):
+    store = ExperimentStore(tmp_path / 'exp', dataset='ciciomt2024', create=True)
+    cfg = _config(store.root, attack='benign_centroid_drift')
+    cfg['evaluation']['attack_access'] = 'model_independent'
+    cfg['surrogate_model']['enabled'] = False
+    cfg['seed_roles']['attack'] = 35
+    result = plan_seed_artifacts(store, cfg, [31], surrogate_training_model=None)
+    assert result['status'] == 'PREPARATION_REQUIRED', result['blockers']
+    assert [stage['role'] for stage in result['stages']] == ['target', 'generator']

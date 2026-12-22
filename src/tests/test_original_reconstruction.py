@@ -6,6 +6,7 @@ import pytest
 
 from core.registry import ATTACKS, discover_all
 from core.dual_representation import encode_normalized32
+from fixtures.ciciomt2024.numerical_source import tcp_applicability, tcp_source_view
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
 PAD = np.array([0., 0., -1., -1., -1., 0.], dtype=np.float64)
@@ -39,7 +40,7 @@ def test_pointwise_cannot_refine_without_surrogate_success():
         epsilon=0.2, init_queries=4, max_queries=12, target_label=0)
     attack.bind_model(oracle)
     result = attack.generate(source, np.ones(1, dtype=int), seed=12,
-        valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
+        _source_applicable=tcp_applicability(valid), valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
         normalization_std=np.ones(6,dtype=np.float32), _clean_authoritative_physical=source)
     assert result.queries.tolist() == [oracle.calls]
     assert not result.successful().any()
@@ -60,7 +61,7 @@ def test_pointwise_preserves_float64_masks_and_calls_only_surrogate():
         epsilon=0.2, init_queries=2, max_queries=10, target_label=0)
     attack.bind_model(oracle)
     result = attack.generate(source, np.ones(1,dtype=int), seed=8,
-        valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
+        _source_applicable=tcp_applicability(valid), valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
         normalization_std=np.ones(6,dtype=np.float32), _clean_authoritative_physical=source)
     assert result.queries.tolist() == [oracle.calls]
     assert np.array_equal(result.authoritative_physical.view('u8'), source.view('u8'))
@@ -89,7 +90,7 @@ def test_pointwise_successful_random_init_must_precede_refinement_and_preserve_l
         epsilon=.4, init_queries=18, max_queries=64, binary_steps=5, target_label=0)
     attack.bind_model(oracle)
     result = attack.generate(source, np.ones(1,dtype=int), seed=10,
-        valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
+        _source_applicable=tcp_applicability(valid), valid_mask=valid, normalization_mean=np.zeros(6,dtype=np.float32),
         normalization_std=np.ones(6,dtype=np.float32)*100., _clean_authoritative_physical=source)
     assert result.queries[0] == oracle.calls <= attack.max_queries
     assert result.successful().tolist() == [True]
@@ -127,7 +128,7 @@ def test_pointwise_full_evaluator_isolation_and_feasible_asr_denominator():
         attack_model=surrogate, target_normalization=norm, attack_normalization=norm,
         strict_constraints=True,batch_size=2).run(norm.normalize(source),
            np.ones(2,dtype=np.int64),feature_names=NAMES,clean_physical=source,
-           valid_mask=valid)
+           source_view=tcp_source_view(source, valid), valid_mask=valid)
     # Only the independent evaluator can access target, never generation.
     assert sum(target.calls) == 2 + int(report.scored_mask.sum())
     assert sum(surrogate.calls) == report.metrics['surrogate_generation_inference_records']

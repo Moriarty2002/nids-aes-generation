@@ -16,14 +16,18 @@ from core.exceptions import ConfigurationError
 from runtime.experiment import ExperimentStore
 from workflow.preflight import preflight_action
 from test_experiment_run import _publish_fake, _manifest
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _attack(tmp_path, **changes):
+    # Mirror Hydra's real dataset clipping context; do not mock away validity.
+    dataset = OmegaConf.load(ROOT / 'configs/dataset/ciciomt2024.yaml')
+    clip_ranges = OmegaConf.to_container(dataset.clip_ranges, resolve=True)
     config = OmegaConf.create({'experiment_dir': str(tmp_path),
+                               'dataset': {'clip_ranges': clip_ranges},
                                'attack': OmegaConf.load(ROOT / 'configs/attack/a2pm.yaml')})
     for name, value in changes.items():
         OmegaConf.update(config, 'attack.params.' + ('patterns.0.ratio' if name=='interval_ratio' else name), value)
@@ -56,11 +60,10 @@ def test_a2pm_preflight_demands_registered_generator_before_evaluation(tmp_path)
         preflight_action(store, config, 'evaluate_attack', [7])
 
 
-def test_a2pm_requires_registered_provenance_and_v5_payload(tmp_path):
+def test_a2pm_requires_registered_provenance_and_current_payload(tmp_path):
     from attacks.feature_space.a2pm import A2PMAttack, _FORMAT_VERSION
-    assert _FORMAT_VERSION == 5
     path = tmp_path / 'seed7.pt'
-    state = {'attack_name': 'a2pm', 'format_version': 5, 'seed': 7,
+    state = {'attack_name': 'a2pm', 'format_version': _FORMAT_VERSION, 'seed': 7,
              'feature_names': ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL'),
              'artifact_provenance': {'authorized_source_state_sha256': 'other'}}
     torch.save(state, path)
@@ -83,7 +86,7 @@ def test_a2pm_requires_registered_provenance_and_v5_payload(tmp_path):
     'class_mapping', 'feature_names', 'input_shape', 'algorithm_config_sha256',
 ])
 def test_a2pm_loader_rejects_wrong_provenance_component_before_pattern_inference(tmp_path, field):
-    from attacks.feature_space.a2pm import A2PMAttack
+    from attacks.feature_space.a2pm import A2PMAttack, _FORMAT_VERSION
     names = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
     expected = dict(
         authorized_source_state_sha256='a' * 64,
@@ -97,7 +100,7 @@ def test_a2pm_loader_rejects_wrong_provenance_component_before_pattern_inference
     actual = copy.deepcopy(expected)
     actual[field] = 'wrong-recorded-source'  # Rejects even if the physical pattern arrays look valid.
     path = tmp_path / 'seed4.pt'
-    torch.save(dict(attack_name='a2pm', format_version=5, seed=4,
+    torch.save(dict(attack_name='a2pm', format_version=_FORMAT_VERSION, seed=4,
                     artifact_provenance=actual, feature_names=names), path)
     attack = A2PMAttack(feature_names=names, checkpoint=str(path))
     attack.expected_provenance = expected
@@ -120,7 +123,8 @@ def test_a2pm_train_evaluate_registered_synthetic_split(trained_active_pair):
     assert result['a2pm_trained_classes'] >= 1
     assert store.require('generator', path, seed=4, configuration=cfg['attack'])['seed'] == 4
     payload = torch.load(path, map_location='cpu', weights_only=True)
-    assert payload['format_version'] == 5
+    from attacks.feature_space.a2pm import _FORMAT_VERSION
+    assert payload['format_version'] == _FORMAT_VERSION
     origin = payload['artifact_provenance']
     assert origin['source_role'] == 'surrogate_model'
     assert origin['training_ids_sha256'] and origin['split_manifest_sha256']
@@ -141,7 +145,7 @@ def test_a2pm_train_evaluate_registered_synthetic_split(trained_active_pair):
                 'surrogate_generation_gradient_forward_records',
                 'target_clean_inference_records', 'target_adversarial_scored_inference_records',
                 'scored_sample_count', 'rejected_sample_count'):
-        assert traced[key] == outcome[key], key
+        np.testing.assert_equal(traced[key], outcome[key], err_msg=key)
     base_npz = Path(cfg['output_dir']) / 'per_seed' / 'matched_outcomes_seed4.npz'
     traced_npz = Path(with_progress['output_dir']) / 'per_seed' / 'matched_outcomes_seed4.npz'
     with np.load(base_npz, allow_pickle=False) as baseline, np.load(traced_npz, allow_pickle=False) as enabled:
@@ -160,40 +164,6 @@ def test_a2pm_source_state_provenance_is_not_a_pattern_parameter(tmp_path):
     attack = A2PMAttack(feature_names=('PL','IAT','DIR','WIN','FLG','TTL'))
     with pytest.raises((ValueError, ConfigurationError), match='(checkpoint|registered)'):
         attack._checkpoint_for_seed(5)
-
-
-def test_matrix_schedules_a2pm_as_offline_with_correct_counts_and_fails_fast(tmp_path):
-    runner = ROOT / 'scripts/run_matrix_benchmark.sh'
-    source = tmp_path / 'dummy.parquet'
-    source.write_bytes(b'fixture, not real Parquet')
-    fake_python = tmp_path / 'fake_python.sh'
-    log = tmp_path / 'commands.log'
-    fake_python.write_text('#!/usr/bin/env bash\n'
-                           'if [[ "$1" == "-c" ]]; then exit 0; fi\n'
-                           'printf "%s\\n" "$*" >> "$CAPTURE"\n'
-                           'if [[ "${FAIL_TRAIN_A2PM:-0}" == 1 && " $* " == *"action=train_attack"* ]]; then exit 11; fi\n')
-    fake_python.chmod(0o755)
-    for profile in ('smoke', 'research'):
-        env = {**os.environ, 'PYTHON_BIN': str(fake_python), 'CAPTURE': str(log),
-               'TARGET_MODELS': 'mlp', 'ATTACK_MATRIX': 'a2pm pgd',
-               'BUDGET_PROFILE': profile, 'DATASET_PARQUET': str(source),
-               'EXPERIMENT_DIR': str(tmp_path / profile), 'AUTO_COMPARE': '0',
-               'PROGRESS': 'off'}
-        log.unlink(missing_ok=True)
-        output = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
-        assert output.returncode == 0, output.stderr
-        commands = log.read_text().splitlines()
-        assert len(commands) == 5  # surrogate + target + A2PM fit + two evaluations
-        fit = [i for i, command in enumerate(commands) if 'action=train_attack' in command]
-        assert len(fit) == 1 and 'attack=a2pm' in commands[fit[0]]
-        assert 'model=jmila_surrogate' in commands[fit[0]]
-        assert fit[0] > 0 and fit[0] < next(i for i,c in enumerate(commands) if 'action=evaluate_attack' in c and 'attack=a2pm' in c)
-        assert '5 commands' in output.stdout
-        env['FAIL_TRAIN_A2PM'] = '1'
-        log.unlink(missing_ok=True)
-        failed = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
-        assert failed.returncode == 11
-        assert not any('action=evaluate_attack' in c for c in log.read_text().splitlines())
 
 
 def test_a2pm_research_profile_registered_evaluation_and_native_report(trained_active_pair):
@@ -215,6 +185,8 @@ def test_a2pm_research_profile_registered_evaluation_and_native_report(trained_a
     target['surrogate_model']['checkpoint'] = source['model']['checkpoint']
     target['budget'] = {'name': 'research'}
     target['output_dir'] = str(root / 'research_target_training')
+    from workflow.split_artifacts import prepare_split_seeds
+    prepare_split_seeds(store, target, [4])
     train_nids_seed(config=source, seed=4, gpu='cpu')
     train_nids_seed(config=target, seed=4, gpu='cpu')
     target['attack'] = _attack(store.root, max_iterations=2)

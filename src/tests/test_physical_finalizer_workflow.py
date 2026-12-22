@@ -18,7 +18,7 @@ from workflow.train import train_attack_seed, train_nids_seed
 from workflow.evaluate import evaluate_attack_seed
 from test_learned_feature_method_workflow import native_pair, native_attack
 from test_packet_optimization_workflow import native
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 
 
 @pytest.mark.parametrize('name',['fgsm','bim','pgd','nids_constrained_pointwise','tdtce'])
@@ -105,7 +105,7 @@ def test_registered_finalizer_ablation_preserves_optimizer_and_costs(native_pair
         checkpoints=before,source_state_sha256=source_state,source_traces=traces,
         final_physical_sha256=physical,reports=reports,identical_optimizer_calls=True,
         deterministic_finalization=True,checkpoint_bytes_unchanged=True)
-    destination=Path(os.environ.get('G2_P1_RECEIPTS_DIR',str(directory)))
+    destination = directory
     destination.mkdir(parents=True,exist_ok=True)
     (destination/f'lifecycle-{name}-{"cnn" if cnn else "mlp"}.json').write_text(json.dumps(evidence,indent=2)+'\n')
 
@@ -120,10 +120,7 @@ def test_shared_finalizer_does_not_require_current_code_revision(trained_active_
         result=load(path)
         if role in Path(path).parts:result['source_revision_sha256']='0'*64
         return result
-    from core.exceptions import ConfigurationError
-    monkeypatch.setattr(workflow,'_load_checkpoint_metadata',older_revision)
-    # This legacy synthetic fixture lacks authoritative PCAP source views.
-    # Source-revision mismatch must no longer be the blocker, while source
-    # attestation must *still* refuse the invalid fixture.
-    with pytest.raises(ConfigurationError,match='registered source view unavailable'):
-        evaluate_attack_seed(config=cfg,seed=4,gpu='cpu')
+    monkeypatch.setattr(workflow, '_load_checkpoint_metadata', older_revision)
+    result = evaluate_attack_seed(config=cfg, seed=4, gpu='cpu')
+    assert result['full_test_sample_count'] == 8
+    assert result['surrogate_generation_gradient_forward_records'] == 8

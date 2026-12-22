@@ -11,6 +11,8 @@ from lee_test_contract import equation_receipt
 from models.wrapper import PyTorchModelWrapper
 from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
 
+pytestmark = pytest.mark.held_workstream
+
 
 def _fixture(magnitude=0.):
     torch.manual_seed(73)

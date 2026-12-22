@@ -1,4 +1,4 @@
-"""E5B-P scientific fixtures; synthetic only, no Lee population-policy changes."""
+"""FGSM physical projection, precision, and independent gate admission."""
 from __future__ import annotations
 
 import numpy as np

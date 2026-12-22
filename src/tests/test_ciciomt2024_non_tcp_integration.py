@@ -51,6 +51,7 @@ def test_empty_preflight_does_not_hold():
                for row in ledger.rows)
 
 
+@pytest.mark.held_workstream
 def test_lee_clean_admission_missing_mask_is_evidence_hold():
     x, mask = clean_udp()
     norm = SimpleNamespace(mean=np.zeros(6), std=np.ones(6))
@@ -58,6 +59,7 @@ def test_lee_clean_admission_missing_mask_is_evidence_hold():
         _clean_admission(x, norm, NAMES, mask, SimpleNamespace(), {})
 
 
+@pytest.mark.held_workstream
 def test_lee_pair_admission_propagates_evidence_hold_not_gate_rejected():
     x, mask = clean_udp()
     norm = SimpleNamespace(mean=np.zeros(6), std=np.ones(6))
@@ -66,6 +68,7 @@ def test_lee_pair_admission_propagates_evidence_hold_not_gate_rejected():
                     SimpleNamespace(), ('DIR', 'FLG'), {}, None)
 
 
+@pytest.mark.held_workstream
 def test_eat_canonical_entry_holds_before_any_training():
     # Deliberately pass no model/training fixtures. The EAT source-evidence
     # guard must stop before touching any of them.
@@ -104,6 +107,7 @@ def test_contradictory_detached_applicability_is_a_hold_not_source_invalidity():
             valid_mask=mask, source_applicable=applicable)
 
 
+@pytest.mark.held_workstream
 @pytest.mark.parametrize('defense_mode', ['empirical_at', 'pgd', 'trades'])
 def test_held_adversarial_defense_entry_precedes_device_or_model(monkeypatch, defense_mode):
     import workflow.train as training
@@ -116,6 +120,7 @@ def test_held_adversarial_defense_entry_precedes_device_or_model(monkeypatch, de
         training.train_nids_seed(config=config, seed=1, gpu='cpu')
 
 
+@pytest.mark.held_workstream
 def test_held_lee_entry_precedes_device_or_model(monkeypatch):
     import workflow.calibrate_detector as calibration
 

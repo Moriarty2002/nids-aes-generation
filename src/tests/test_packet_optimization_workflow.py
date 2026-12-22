@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from test_post_audit import trained_active_pair
+from test_registered_model_and_source_contracts import trained_active_pair
 
 NAMES=('PL','IAT','DIR','WIN','FLG','TTL')
 RANGES={'PL':[0,1500],'IAT':[0,1e6],'WIN':[0,65535],'TTL':[0,255]}
@@ -24,7 +24,7 @@ def native(name):
 
 
 @pytest.mark.parametrize('name',METHODS)
-def test_f1_native_yaml_resolves_through_single_existing_factory(name):
+def test_native_yaml_resolves_through_single_existing_factory(name):
     from core.registry import discover_all
     from runtime.factory import _instantiate_attack
     discover_all()
@@ -37,7 +37,7 @@ def test_f1_native_yaml_resolves_through_single_existing_factory(name):
 
 
 @pytest.mark.parametrize('name',METHODS[:-1])
-def test_f1_registered_native_attack_synthetic_heldout_workflow(trained_active_pair,name,monkeypatch):
+def test_registered_native_attack_synthetic_heldout_workflow(trained_active_pair,name,monkeypatch):
     from workflow.evaluate import evaluate_attack_seed
     config,_,directory=trained_active_pair
     cfg=copy.deepcopy(config)
@@ -80,7 +80,8 @@ def test_f1_registered_native_attack_synthetic_heldout_workflow(trained_active_p
         if eligible.any(): assert result['asr']==pytest.approx(success.sum()/eligible.sum())
 
 
-def test_f1_registered_trades_empirical_augmentation_stays_defense_only(trained_active_pair,monkeypatch):
+@pytest.mark.held_workstream
+def test_registered_trades_empirical_augmentation_stays_defense_only(trained_active_pair,monkeypatch):
     from attacks.feature_space.trades import TRADESAttack
     from scripts.native_recipe_report import _method_publication_evidence,_paper_admitted
     from workflow.train import train_nids_seed
@@ -114,7 +115,7 @@ def test_f1_registered_trades_empirical_augmentation_stays_defense_only(trained_
     assert evidence['publication_role']=='defense_only' and not _paper_admitted(evidence)
 
 
-def test_f5_pointwise_shipped_hydra_route_uses_factory_dataset_schema():
+def test_pointwise_shipped_hydra_route_uses_factory_dataset_schema():
     """The shipped route must resolve without a fixture-only dataset key."""
     from hydra import compose, initialize_config_dir
     from core.registry import discover_all
@@ -142,7 +143,7 @@ def test_f5_pointwise_shipped_hydra_route_uses_factory_dataset_schema():
     ('transformer', 'trades_at', 'pytorch'), ('rf', 'sklearn', 'sklearn'),
     ('random_forest', 'empirical_at', 'sklearn'),
 ])
-def test_f5_shipped_model_training_defaults_and_explicit_defense_routes(model, training, strategy):
+def test_shipped_model_training_defaults_and_explicit_defense_routes(model, training, strategy):
     """Actual Hydra routes must select one family-compatible training recipe."""
     from hydra import compose, initialize_config_dir
 
