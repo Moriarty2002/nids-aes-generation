@@ -233,11 +233,12 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     classifier checkpoint. This is a detector-only experiment action.
     """
     cfg = _cfg(config)
-    require_action_release(cfg['dataset']['name'], 'calibrate_detector')
     detector_cfg = dict(cfg.get('detector') or {})
     if not detector_cfg.get('enabled') or detector_cfg.get('name') != LeeMultilayerMahalanobis.REGISTRY_NAME:
         raise ConfigurationError('calibrate_detector requires enabled Lee multilayer detector')
+    # Reject legacy/noncanonical detector policy before dataset or device access.
     validate_config(detector_cfg)
+    require_action_release(cfg['dataset']['name'], 'calibrate_detector')
     if str((cfg.get('evaluation') or {}).get('strict_constraints', True)).lower() == 'false':
         raise ConfigurationError('Detector calibration requires strict physical admission')
     dc = dict(detector_cfg.get('params') or {})

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Callable
 
 import numpy as np
 import torch
@@ -30,6 +31,7 @@ TrainingBatch = (
     tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 )
 
 
@@ -245,6 +247,7 @@ def train_classifier(
     logger: logging.Logger | None = None,
     perturbation_mask_fn: PerturbationMaskFn | None = None,
     progress: ProgressCallback | None = None,
+    physical_projection_fn: Callable[..., torch.Tensor] | None = None,
 ) -> TrainingSummary:
     """Train a NIDS using natural, PGD adversarial, or TRADES training.
 
@@ -269,6 +272,9 @@ def train_classifier(
             A third training-batch tensor, when present, supplies true packet
             validity (B,T), independent of shuffle order. Both restrictions are
             intersected before random starts and at every PGD/TRADES step.
+        physical_projection_fn: Optional post-generation physical adaptation of
+            the PGD/TRADES training view. Batches then carry the authoritative
+            physical float64 rows as a fifth tensor.
     """
     if epochs < 1:
         raise ValueError("epochs must be >= 1")
@@ -283,6 +289,9 @@ def train_classifier(
         )
     if trades_beta < 0:
         raise ValueError("trades_beta must be >= 0")
+
+    if physical_projection_fn is not None and mode not in {"pgd", "trades"}:
+        raise ValueError("Physical projection belongs only to robust training")
 
     # Normalize the optional patience value without requiring it to be present
     # in existing Hydra configurations.
@@ -385,11 +394,14 @@ def train_classifier(
             progress(train_phase, completed=0, total=len(train_loader),
                      unit='batches', epoch=epoch, epochs=epochs)
         for train_batch_number, train_batch in enumerate(train_loader, start=1):
-            if not isinstance(train_batch, (tuple, list)) or len(train_batch) not in (2, 3, 4):
-                raise ValueError("Training batches must be (x,y[,occupied[,applicable]])")
+            if not isinstance(train_batch, (tuple, list)) or len(train_batch) not in (2, 3, 4, 5):
+                raise ValueError("Training batches must be (x,y[,occupied[,applicable[,physical]]])")
             x, y = train_batch[:2]
             batch_valid_mask = train_batch[2] if len(train_batch) >= 3 else None
-            batch_applicable = train_batch[3] if len(train_batch) == 4 else None
+            batch_applicable = train_batch[3] if len(train_batch) >= 4 else None
+            batch_physical = train_batch[4] if len(train_batch) == 5 else None
+            if (batch_physical is None) != (physical_projection_fn is None):
+                raise ValueError("Physical projection requires (x,y,occupied,applicable,physical) batches")
             if batch_applicable is not None and mode not in {"pgd", "trades"}:
                 raise ValueError("Field applicability belongs only to robust training")
             x = x.to(
@@ -416,7 +428,15 @@ def train_classifier(
                     packet_applicable_mask=batch_applicable,
                 )
 
-            loss, logits = step_fn(model, x, y, batch_mask_fn, batch_valid_mask)
+            batch_projection_fn = None
+            if physical_projection_fn is not None:
+                batch_projection_fn = partial(
+                    physical_projection_fn, physical=batch_physical,
+                    valid_mask=batch_valid_mask, applicable=batch_applicable,
+                )
+
+            loss, logits = step_fn(model, x, y, batch_mask_fn, batch_valid_mask,
+                                   batch_projection_fn)
 
             loss.backward()
             optimizer.step()

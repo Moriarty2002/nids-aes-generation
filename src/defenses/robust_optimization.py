@@ -14,8 +14,11 @@ from models.forward import forward_model
 
 DefenseMode = Literal["none", "pgd", "trades"]
 PerturbationMaskFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+# (finished adversarial batch, clean batch) -> adapted adversarial batch.
+ProjectionFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 StepFn = Callable[
-    [nn.Module, torch.Tensor, torch.Tensor, PerturbationMaskFn | None, torch.Tensor | None],
+    [nn.Module, torch.Tensor, torch.Tensor, PerturbationMaskFn | None, torch.Tensor | None,
+     ProjectionFn | None],
     tuple[torch.Tensor, torch.Tensor],
 ]
 
@@ -133,6 +136,7 @@ def _trades_loss_and_logits(
     beta: float,
     perturbation_mask_fn: PerturbationMaskFn | None = None,
     valid_mask: torch.Tensor | None = None,
+    projection_fn: ProjectionFn | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_robust_parameters(epsilon, step_size, steps, beta)
 
@@ -167,6 +171,10 @@ def _trades_loss_and_logits(
         model.train(was_training)
 
     adversarial = (x + delta.detach()).detach()
+    # NIDS adaptation: applied once to the finished inner maximization, outside
+    # autograd. The KL optimizer above and the outer objective are unchanged.
+    if projection_fn is not None:
+        adversarial = projection_fn(adversarial, x)
     # Author trades.py evaluates CE(clean), KL-adversarial, then KL-clean
     # separately: concatenation or reuse changes BN buffers and dropout draws.
     # Packet masks replace the source image box; these are training views only.
@@ -225,13 +233,17 @@ def make_step_fn(
             model: nn.Module, x: torch.Tensor, y: torch.Tensor,
             batch_mask_fn: PerturbationMaskFn | None = None,
             valid_mask: torch.Tensor | None = None,
+            projection_fn: ProjectionFn | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             delta = _pgd_delta(
                 model, x, y, epsilon, alpha, steps,
                 batch_mask_fn if batch_mask_fn is not None else perturbation_mask_fn,
                 valid_mask=valid_mask,
             )
-            logits = forward_model(model, x + delta, valid_mask)
+            adversarial = x + delta
+            if projection_fn is not None:
+                adversarial = projection_fn(adversarial, x)
+            logits = forward_model(model, adversarial, valid_mask)
             return _classification_loss(logits, y), logits
         return pgd_step
     if mode == "trades":
@@ -239,11 +251,12 @@ def make_step_fn(
             model: nn.Module, x: torch.Tensor, y: torch.Tensor,
             batch_mask_fn: PerturbationMaskFn | None = None,
             valid_mask: torch.Tensor | None = None,
+            projection_fn: ProjectionFn | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             del model
             return _trades_loss_and_logits(
                 wrapper, x, y, epsilon=epsilon, step_size=alpha, steps=steps,
-                beta=trades_beta, valid_mask=valid_mask,
+                beta=trades_beta, valid_mask=valid_mask, projection_fn=projection_fn,
                 perturbation_mask_fn=(
                     batch_mask_fn if batch_mask_fn is not None else perturbation_mask_fn
                 ),
@@ -254,8 +267,9 @@ def make_step_fn(
         model: nn.Module, x: torch.Tensor, y: torch.Tensor,
         batch_mask_fn: PerturbationMaskFn | None = None,
         valid_mask: torch.Tensor | None = None,
+        projection_fn: ProjectionFn | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del batch_mask_fn
+        del batch_mask_fn, projection_fn
         logits = forward_model(model, x, valid_mask)
         return _classification_loss(logits, y), logits
     return natural_step
@@ -264,6 +278,7 @@ def make_step_fn(
 __all__ = [
     "DefenseMode",
     "PerturbationMaskFn",
+    "ProjectionFn",
     "StepFn",
     "_classification_loss",
     "_pgd_delta",

@@ -46,6 +46,7 @@ class PyTorchModelWrapper(ModelWrapper):
         seed: int | None = None,
         perturbation_mask_fn: Any = None,
         progress: Any = None,
+        physical_projection_fn: Any = None,
     ) -> Mapping[str, Any]:
         configured_alpha = config.get("pgd_alpha")
         epsilon = float(config.get("pgd_epsilon", 0.04))
@@ -73,6 +74,7 @@ class PyTorchModelWrapper(ModelWrapper):
             logger=logger,
             perturbation_mask_fn=perturbation_mask_fn,
             progress=progress,
+            physical_projection_fn=physical_projection_fn,
         )
         return {
             "train_loss": float(summary.train_loss),  # Final online epoch.

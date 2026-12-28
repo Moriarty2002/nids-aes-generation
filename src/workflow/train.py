@@ -15,7 +15,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from ciciomt_evidence.barrier import require_action_release
-from attacks.budget_mode import validate_configuration
+from attacks.budget_mode import FINALIZER_VERSION, validate_configuration
 from core.dual_representation import encode_normalized32
 from core.exceptions import ConfigurationError
 from core.progress import ProgressCallback
@@ -23,8 +23,8 @@ from core.provenance import create_split_manifest, manifest_hash, save_split_man
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
 from defenses.empirical_at import (
-    _make_endpoint_perturbation_mask_fn, _registered_applicability_for_indices,
-    _run_empirical_at, _validated_packet_mask,
+    _make_endpoint_perturbation_mask_fn, _make_physical_projection_fn,
+    _registered_applicability_for_indices, _run_empirical_at, _validated_packet_mask,
 )
 from core.packet_schema import CICIOMT2024_FIELDS
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
@@ -197,6 +197,11 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         wrapper.capabilities.model_family == "pytorch"
         and (configured_mode in {"pgd", "trades"} or bool(tcfg.get("adversarial_training", False)))
     )
+    physical_projection = bool(tcfg.get("physical_projection", False))
+    if physical_projection and (not robust_training
+                                or str(cfg['dataset']['name']).lower() != 'ciciomt2024'):
+        raise ConfigurationError(
+            'model.training.physical_projection requires PGD-AT or TRADES on CICIoMT2024')
     train_defense_ds = train_ds
     if robust_training:
         assert checked_packet_mask is not None
@@ -208,10 +213,16 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 x_raw, np.asarray(dataset.valid_mask, dtype=np.bool_),
                 dataset.sample_ids, train_idx,
             )
-            train_defense_ds = TensorDataset(
+            defense_tensors = [
                 x_tensor[train_idx], y_tensor[train_idx], checked_packet_mask[train_idx],
                 torch.from_numpy(np.array(applicable, copy=True)),
-            )
+            ]
+            if physical_projection:
+                # Physical truth travels with its shuffled row, never decoded
+                # back from the normalized float32 tensor.
+                defense_tensors.append(torch.from_numpy(
+                    np.array(x_raw[train_idx], dtype=np.float64, copy=True)))
+            train_defense_ds = TensorDataset(*defense_tensors)
         else:
             train_defense_ds = TensorDataset(
                 x_tensor[train_idx], y_tensor[train_idx], checked_packet_mask[train_idx],
@@ -318,12 +329,21 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         )
         if robust_training else None
     )
+    projection_fn, projection_counts = (
+        _make_physical_projection_fn(
+            cfg, tuple(dataset.feature_names), normalization,
+            epsilon=float(tcfg.get("pgd_epsilon", 0.04)),
+        )
+        if physical_projection else (None, None)
+    )
     # Only the PyTorch concrete wrapper supports minibatch callbacks. sklearn
     # estimators expose an opaque fit call; represent it as an active stage.
     fit_kwargs = {'logger': logger, 'output_dir': checkpoint_dir,
                   'seed': seed, 'perturbation_mask_fn': endpoint_mask_fn}
     if isinstance(wrapper, PyTorchModelWrapper):
         fit_kwargs['progress'] = progress
+        if projection_fn is not None:
+            fit_kwargs['physical_projection_fn'] = projection_fn
     elif progress is not None:
         progress('sklearn_fit')
     fit_result = wrapper.fit(train_loader, val_loader, fit_config, **fit_kwargs)
@@ -332,6 +352,18 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     checkpoint_epoch = int(fit_result["checkpoint_epoch"])
     last_val_loss = fit_result["validation_loss_last_epoch"]
     defense_mode = str(fit_result["defense_mode"])
+
+    projection_record: dict[str, Any] = {}
+    if projection_counts is not None:
+        projection_record['training_physical_projection'] = {
+            'policy': FINALIZER_VERSION, 'stage': 'post_generation_once',
+            'epsilon': float(tcfg.get("pgd_epsilon", 0.04)),
+            'gatekeeper_admission': False,
+            'row_counts_all_epochs': {key: int(value) for key, value in projection_counts.items()},
+        }
+        if logger:
+            logger.info("train_nids.physical_projection seed=%d counts=%s",
+                        seed, dict(projection_counts))
 
     # Fingerprint the finished classifier BEFORE detector fitting and before nids.pt
     # serialization. This avoids a circular checkpoint hash.
@@ -422,6 +454,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         "experiment_id": store.read()['experiment_id'],
         "source_revision_sha256": source_revision_sha256(),
         "seed_roles": {"split": int(split_seed), "model": int(seed)},
+        **projection_record,
     }
     torch.save(checkpoint_payload, checkpoint)
     # Compact sidecar lets offline generators validate checkpoint-to-split
@@ -449,6 +482,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         "sequence_policy": manifest["identity"].get("transformation", {}).get("sequence_policy") if manifest["identity"].get("transformation") else None,
         "checkpoint_path": store.relative(final_checkpoint),
         "classes": list(classes),
+        **projection_record,
         "seed_roles": {"split": int(split_seed), "model": int(seed), "surrogate": None, "attack": None, "detector": int(seed) if detector_enabled else None},
     })
     store.publish_model(
@@ -482,6 +516,8 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if detector is not None:
         result["detector_fit_samples"] = float(len(detector_train_loader.dataset))
     result.update(eat_stats)
+    for key, value in (projection_counts or {}).items():
+        result[f"projection_rows_{key}"] = float(value)
     result["defense_mode_empirical_at"] = float(defense_mode == "empirical_at")
     return result
 

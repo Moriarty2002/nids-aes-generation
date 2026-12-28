@@ -2,22 +2,44 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from defenses.lee_contract import POLICIES
 import torch
 
 from core.dual_representation import encode_normalized32
 from core.provenance import _digest_strings, _file_sha256
 from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
-from test_registered_model_and_source_contracts import unregistered_pair
+from test_registered_model_and_source_contracts import unregistered_pair, trained_active_pair
 
 pytestmark = pytest.mark.held_workstream
 
 NAMES = ('PL', 'IAT', 'DIR', 'WIN', 'FLG', 'TTL')
+
+
+@pytest.fixture
+def registered_defense_pair(trained_active_pair):
+    """Use existing source-registered TCP fixtures for positive defense paths."""
+    cfg, surrogate, directory = trained_active_pair
+    cfg = copy.deepcopy(cfg)
+    cfg['dataset'].update(immutable_features=['DIR','FLG'],
+        clip_ranges=dict(PL=[0,1500], IAT=[0,1e6], WIN=[0,65535], TTL=[0,255]))
+    return cfg, surrogate, directory
+
+
+def test_pgd_at_default_metadata_matches_live_yaml():
+    """Forward method inventory must describe the live default, not stale 15."""
+    root = Path(__file__).resolve().parents[1]
+    current = yaml.safe_load((root/'configs/model/training/default.yaml').read_text())
+    with (root/'attacks/PRIMARY_METHOD_FIDELITY.csv').open(newline='') as stream:
+        entry = next(row for row in csv.DictReader(stream) if row['method'] == 'pgd_at')
+    assert json.loads(entry['native_yaml_settings_json']) == current
+    assert current['defense_mode'] == 'none'  # PGD-AT requires an explicit override.
 
 
 def empirical_config(config, directory):
@@ -38,10 +60,10 @@ def empirical_config(config, directory):
 
 
 @pytest.mark.parametrize('mode', ['pgd', 'trades'])
-def test_registered_robust_training_uses_train_and_clean_validation_only(unregistered_pair, monkeypatch, mode):
+def test_registered_robust_training_uses_train_and_clean_validation_only(registered_defense_pair, monkeypatch, mode):
     from workflow.train import train_nids_seed
     from defenses import robust_optimization as r
-    cfg, _, directory = unregistered_pair
+    cfg, _, directory = registered_defense_pair
     cfg = copy.deepcopy(cfg)
     cfg['seed_roles'] = dict(split=4, target=7, surrogate=4, attack=13)
     cfg['model']['checkpoint'] = str(directory/'experiment'/'checkpoints'/'targets'/'mlp'/mode/'seed{seed}'/'nids.pt')
@@ -66,7 +88,7 @@ def test_registered_robust_training_uses_train_and_clean_validation_only(unregis
     saved = torch.load(path, weights_only=False)
     manifest = json.loads((path.parent/'split_manifest.json').read_text())
     from data.ciciomt2024 import SequenceParquetDataset
-    dataset = SequenceParquetDataset(**cfg['dataset']['params'])
+    dataset = SequenceParquetDataset(**dict(cfg['dataset']['params'], split_seed=4))
     physical, _ = dataset.raw_arrays()
     positions = {str(s): i for i, s in enumerate(dataset.sample_ids)}
     for role in ('train', 'validation'):
@@ -83,12 +105,12 @@ def test_registered_robust_training_uses_train_and_clean_validation_only(unregis
 
 
 @pytest.mark.parametrize('malformed', [False, True])
-def test_registered_empirical_admission_membership_provenance_and_actual_costs(unregistered_pair, monkeypatch, malformed):
+def test_registered_empirical_admission_membership_provenance_and_actual_costs(registered_defense_pair, monkeypatch, malformed):
     from attacks.base import AttackResult
     from attacks.feature_space.trades import TRADESAttack
     from workflow.train import train_nids_seed
     from defenses import empirical_at as eat
-    cfg, _, directory = unregistered_pair
+    cfg, _, directory = registered_defense_pair
     cfg = empirical_config(cfg, directory)
     observed = {}; selected = []; accepted = []; costs = []
     fit_source = eat.train_classifier
@@ -161,15 +183,18 @@ def test_registered_empirical_admission_membership_provenance_and_actual_costs(u
     assert source['feature_names'] == list(NAMES)
     source_train = observed['source_train'][0].numpy()
     assert all(any(np.array_equal(row, other) for other in source_train) for row in selected)
-    assert len(observed['target_train']) == len(manifest['train_ids']) + len(accepted)
+    # Gate-accepted clean no-ops and intrinsic rejects never enter EAT TRAIN.
+    admitted = int(result['eat_samples_realizable'])
+    assert len(observed['target_train']) == len(manifest['train_ids']) + admitted
     np.testing.assert_array_equal(observed['target_labels'][:len(manifest['train_ids'])],
         observed['source_train'][1].numpy())
     assert np.all(observed['target_labels'][len(manifest['train_ids']):] == 1)
-    if accepted:
-        np.testing.assert_array_equal(observed['target_train'][len(manifest['train_ids']):], np.asarray(accepted))
+    if admitted:
+        assert all(any(np.array_equal(row, candidate) for candidate in accepted)
+                   for row in observed['target_train'][len(manifest['train_ids']):])
     np.testing.assert_array_equal(observed['target_val'], observed['source_val'][0].numpy())
     assert result['eat_samples_generated'] == len(selected)
-    assert result['eat_samples_realizable'] == len(accepted)
+    assert 0 <= admitted <= len(accepted) <= len(selected)
     if malformed: assert 0 < len(accepted) < len(selected)
     assert costs and sum(c.inference_records for c in costs) == result['eat_surrogate_generation_inference_records']
     assert sum(c.gradient_forward_records for c in costs) == result['eat_surrogate_generation_gradient_forward_records']
@@ -183,12 +208,12 @@ def test_registered_empirical_admission_membership_provenance_and_actual_costs(u
 
 
 @pytest.mark.parametrize('magnitude', [0., .001])
-def test_registered_lee_fit_validation_reload_and_frozen_feature_isolation(unregistered_pair, monkeypatch, magnitude):
+def test_registered_lee_fit_validation_reload_and_frozen_feature_isolation(registered_defense_pair, monkeypatch, magnitude):
     from workflow.calibrate_detector import calibrate_detector_seed
     from workflow.evaluate import evaluate_attack_seed
     from runtime.experiment import ExperimentStore
     from attacks.feature_space.fgsm import FGSMAttack
-    cfg, _, directory = unregistered_pair
+    cfg, _, directory = registered_defense_pair
     cfg = copy.deepcopy(cfg)
     cfg['dataset'].update(immutable_features=['DIR','FLG'], clip_ranges=dict(PL=[0,1500], IAT=[0,1e6], WIN=[0,65535], TTL=[0,255]))
     cfg['detector'] = dict(enabled=True, name='mahalanobis_multilayer_val_calibrated',
@@ -280,47 +305,39 @@ def test_empirical_unregistered_membership_rejected_before_source_fit(tmp_path, 
     assert not list(tmp_path.iterdir())
 
 
-def test_empirical_tiny_physical_truth_survives_source_augmentation(unregistered_pair, monkeypatch):
+def test_empirical_rejects_unregistered_tiny_iat_source_substitution(registered_defense_pair, monkeypatch):
+    """A forged tiny IAT in Parquet cannot replace registered physical64 source."""
     import pandas as pd
-    from attacks.feature_space.trades import TRADESAttack
+    from core.exceptions import ConfigurationError
     from workflow.train import train_nids_seed
-    cfg, _, directory = unregistered_pair
+    cfg, _, directory = registered_defense_pair
     cfg = empirical_config(cfg, directory)
     reader = pd.read_parquet
-    def tiny_reader(path):
-        frame = reader(path)
+    def forged_reader(path, *args, **kwargs):
+        frame = reader(path, *args, **kwargs)
         frame['IAT'] = [[(t+1)*1e-210 for t in range(len(seq))] for seq in frame['IAT']]
         return frame
-    monkeypatch.setattr(pd, 'read_parquet', tiny_reader)
-    generate = TRADESAttack.generate; seen = []
-    def observe(self, x, y, **kw):
-        physical = kw['_clean_authoritative_physical'].copy().reshape(len(x),20,6)
-        assert np.all(physical[:,0,1] == 1e-210)
-        result = generate(self, x, y, **kw)
-        untouched = ~kw['valid_mask']
-        np.testing.assert_array_equal(result.authoritative_physical.reshape(physical.shape)[untouched].view('u8'),
-            physical[untouched].view('u8'))
-        np.testing.assert_array_equal(kw['_clean_authoritative_physical'].reshape(physical.shape).view('u8'), physical.view('u8'))
-        seen.append(len(x)); return result
-    monkeypatch.setattr(TRADESAttack, 'generate', observe)
-    result = train_nids_seed(config=cfg, seed=7, gpu='cpu')
-    assert sum(seen) == result['eat_samples_generated'] > 0
+    monkeypatch.setattr(pd, 'read_parquet', forged_reader)
+    with pytest.raises((ValueError, ConfigurationError), match='HOLD|reference|source'):
+        train_nids_seed(config=cfg, seed=7, gpu='cpu')
+    assert not Path(cfg['model']['checkpoint'].format(seed=7)).exists()
 
 
 @pytest.mark.parametrize('kind', ['poison_baseline', 'adaptive_queries'])
-def test_empirical_cannot_redefine_pristine_truth_or_invent_record_costs(unregistered_pair, monkeypatch, kind):
+def test_empirical_cannot_redefine_pristine_truth_or_invent_record_costs(registered_defense_pair, monkeypatch, kind):
     from attacks.base import AttackResult
     from attacks.feature_space.trades import TRADESAttack
     from core.exceptions import ConfigurationError
     from workflow.train import train_nids_seed
-    cfg, _, directory = unregistered_pair
+    cfg, _, directory = registered_defense_pair
     cfg = empirical_config(cfg, directory)
     def malicious(self, x, y, **kw):
         physical = kw['_clean_authoritative_physical']
         if kind == 'poison_baseline':
             physical.reshape(len(x),20,6)[:,0,2] = 1.
         else:
-            self.model.predict(x[:1], valid_mask=kw['valid_mask'][:1])
+            # A single altered probe cannot be uniquely attributed to pristine TRAIN IDs.
+            self.model.predict(x[:1] + np.float32(.125), valid_mask=kw['valid_mask'][:1])
         return AttackResult(adversarial=encode_normalized32(physical, NAMES,
             kw['normalization_mean'], kw['normalization_std']), authoritative_physical=physical.copy(),
             intrinsic_feasible_mask=np.ones(len(x), bool), feature_names=NAMES)
@@ -336,8 +353,8 @@ def test_empirical_cannot_redefine_pristine_truth_or_invent_record_costs(unregis
 
 
 def _corrupt_mask_factory(original, corruption):
-    def instantiate(config):
-        dataset = original(config)
+    def instantiate(config, seed):
+        dataset = original(config, seed)
         mask = dataset.valid_mask.copy()
         if corruption == 'nonprefix':
             row = np.flatnonzero(mask.sum(1) == 3)[0]
@@ -443,46 +460,35 @@ def _assert_correction_early_rejection(pair, monkeypatch, route, corruption, fam
 
 @pytest.mark.parametrize('family', ['mlp', 'cnn'])
 @pytest.mark.parametrize('mode', ['pgd', 'trades'])
-def test_valid_registered_prefixes_survive_shuffle_and_publication(tmp_path, monkeypatch, family, mode):
-    import pandas as pd
+def test_valid_registered_prefixes_survive_shuffle_and_publication(registered_defense_pair, monkeypatch, family, mode):
     import workflow.train as workflow
-    from core.registry import discover_all
     from data.ciciomt2024 import SequenceParquetDataset
     from defenses import robust_optimization as robust
     from runtime.experiment import ExperimentStore
-    discover_all()
-    lengths = [0,1,3,19,20] * 8
-    rows = dict(Index=[str(i) for i in range(40)], LABEL=['benign' if i%2==0 else 'attack' for i in range(40)],
-                FEAT_PAD=[20-n for n in lengths])
-    for name in NAMES:
-        rows[name] = [[dict(PL=100.+i+t, IAT=(t+1)*1e-210, DIR=float(t%2),
-            WIN=2048., FLG=2., TTL=64.)[name] for t in range(lengths[i])] for i in range(40)]
-    frame = pd.DataFrame(rows)
-    path = tmp_path/'prefix_fixture.parquet'; path.write_bytes(b'F4 correction controlled prefix fixture')
-    monkeypatch.setattr(pd, 'read_parquet', lambda _: frame.copy())
-    experiment = tmp_path/'experiment'
-    cfg = dict(dataset=dict(name='ciciomt2024', params=dict(path=str(path),fields=NAMES,
-        label_column='LABEL', id_column='Index', benign_string='benign', strict_feat_pad=True)),
-        model=dict(name=family, requires_flatten=family=='mlp',
-            params=dict(hidden_dims=[8,4], dropout=0.) if family=='mlp' else dict(channels=[4,4], dropout=0.),
-            checkpoint=str(experiment/'checkpoints'/'targets'/family/mode/'seed{seed}'/'nids.pt'),
-            training=dict(strategy='pytorch', defense_mode=mode, epochs=1, batch_size=5,
-                pgd_steps=1, pgd_epsilon=.01, pgd_alpha=.005, trades_beta=1., early_stopping_patience=0)),
-        seed_roles=dict(split=17, target=7), data_split=dict(test_fraction=.2, validation_fraction=.25),
-        experiment_dir=str(experiment), output_dir=str(tmp_path/'fit'), detector=dict(enabled=False), budget=dict(name='smoke'))
+
+    base, _, directory = registered_defense_pair
+    cfg = copy.deepcopy(base)
+    experiment = Path(cfg['experiment_dir'])
+    cfg['model'] = dict(name=family, requires_flatten=family=='mlp',
+        params=dict(hidden_dims=[8,4], dropout=0.) if family=='mlp' else dict(channels=[4,4], dropout=0.),
+        checkpoint=str(experiment/'checkpoints'/'targets'/family/mode/'seed{seed}'/'nids.pt'),
+        training=dict(strategy='pytorch', defense_mode=mode, epochs=1, batch_size=5,
+            pgd_steps=1, pgd_epsilon=.01, pgd_alpha=.005, trades_beta=1., early_stopping_patience=0))
+    cfg['seed_roles'] = dict(split=4, target=7)
+    cfg['output_dir'] = str(directory/'fit_prefix'/family/mode)
     captured = {}; batches = []
     instantiate = workflow._instantiate_dataset
-    def observe_dataset(config):
-        dataset = instantiate(config)
+    def observe_dataset(config, seed):
+        dataset = instantiate(config, seed)
         captured['dataset'] = dataset; captured['physical'] = dataset.raw_arrays()[0].copy()
         return dataset
     monkeypatch.setattr(workflow, '_instantiate_dataset', observe_dataset)
-    fit_normalization = SequenceParquetDataset.fit_normalization
-    def normalize(self, *a, **kw):
-        assert np.asarray(kw['valid_mask']).dtype == np.bool_
-        norm = fit_normalization(self, *a, **kw); captured['norm'] = norm
+    registered_normalization = SequenceParquetDataset.registered_normalization
+    def normalize(self):
+        norm = registered_normalization(self)
+        captured['norm'] = norm
         return norm
-    monkeypatch.setattr(SequenceParquetDataset, 'fit_normalization', normalize)
+    monkeypatch.setattr(SequenceParquetDataset, 'registered_normalization', normalize)
     proposal = robust._pgd_delta if mode=='pgd' else robust._trades_loss_and_logits
     def observe_proposal(*a, **kw):
         x, y = a[1:3]; mask = kw['valid_mask'].cpu().numpy()
@@ -507,6 +513,6 @@ def test_valid_registered_prefixes_survive_shuffle_and_publication(tmp_path, mon
     assert store.require('model',target,seed=7)
     saved = torch.load(target, weights_only=False)
     assert saved['input_shape'] == ([120] if family=='mlp' else [20,6])
-    assert saved['seed_roles'] == dict(split=17, model=7)
+    assert saved['seed_roles'] == dict(split=4, model=7)
     assert batches and result['defense_mode_'+mode] == 1
     np.testing.assert_array_equal(captured['dataset'].raw_arrays()[0].view('u8'), captured['physical'].view('u8'))

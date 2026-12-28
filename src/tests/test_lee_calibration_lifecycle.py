@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from test_training_defense_fidelity import lee_fixture, calibrate_lee
+from test_fgsm_physical_projection import synthetic_applicability
 
 from core.exceptions import ConfigurationError
 from core.packet_schema import validate_clean_window
@@ -29,59 +30,48 @@ def canonical_config(**params):
 
 
 @pytest.fixture
-def registered_pairs(tmp_path, monkeypatch, request):
-    """Actual independently fitted classifiers; deterministic two-class smoke only."""
-    import pandas as pd
+def registered_pairs(tmp_path, monkeypatch):
+    """Independent models on a decoded, source-registered synthetic TCP corpus."""
     from core.registry import discover_all
     from data.ciciomt2024 import SequenceParquetDataset
+    from runtime.experiment import ExperimentStore
+    from workflow.split_artifacts import prepare_split_seeds
     from workflow.train import train_nids_seed
+    from test_ciciomt2024_curated_source import make_training_miniature
+
     torch.set_num_threads(1)
     discover_all()
-    count = 120
-    rows = dict(Index=[f'synthetic-{i}' for i in range(count)],
-                LABEL=['benign' if i%2 == 0 else 'attack' for i in range(count)],
-                FEAT_PAD=[17]*count)
-    missing_class = getattr(request,'param',None) == 'missing_val_class'
-    if missing_class:
-        rows['LABEL'] = ['attack' if i<3 else 'benign' for i in range(count)]
-    for field in NAMES:
-        rows[field] = [[dict(PL=float(100+(113*i+37*t)%1200), IAT=float(i%7+1)*1e-4,
-            DIR=float(i%3 == 0 or t == 2), WIN=float(2048+20*i+t), FLG=float(2+i%2),
-            TTL=float(50+i%32))[field] for t in range(3)] for i in range(count)]
-    frame = pd.DataFrame(rows)
-    path = tmp_path/'synthetic.parquet'
-    path.write_bytes(b'E5D deterministic synthetic declaration; fixture supplies generated rows')
-    monkeypatch.setattr(pd,'read_parquet',lambda *_a, **_k: frame.copy(deep=True))
-    # Validate all generated source measurements before either independent fit;
-    # the owner-disabled dataset initializer is not the fixture's authority.
-    ds = SequenceParquetDataset(path,fields=NAMES,label_column='LABEL',benign_string='benign',flatten=True)
-    raw, labels = ds.raw_arrays()
-    # This synthetic fixture explicitly declares TCP/IPv4 rows, independently
-    # of their feature values. It is not a decoded protocol authority.
-    for window, occupied in zip(raw.reshape(count,20,6), ds.valid_mask):
-        applicable = np.broadcast_to(occupied[:, None], window.shape).copy()
-        validate_clean_window(window, occupied, applicable)
-    experiment = tmp_path/'experiment'
-    configs = {}
-    for name, model_seed in [('jmila_surrogate',11), ('mlp',7)]:
-        cfg = dict(dataset=dict(name='ciciomt2024', immutable_features=['DIR','FLG','IAT','WIN','TTL'],
-            clip_ranges=copy.deepcopy(RANGES), params=dict(path=str(path), fields=NAMES,
-                label_column='LABEL', benign_string='benign', max_length=20, strict_feat_pad=True)),
-            model=dict(name=name, requires_flatten=True, params=dict(hidden_dims=[8,4],dropout=0.),
-                training=dict(defense_mode='none', strategy='pytorch', epochs=2, batch_size=16,
-                              lr=.002, early_stopping_patience=0)),
-            experiment_dir=str(experiment), output_dir=str(tmp_path/name),
-            data_split=dict(test_fraction=.2,validation_fraction=.1 if missing_class else .25),
-            seed_roles=dict(split=4), budget=dict(name='smoke'), detector=dict(enabled=False))
-        role = 'surrogates' if name == 'jmila_surrogate' else 'targets'
-        cfg['model']['checkpoint'] = str(experiment/'checkpoints'/role/name/'none'/'seed{seed}'/'nids.pt')
-        train_nids_seed(config=cfg, seed=model_seed, gpu='cpu')
-        configs[name] = cfg
-    cfg = copy.deepcopy(configs['mlp'])
-    cfg.update(surrogate_model=dict(enabled=True, **configs['jmila_surrogate']['model']),
-        detector=canonical_config(), seed_roles=dict(split=4,target=7,surrogate=11,detector=7),
-        output_dir=str(tmp_path/'calibration'), evaluation=dict(strict_constraints=True,attack_access='transfer'))
-    return cfg, ds, raw, labels, tmp_path
+    for collection, options, _, _ in make_training_miniature(
+            tmp_path/'collection', ('benign', 'attack'), 60):
+        params = dict(options, collection_root=str(collection), split_seed=4,
+                      fields=NAMES, flatten=True)
+        ds = SequenceParquetDataset(**params)
+        raw, labels = ds.raw_arrays()
+        assert ds.registration is not None and ds.raw_traffic is not None
+        experiment = tmp_path/'experiment'
+        configs = {}
+        store = ExperimentStore(experiment, dataset='ciciomt2024', create=True)
+        for name, model_seed in [('jmila_surrogate',11), ('mlp',7)]:
+            cfg = dict(dataset=dict(name='ciciomt2024', immutable_features=['DIR','FLG','IAT'],
+                clip_ranges=copy.deepcopy(RANGES), params=params),
+                model=dict(name=name, requires_flatten=True, params=dict(hidden_dims=[8,4],dropout=0.),
+                    training=dict(defense_mode='none', strategy='pytorch', epochs=2, batch_size=16,
+                                  lr=.002, early_stopping_patience=0)),
+                experiment_dir=str(experiment), output_dir=str(tmp_path/name),
+                data_split=dict(test_fraction=.2, validation_fraction=.2),
+                seed_roles=dict(split=4), budget=dict(name='smoke'), detector=dict(enabled=False))
+            role = 'surrogates' if name == 'jmila_surrogate' else 'targets'
+            cfg['model']['checkpoint'] = str(experiment/'checkpoints'/role/name/'none'/'seed{seed}'/'nids.pt')
+            if not configs:
+                prepare_split_seeds(store, cfg, [4])
+            train_nids_seed(config=cfg, seed=model_seed, gpu='cpu')
+            configs[name] = cfg
+        cfg = copy.deepcopy(configs['mlp'])
+        cfg.update(surrogate_model=dict(enabled=True, **configs['jmila_surrogate']['model']),
+            detector=canonical_config(), seed_roles=dict(split=4,target=7,surrogate=11,detector=7),
+            output_dir=str(tmp_path/'calibration'),
+            evaluation=dict(strict_constraints=True,attack_access='transfer'))
+        yield cfg, ds, raw, labels, tmp_path
 
 
 def run_calibration(fixture):
@@ -137,15 +127,16 @@ def test_registered_synthetic_lifecycle(registered_pairs, monkeypatch):
     payload = torch.load(path,weights_only=False)
     state = payload['state_dict']; r = state['calibration_receipt']
     a, v = r['accepted_validation_ids'], r['validation_ids']
-    assert state['version'] == 3 and 0 < len(a) < len(v)
+    assert state['version'] == 3 and 0 < len(a) <= len(v)
     assert r['test_ids'] == manifest['test_ids'] and r['train_ids'] == manifest['train_ids']
     assert len(generated) == len(v)
     assert a == [row['id'] for row in r['attempts'] if all(row[k] for k in PREDICATES)]
     assert set(row['label'] for row in r['attempts'] if row['id'] in a) == {0,1}
-    assert _digest_strings(v) == state['calibration_membership_sha256'] != r['accepted_membership_sha256']
+    assert _digest_strings(v) == state['calibration_membership_sha256']
+    assert _digest_strings(a) == r['accepted_membership_sha256']
     assert result['lee_surrogate_gradient_forward_records'] == len(v)
     assert result['lee_surrogate_inference_records'] == len(v)
-    assert all(row['plugin_queries'] == 0 and row['inference_records'] == row['gradient_forward_records'] == 1 for row in r['attempts'])
+    assert all(row['plugin_queries'] == row['inference_records'] == row['gradient_forward_records'] == 1 for row in r['attempts'])
     assert not any(r['target_generation_work'].values())
     context = _registered_lee_context(store,target_path,cfg,4)
     assert context['source']['model_state_sha256'] != context['target']['model_state_sha256']
@@ -234,9 +225,15 @@ def test_independent_physical_pair_predicates(flat,per_position,condition):
         if condition=='immutable_only': proposed.reshape(1,20,6)[0,0,4]+=1.
     sn=FeatureNormalization(sm,ss,names); tn=FeatureNormalization(tm,ts,names)
     dataset=SimpleNamespace(pad_values=CICIOMT2024_PAD_VALUES)
-    c,_ = _clean_admission(clean,sn,names,vm,dataset,RANGES)
+    applicable = synthetic_applicability(vm)  # Explicit TCP fixture facts; never infer from WIN/FLG.
+    if condition == 'invalid_clean':
+        # An impossible registered TCP source is not an ordinary rejected proposal.
+        with pytest.raises(ValueError, match='CANONICAL_INVALID'):
+            _clean_admission(clean, sn, names, vm, dataset, RANGES, applicable=applicable)
+        return
+    c,_ = _clean_admission(clean,sn,names,vm,dataset,RANGES,applicable=applicable)
     r,physical,encoded = _admit_pair(clean,proposed,clean.shape[1:],sn,tn,names,vm,dataset,
-                                   ('DIR','FLG'),RANGES,FinalAttackBudget('linf',.01))
+                                   ('DIR','FLG'),RANGES,FinalAttackBudget('linf',.01),applicable=applicable)
     assert bool(c and all(r[k] for k in ('D','G','P','S','Q'))) == (condition=='effective')
     if condition=='source_noop': assert r['P'] and not r['S']
     if condition=='target_noop': assert r['P'] and r['S'] and not r['Q']
@@ -264,7 +261,9 @@ def test_exact_float32_epsilon_boundary(over_boundary):
     epsilon=np.float32(.01)
     p[0,0,1]=float(np.nextafter(epsilon,np.float32(np.inf)) if over_boundary else epsilon)
     norm=FeatureNormalization(mean,std,names)
-    r,_,_=_admit_pair(x,p,x.shape[1:],norm,norm,names,vm,SimpleNamespace(),('DIR','FLG'),RANGES,FinalAttackBudget('linf',.01))
+    r,_,_=_admit_pair(x,p,x.shape[1:],norm,norm,names,vm,SimpleNamespace(),
+                      ('DIR','FLG'),RANGES,FinalAttackBudget('linf',.01),
+                      applicable=synthetic_applicability(vm))
     assert r['G'] != over_boundary
 
 
@@ -282,17 +281,35 @@ def test_target_virtual_masks_refuse_normalizer_ownership_alias(flat,per_positio
         _validate_target_ownership_domain(FeatureNormalization(mean,std,names),names,clean.shape[1:],('DIR','FLG'))
 
 
-@pytest.mark.parametrize('registered_pairs',['missing_val_class'],indirect=True)
-def test_missing_val_class_preflight_is_zero_work(registered_pairs,monkeypatch):
-    _preflight_refusal(registered_pairs,monkeypatch,'missing_class')
+def test_registered_split_missing_validation_class_is_rejected(registered_pairs):
+    # Full registered class coverage is a split precondition, not a population
+    # that detector calibration may silently repair or recalibrate around.
+    from core.provenance import validate_split_manifest
+    _, ds, _, labels, directory = registered_pairs
+    manifest = json.loads((directory/'experiment/checkpoints/targets/mlp/none/seed7/split_manifest.json').read_text())
+    positions = {identifier: index for index, identifier in enumerate(ds.sample_ids)}
+    missing = [i for i in manifest['validation_ids'] if labels[positions[i]] == 1]
+    replacements = [i for i in manifest['train_ids'] if labels[positions[i]] == 0][:len(missing)]
+    assert missing and len(replacements) == len(missing)
+    for from_val, from_train in zip(missing, replacements):
+        manifest['validation_ids'][manifest['validation_ids'].index(from_val)] = from_train
+        manifest['train_ids'][manifest['train_ids'].index(from_train)] = from_val
+    # Keep TRAIN's reported support internally consistent; prove the actual
+    # validation class-coverage gate, not a prior bookkeeping mismatch.
+    train_labels = [int(labels[positions[i]]) for i in manifest['train_ids']]
+    manifest['split_policy']['class_support']['train'] = {
+        str(k): train_labels.count(k) for k in (0, 1)}
+    with pytest.raises(ConfigurationError, match='validation missing required class support'):
+        validate_split_manifest(manifest, labels, ds)
+    assert not (directory/'experiment/checkpoints/targets/mlp/none/seed7/detector.pt').exists()
 
 
 @pytest.mark.parametrize('kind',['no_clean_class','no_editable_class','invalid_train','nonfinite_train'])
-def test_physical_preflight_is_zero_work(registered_pairs,monkeypatch,kind):
-    _preflight_refusal(registered_pairs,monkeypatch,kind)
+def test_registered_physical_source_mismatch_refuses_before_model_work(registered_pairs,monkeypatch,kind):
+    _source_binding_refusal(registered_pairs,monkeypatch,kind)
 
 
-def _preflight_refusal(fixture,monkeypatch,kind):
+def _source_binding_refusal(fixture,monkeypatch,kind):
     import workflow.calibrate_detector as w
     from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
     from attacks.feature_space.fgsm import FGSMAttack
@@ -307,18 +324,17 @@ def _preflight_refusal(fixture,monkeypatch,kind):
     if kind in {'invalid_train','nonfinite_train'}:
         modified[idx[manifest['train_ids'][0]],0,3] = -1. if kind=='invalid_train' else np.nan
     monkeypatch.setattr(ds,'raw_arrays',lambda:(modified.reshape(raw.shape),labels.copy()))
-    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg:ds)
+    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg, _seed:ds)
     calls=[]
     def forbidden(*_a,**_kw): calls.append(True);raise AssertionError('preflight reached model work')
     monkeypatch.setattr(FGSMAttack,'generate',forbidden)
     monkeypatch.setattr(LeeMultilayerMahalanobis,'fit',forbidden)
-    with pytest.raises(Exception,match='preflight'):
+    # Editing a canonical registered row without editing its immutable source
+    # must fail at the stronger source-binding boundary, before Lee preflight.
+    with pytest.raises(ValueError, match='HOLD: clean reference physical64/occupancy mismatch'):
         run_calibration(fixture)
-    receipt=json.loads((directory/'calibration/lee_calibration_receipt.json').read_text())
-    assert receipt['status']=='preflight_refused' and not calls
-    assert receipt['summary']['total']['generation_attempted']==0
-    assert receipt['summary']['total']['inference_records']==receipt['summary']['total']['gradient_forward_records']==0
-    assert set(receipt['summary']['per_class'])=={'0','1'}
+    assert not calls
+    assert not (directory/'calibration/lee_calibration_receipt.json').exists()
     assert not (directory/'experiment/checkpoints/targets/mlp/none/seed7/detector.pt').exists()
 
 
@@ -361,7 +377,7 @@ def test_post_attempt_refusal_retains_all_costs(registered_pairs,monkeypatch,kin
     if kind=='invalid_candidate':
         union=sum(row['D'] and not row['G'] for row in r['attempts'])
         assert r['summary']['total']['gate_rejection_union']==union
-        assert 0 < union < len(calls)  # Victim edits were restored to genuine no-ops.
+        assert 0 < union <= len(calls)  # Every malformed candidate remains a rejection.
         assert sum(r['summary']['total']['gate_rule_counts'].values())>union
 
 
@@ -464,7 +480,7 @@ def test_registered_reload_and_publication_provenance(registered_pairs,field):
         src=store.model_path('jmila_surrogate','none',11,role='surrogates')
         saved=torch.load(src,weights_only=False);saved['normalization_std']=saved['normalization_std']*np.float32(2.)
         torch.save(saved,src);resign('model',src)
-    if field=='data_bytes': Path(cfg['dataset']['params']['path']).write_bytes(b'changed synthetic source')
+    if field=='data_bytes': (Path(cfg['dataset']['params']['collection_root'])/'flows.parquet').write_bytes(b'changed synthetic source')
     if field=='schema_config': cfg['dataset']['params']['fields']=tuple(reversed(NAMES))
     if field=='split_bytes':
         split=target.with_name('split_manifest.json');manifest=json.loads(split.read_text())
@@ -533,7 +549,7 @@ def test_calibration_never_selects_test_physical_rows(registered_pairs,monkeypat
             return super().__getitem__(key)
     guarded=raw.view(GuardedPhysical);guarded.root_guard=True
     monkeypatch.setattr(ds,'raw_arrays',lambda:(guarded,labels.copy()))
-    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg:ds)
+    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg, _seed:ds)
     run_calibration(registered_pairs)
     assert accessed and not forbidden.intersection(accessed)
     def no_features(*a,**kw): raise AssertionError('Reload must use membership/identity only')
@@ -550,7 +566,7 @@ def test_canonical_source_types_refuse_before_checkpoint_access(registered_pairs
         ds.valid_mask=ds.valid_mask.astype(np.int64 if kind=='integer_mask' else np.float32)
     else:
         monkeypatch.setattr(ds,'raw_arrays',lambda:(raw,labels.astype(np.float64)))
-    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg:ds)
+    monkeypatch.setattr(w,'_instantiate_dataset',lambda _cfg, _seed:ds)
     def forbidden(*a,**kw): raise AssertionError('source type defect reached checkpoint access')
     monkeypatch.setattr(w,'_load_checkpoint_metadata',forbidden)
     with pytest.raises(Exception,match='Boolean|integer native'):

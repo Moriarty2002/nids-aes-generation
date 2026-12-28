@@ -6,6 +6,6 @@ epochs: 50
 batch_size: 256
 lr: 0.001
 weight_decay: 0.0001
-early_stopping_patience: 15
+early_stopping_patience: 12
 early_stopping_min_delta: 0.0
 early_stopping_monitor: val_f1

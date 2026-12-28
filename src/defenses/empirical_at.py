@@ -4,6 +4,7 @@ from contextlib import nullcontext
 
 import logging
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -11,7 +12,9 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from attacks._physical_linf_finalizer import finalize, prepare
 from attacks.base import FeatureSpaceAttack
+from attacks.result import AttackResult
 from attacks.budget_mode import finalizer_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.packet_schema import CICIOMT2024_FIELDS
@@ -82,6 +85,52 @@ def _make_endpoint_perturbation_mask_fn(
         return allowed
 
     return endpoint_mask
+
+
+def _make_physical_projection_fn(
+    cfg: Mapping[str, Any],
+    feature_names: Sequence[str],
+    normalization: Any,
+    *,
+    epsilon: float,
+) -> tuple[Callable[..., torch.Tensor], Counter[str]]:
+    """Post-generation physical adaptation of PGD-AT/TRADES training views.
+
+    The inner optimizer is untouched. Its finished normalized batch is mapped
+    once, outside autograd, by the shared hard_linf_budget_aware_v1 finalizer:
+    declared ranges, integer wire fields, field applicability, padding,
+    sentinels, DIR/FLG and victim packets are preserved within the same epsilon.
+    A row without a legal change returns its clean source and is counted. This
+    is an integrity/range projection, not gatekeeper admission.
+
+    The registered ``pgd`` object only declares the budget and field contract
+    that the finalizer reads; its ``generate`` method is never called.
+    """
+    attack_cls, params = _instantiate_attack(cfg, tuple(feature_names), attack_cfg_override={
+        'name': 'pgd', 'epsilon': float(epsilon),
+        'physical_finalizer': 'hard_linf_budget_aware',
+        'clip_ranges': dict(cfg['dataset']['clip_ranges']),
+        'immutable_features': list(cfg['dataset']['immutable_features']),
+    })
+    attack = attack_cls(**params)
+    # The exact float32 statistics that encoded the clean training tensor.
+    mean = np.asarray(normalization.mean, dtype=np.float32)
+    std = np.asarray(normalization.std, dtype=np.float32)
+    counts: Counter[str] = Counter()
+
+    def project(adversarial: torch.Tensor, clean: torch.Tensor, *, physical: torch.Tensor,
+                valid_mask: torch.Tensor, applicable: torch.Tensor) -> torch.Tensor:
+        context = prepare(attack, _as_numpy(clean), _as_numpy(physical), {
+            'valid_mask': _as_numpy(valid_mask).astype(np.bool_),
+            '_source_applicable': _as_numpy(applicable),
+            'normalization_mean': mean, 'normalization_std': std,
+        })
+        result = finalize(attack, AttackResult(
+            adversarial=_as_numpy(adversarial), feature_names=attack.feature_names), context)
+        counts.update(result.metadata['physical_projection']['counts'])
+        return torch.as_tensor(result.adversarial, dtype=clean.dtype, device=clean.device)
+
+    return project, counts
 
 
 class _PacketMaskError(ConfigurationError, ValueError):

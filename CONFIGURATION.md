@@ -205,7 +205,7 @@ Model training group selection is distinct from attack-generation parameters. TR
 | `batch_size` | `256` | Training minibatch size. |
 | `lr` | `0.001` | Training optimizer learning rate. |
 | `weight_decay` | `0.0001` | Optimizer L2 weight decay. |
-| `early_stopping_patience` | `15` | Validation epochs without improvement before early stopping. |
+| `early_stopping_patience` | `12` | Validation epochs without improvement before early stopping. |
 | `early_stopping_min_delta` | `0.0` | Minimum validation improvement required to reset patience. |
 | `early_stopping_monitor` | `val_f1` | Validation metric monitored for early stopping. |
 
