@@ -477,13 +477,21 @@ class LeeMultilayerMahalanobis(BaseDetector):
     def load_state_dict(self, state: Mapping[str, Any], *, expected_context: Mapping[str, Any] | None = None,
                         expected_receipt_sha256: str | None = None) -> None:
         if type(state.get('version')) is not int or state['version'] != self.STATE_VERSION:
-            raise ValueError('Unsupported Lee detector state version; old artifacts are invalid after source revision; recalibrate in a fresh experiment')
+            raise ValueError('Unsupported Lee detector numerical state version')
         required = {'layers','means','precisions','class_labels','n_fit_samples',
                     'covariance_ridge','score_batch_size','preprocessing_magnitude'}
         if not required <= set(state) or type(state['n_fit_samples']) is not int:
             raise ValueError('Incomplete canonical Lee numerical state; recalibrate')
         receipt = validate_receipt(state.get('calibration_receipt'))
-        if (expected_context is None or dict(expected_context) != receipt['context']
+        # Code fingerprints describe provenance; they do not define a detector's
+        # model, split, numerical fit or physical threat contract.
+        descriptive = ('source_revision_sha256', 'gatekeeper_sha256')
+        expected = dict(expected_context or {})
+        recorded = dict(receipt['context'])
+        for field in descriptive:
+            expected.pop(field, None)
+            recorded.pop(field, None)
+        if (expected_context is None or expected != recorded
                 or expected_receipt_sha256 != digest(receipt)
                 or state.get('calibration_receipt_sha256') != expected_receipt_sha256):
             raise ValueError('Lee reload requires matching independently verified registered context/receipt; recalibrate')

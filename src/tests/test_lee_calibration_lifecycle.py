@@ -159,7 +159,7 @@ def test_registered_synthetic_lifecycle(registered_pairs, monkeypatch):
 def test_canonical_state_has_no_v2_execution():
     from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
     assert LeeMultilayerMahalanobis.STATE_VERSION == 3
-    with pytest.raises(ValueError, match='recalibrat'):
+    with pytest.raises(ValueError, match='version'):
         LeeMultilayerMahalanobis().load_state_dict({'version': 2})
 
 
@@ -502,19 +502,34 @@ def test_registered_reload_and_publication_provenance(registered_pairs,field):
             LeeMultilayerMahalanobis().load_state_dict(payload['state_dict'],
                 expected_context=payload['state_dict']['calibration_receipt']['context'])
         return
-    with pytest.raises(Exception,match='changed|differs|differ|mismatch|version|missing|registered|context|receipt|recalibrat'):
+    with pytest.raises(Exception,match='changed|differs|differ|mismatch|version|schema|missing|registered|context|receipt|recalibrat'):
         load_registered_lee_detector(store,target,cfg,4)
 
 
-def test_lee_revision_guard_does_not_depend_on_owner_bypass(registered_pairs):
+def test_lee_reloads_after_source_only_change_without_recalibration(registered_pairs, monkeypatch):
     from runtime.experiment import ExperimentStore
-    cfg,_,_,_,directory=registered_pairs
-    store=ExperimentStore(cfg['experiment_dir'],dataset='ciciomt2024')
-    data=json.loads(store.manifest_file.read_text());data['source_revision_sha256']='0'*64
-    store.manifest_file.write_text(json.dumps(data))
-    assert store.read()['source_revision_sha256']=='0'*64  # Existing global bypass: NON-RESEARCH.
-    with pytest.raises(Exception,match='source revision'):
-        run_calibration(registered_pairs)
+    from workflow import lee_registration
+    from workflow.lee_registration import load_registered_lee_detector
+
+    cfg, _, _, _, _ = registered_pairs
+    store = ExperimentStore(cfg['experiment_dir'], dataset='ciciomt2024')
+    target = store.model_path('mlp', 'none', 7)
+    run_calibration(registered_pairs)
+    detector_path = store.detector_path(target)
+    detector_bytes = _file_sha256(detector_path)
+
+    manifest = store.read()
+    manifest['source_revision_sha256'] = '0' * 64
+    store.manifest_file.write_text(json.dumps(manifest))
+    monkeypatch.setattr(lee_registration, 'source_revision_sha256', lambda: '1' * 64)
+    file_sha = lee_registration._file_sha256
+    monkeypatch.setattr(lee_registration, '_file_sha256',
+                        lambda path: '2' * 64 if Path(path).name == 'gatekeeper.py' else file_sha(path))
+
+    loaded = load_registered_lee_detector(store, target, cfg, 4)
+    assert loaded.calibration_receipt['context']['source_revision_sha256'] != '1' * 64
+    assert _file_sha256(detector_path) == detector_bytes
+    assert store.require('detector', detector_path, seed=7)['sha256'] == detector_bytes
 
 
 def test_core_observed_loader_content_cannot_be_replaced():

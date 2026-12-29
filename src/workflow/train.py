@@ -488,6 +488,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     store.publish_model(
         checkpoint_dir, final_checkpoint, manifest,
         state_sha256=final_model_digest, seed=seed, split_hash=split_digest,
+        defense_mode=defense_mode,
     )
     if progress is not None:
         progress('checkpoint_published', status='completed')

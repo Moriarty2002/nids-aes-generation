@@ -105,6 +105,18 @@ def test_defense_mode_accepts_distinct_target_weights_and_eligibility(tmp_path):
     assert report['across_seed_delta']['delta_defended_accuracy']['delta_defended_accuracy_mean'] == pytest.approx(1/3)
 
 
+def test_defense_comparison_ignores_only_code_source_revision(tmp_path):
+    roots = _make_reports(tmp_path)
+    for seed in range(1, 6):
+        path = roots[1] / 'per_seed' / f'evaluate_seed_{seed}.json'
+        report = json.loads(path.read_text())
+        report['protocol']['source_revision_sha256'] = 'different-code-only'
+        path.write_text(json.dumps(report))
+    commit_comparison_fixtures(*roots)
+    result = compare_run_dirs(*roots, mode='defense', replicates=10)
+    assert len(result['per_seed']) == 5
+
+
 def test_defense_comparison_rejects_different_attack_or_budget(tmp_path):
     roots = _make_reports(tmp_path)
     file = roots[1] / 'per_seed' / 'evaluate_seed_1.json'

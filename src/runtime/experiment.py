@@ -121,8 +121,6 @@ class ExperimentStore:
             raise ConfigurationError('Unsupported experiment manifest version; explicit verified migration required')
         if dataset is not None and result.get('dataset') != str(dataset):
             raise ConfigurationError('Experiment dataset differs from selected dataset')
-        # if result.get('source_revision_sha256') != source_revision_sha256():
-        #     raise ConfigurationError('Experiment source revision differs; create a new experiment version')
         return result
 
     def relative(self, path: Path) -> str:
@@ -314,12 +312,41 @@ class ExperimentStore:
             return self.require_prepared_split(seed)
 
     def publish_model(self, staged: Path, final_path: Path, split_manifest: Mapping[str, Any],
-                      *, state_sha256: str, seed: int, split_hash: str) -> None:
+                      *, state_sha256: str, seed: int, split_hash: str,
+                      defense_mode: str | None = None) -> None:
         """Publish a fully trained directory, then register it under a short lock."""
         final_directory = final_path.parent
         if not (staged / 'nids.pt').is_file() or not (staged / 'split_manifest.json').is_file():
             raise ConfigurationError('Incomplete staged model; refusing to publish')
         canonical = self._canonical_split(split_manifest)
+        eat_checkpoint = staged / 'empirical_at_surrogate' / 'nids.pt'
+        eat_receipt = staged / 'empirical_at_provenance.json'
+        has_eat = (defense_mode == 'empirical_at' or eat_checkpoint.exists()
+                   or eat_receipt.exists())
+        eat_seed: int | None = None
+        if has_eat:
+            if defense_mode not in {None, 'empirical_at'}:
+                raise ConfigurationError('Unexpected EAT evidence in a non-EAT model')
+            if (eat_checkpoint.is_symlink() or eat_receipt.is_symlink()
+                    or not eat_checkpoint.is_file() or not eat_receipt.is_file()):
+                raise ConfigurationError('EAT model requires its independent surrogate and provenance')
+            try:
+                eat_evidence = json.loads(eat_receipt.read_text(encoding='utf-8'))
+                roles = eat_evidence['seed_roles']
+                eat_seed = int(roles['surrogate'])
+                if (int(roles['target']) != int(seed)
+                        or int(roles['split']) != int(canonical['seed'])
+                        or eat_evidence['split_manifest_sha256'] != split_hash
+                        or eat_evidence['training_sample_ids'] != canonical['train_ids']
+                        or eat_evidence['validation_sample_ids'] != canonical['validation_ids']
+                        or eat_evidence['surrogate_checkpoint_sha256'] != _file_sha256(eat_checkpoint)):
+                    raise ConfigurationError('EAT surrogate identity or registered split differs')
+                train_members = set(map(str, canonical['train_ids']))
+                if (not set(map(str, eat_evidence['selected_sample_ids'])) <= train_members
+                        or not set(map(str, eat_evidence['accepted_sample_ids'])) <= train_members):
+                    raise ConfigurationError('EAT augmentation IDs must belong to TRAIN')
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise ConfigurationError('Invalid EAT surrogate provenance') from exc
         split_seed = str(canonical['seed'])
         split_relative = f'splits/seed{split_seed}.json'
         key = self.record_key('model', final_path)
@@ -354,6 +381,19 @@ class ExperimentStore:
                     'target_model_state_sha256': str(state_sha256),
                     'split_manifest_sha256': str(split_hash),
                 }
+            if has_eat:
+                published_eat = final_directory / 'empirical_at_surrogate' / 'nids.pt'
+                published_receipt = final_directory / 'empirical_at_provenance.json'
+                eat_key = self.record_key('eat_surrogate', published_eat)
+                data['artifacts'][eat_key] = {
+                    'kind': 'eat_surrogate', 'path': self.relative(published_eat),
+                    'sha256': _file_sha256(published_eat), 'seed': int(eat_seed),
+                    'role': 'independent_train_only_surrogate',
+                    'parent_model_path': self.relative(final_path),
+                    'split_manifest_sha256': split_hash,
+                    'provenance_sha256': _file_sha256(published_receipt),
+                }
+                data['artifacts'][key]['eat_surrogate_path'] = self.relative(published_eat)
             _write_json(self.manifest_file, data)
 
     @contextmanager
@@ -409,6 +449,26 @@ class ExperimentStore:
             canonical = json.loads((self.root / split['path']).read_text(encoding='utf-8'))
             if _digest_json(canonical) != split['sha256'] or split['sha256'] != entry.get('split_membership_sha256'):
                 raise ConfigurationError('Canonical experiment split was modified or does not match registered model')
+            if entry.get('eat_surrogate_path') is not None:
+                eat_path = self.root / str(entry['eat_surrogate_path'])
+                eat_entry = self.read()['artifacts'].get(self.record_key('eat_surrogate', eat_path))
+                if (not isinstance(eat_entry, dict)
+                        or eat_entry.get('parent_model_path') != self.relative(path)
+                        or eat_entry.get('split_manifest_sha256') != entry.get('split_manifest_sha256')):
+                    raise ConfigurationError('EAT surrogate registration does not match its target')
+                self.require('eat_surrogate', eat_path, seed=int(eat_entry['seed']))
+        if kind == 'eat_surrogate':
+            evidence = path.parent.parent / 'empirical_at_provenance.json'
+            if (_file_sha256(evidence) != entry.get('provenance_sha256')
+                    or entry.get('role') != 'independent_train_only_surrogate'):
+                raise ConfigurationError('EAT surrogate provenance changed after registration')
+            try:
+                receipt = json.loads(evidence.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise ConfigurationError('EAT surrogate provenance is unreadable') from exc
+            if (receipt.get('surrogate_checkpoint_sha256') != entry['sha256']
+                    or int(receipt['seed_roles']['surrogate']) != int(seed)):
+                raise ConfigurationError('EAT surrogate receipt disagrees with registration')
         if configuration is not None and entry.get('configuration_sha256') != _digest_json(_generator_configuration_identity(configuration)):
             raise ConfigurationError(f'{kind} checkpoint configuration differs from training: {path}')
         return dict(entry)

@@ -39,7 +39,7 @@ _TRANSFER_METHOD_MECHANISMS = {
 }
 
 _MATCHED_PROTOCOL = (
-    'source_revision_sha256', 'experiment_id', 'dataset_source_sha256',
+    'experiment_id', 'dataset_source_sha256',
     'target_checkpoint_sha256', 'manifest_sha256', 'selected_test_ids_sha256',
     'class_mapping_sha256', 'physical_transformation_sha256',
     'target_architecture_params_sha256', 'target_label', 'sequence_policy',
@@ -386,7 +386,6 @@ def _load_run(label: str, directory: Path, root: Path, registry: dict,
             raise ValueError(f'Run {label} seed {seed}: incomplete native cohort cannot enter full-TEST research comparison')
         if (int(report.get('seed', -1)) != seed
                 or p.get('experiment_id') != registry.get('experiment_id')
-                or p.get('source_revision_sha256') != registry.get('source_revision_sha256')
                 or p.get('budget_profile') != 'research'
                 or p.get('strict_constraints') is not True
                 or p.get('evaluation_status') != 'strict_feasible_benchmark'

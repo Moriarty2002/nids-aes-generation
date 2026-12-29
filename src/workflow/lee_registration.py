@@ -62,9 +62,8 @@ def _registered_lee_context(store: ExperimentStore, target_path: Path,
                             config: Mapping[str, Any], seed: int) -> dict[str, Any]:
     """Resolve expected identity from current registered inputs, never detector claims.
 
-    This scoped check deliberately does not rely on the owner's disabled global
-    source-revision check. Model construction verifies learned state without a
-    forward, so it supplies neither generation feedback nor detector-fit work.
+    Model construction verifies learned state without a forward, so it supplies
+    neither generation feedback nor detector-fit work.
     """
     validate_config(config['detector'])
     source_cfg = dict(config.get('surrogate_model') or {})
@@ -79,9 +78,6 @@ def _registered_lee_context(store: ExperimentStore, target_path: Path,
         config['model'].get('training', {}).get('defense_mode', 'none'), target_seed)
     if target_path != expected_target or source_path == target_path:
         raise ConfigurationError('Lee target/surrogate locator differs from registered configuration')
-    revision = source_revision_sha256()
-    if store.read().get('source_revision_sha256') != revision:
-        raise ConfigurationError('Lee experiment source revision differs; recalibrate in a fresh experiment')
     records = {}; manifests = {}
     for role, path, model_cfg, model_seed in (
             ('target', target_path, config['model'], target_seed),
@@ -91,13 +87,12 @@ def _registered_lee_context(store: ExperimentStore, target_path: Path,
         entry = store.require('model', path, seed=model_seed)
         saved = _load_checkpoint_metadata(path)
         manifest = json.loads(path.with_name('split_manifest.json').read_text())
-        if (saved.get('source_revision_sha256') != revision
-                or saved.get('experiment_id') != store.read()['experiment_id']
+        if (saved.get('experiment_id') != store.read()['experiment_id']
                 or manifest_hash(manifest) != saved.get('split_manifest_sha256')
                 or saved.get('split_manifest_sha256') != entry['split_manifest_sha256']
                 or saved.get('model_state_sha256') != entry['model_state_sha256']
                 or saved.get('dataset_identity') != manifest.get('identity')):
-            raise ConfigurationError('Lee registered model source/split/state identity differs; retrain and recalibrate')
+            raise ConfigurationError('Lee registered model experiment/split/state identity differs')
         validate_registered_split_protocol(manifest, config, seed)
         names = tuple(saved['feature_names'])
         norm = _normalization_from_checkpoint(saved, names, role='Lee '+role,
@@ -134,7 +129,7 @@ def _registered_lee_context(store: ExperimentStore, target_path: Path,
                             [root/'constraints'/n for n in ('gatekeeper.py','rules.py','budget.py')]})
     dc = config['detector'].get('params') or {}
     return dict(experiment_id=store.read()['experiment_id'], producer=deepcopy(PRODUCER),
-        source_revision_sha256=revision, gatekeeper_sha256=gate_revision,
+        source_revision_sha256=source_revision_sha256(), gatekeeper_sha256=gate_revision,
         split_manifest_sha256=manifest_hash(manifests['target']),
         logistic_fit=logistic_fit_contract(),
         dataset_identity=manifests['target']['identity'], class_mapping=records['target']['class_mapping'],
@@ -152,7 +147,7 @@ def load_registered_lee_detector(store, target_path, config, seed):
     entry = store.require('detector', path, seed=role_seed(config, 'target', seed))
     payload = _load_checkpoint_metadata(path)
     if (payload.get('state_dict') or {}).get('version') != 3:
-        raise ConfigurationError('Incompatible Lee detector schema; v3 required, old artifacts invalid after source revision; recalibrate')
+        raise ConfigurationError('Incompatible Lee detector numerical schema; v3 required')
     context = _registered_lee_context(store, target_path, config, seed)
     state = payload.get('state_dict') or {}
     detector = LeeMultilayerMahalanobis(**dict(config['detector'].get('params') or {}))
@@ -161,7 +156,7 @@ def load_registered_lee_detector(store, target_path, config, seed):
     receipt = state['calibration_receipt']
     if (entry.get('calibration_receipt_sha256') != digest(receipt)
             or entry.get('schema_version') != 3
-            or entry.get('context_sha256') != digest(context)
+            or entry.get('context_sha256') != digest(receipt['context'])
             or entry.get('accepted_membership_sha256') != receipt['accepted_membership_sha256']
             or entry.get('validation_membership_sha256') != receipt['calibration_membership_sha256']
             or entry.get('surrogate_checkpoint_sha256') != context['source']['checkpoint_sha256']
@@ -243,7 +238,7 @@ def publish_detector(store: ExperimentStore, path: Path, payload: Mapping[str, A
                 'schema_version': 3,
                 'calibration_receipt_sha256': digest(receipt),
                 'accepted_membership_sha256': receipt['accepted_membership_sha256'],
-                'context_sha256': digest(context),
+                'context_sha256': digest(receipt['context']),
             }
             # Registered readers discover the verified file at this manifest replacement.
             _write_json(store.manifest_file, data)

@@ -30,7 +30,7 @@ from runtime.experiment import ExperimentStore
 from core.provenance import _file_sha256
 
 _COMMON_PROTOCOL_KEYS = (
-    'source_revision_sha256', 'dataset_source_sha256', 'target_checkpoint_sha256',
+    'dataset_source_sha256', 'target_checkpoint_sha256',
     'surrogate_checkpoint_sha256', 'manifest_sha256',
     'selected_test_ids_sha256', 'class_mapping_sha256',
     'physical_transformation_sha256', 'attack_access', 'strict_constraints',

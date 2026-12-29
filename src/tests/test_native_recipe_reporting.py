@@ -175,6 +175,22 @@ def test_native_report_refuses_unmatched_or_invalid_research(tmp_path, mutation)
         summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1, 2))
 
 
+def test_native_report_ignores_descriptive_source_revision(tmp_path):
+    root, runs = _fixture(tmp_path)
+    registry = json.loads((root / 'experiment_manifest.json').read_text())
+    registry['source_revision_sha256'] = 'source-at-creation'
+    (root / 'experiment_manifest.json').write_text(json.dumps(registry))
+    for index, run in enumerate(runs.values()):
+        for seed in (1, 2):
+            path = run / 'per_seed' / f'evaluate_seed_{seed}.json'
+            report = json.loads(path.read_text())
+            report['protocol']['source_revision_sha256'] = f'code-revision-{index}'
+            path.write_text(json.dumps(report))
+    _refresh_registered_outputs(root)
+    result = summarize_native_runs(runs, experiment_dir=root, expected_seeds=(1, 2))
+    assert result['per_seed']
+
+
 def test_native_zero_eligible_rate_is_json_null_not_zero(tmp_path):
     root, runs = _fixture(tmp_path, n_seeds=1)
     for run in runs.values():

@@ -59,6 +59,19 @@ def test_multilayer_fits_train_statistics_and_requires_val_calibration():
     again=LeeMultilayerMahalanobis()
     again.load_state_dict(state,expected_context=state['calibration_receipt']['context'],expected_receipt_sha256=state['calibration_receipt_sha256'])
     np.testing.assert_allclose(scores,again.score(x[:3],wrapper))
+    # Benign code edits must not invalidate an unchanged, verified calibration.
+    source_changed = dict(state['calibration_receipt']['context'],
+                          source_revision_sha256='1'*64, gatekeeper_sha256='2'*64)
+    unchanged = LeeMultilayerMahalanobis()
+    unchanged.load_state_dict(state, expected_context=source_changed,
+                              expected_receipt_sha256=state['calibration_receipt_sha256'])
+    np.testing.assert_allclose(scores, unchanged.score(x[:3], wrapper))
+    # A different learned target, in contrast, must still be rejected.
+    scientific_mismatch = dict(source_changed, target=dict(source_changed['target'],
+                                model_state_sha256='0'*64))
+    with pytest.raises(ValueError, match='context/receipt'):
+        LeeMultilayerMahalanobis().load_state_dict(state, expected_context=scientific_mismatch,
+            expected_receipt_sha256=state['calibration_receipt_sha256'])
 
 
 def test_multilayer_rejects_unsupported_sklearn_without_fake_hidden_states():
