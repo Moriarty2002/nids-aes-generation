@@ -29,7 +29,8 @@ from core.provenance import (
 )
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
-from defenses.lee_contract import validate_config
+from defenses.lee_contract import CALIBRATED_DETECTORS, validate_config
+from defenses.rf_variants import RF_EMPIRICAL_GENERATORS
 from evaluator.engine import EvaluationEngine, completed_feature_outcome_columns
 from evaluator.logger import ExperimentReporter
 from evaluator.metrics import classification_metrics, classification_support, CLASSIFICATION_METRIC_POLICY_VERSION
@@ -88,7 +89,7 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # Source revision remains recorded in evaluation provenance, but frozen
     # classifier reuse is checked by model/split/schema identities, not a
     # blanket equality test against the currently edited source tree.
-    if (cfg.get('detector') or {}).get('name') == 'mahalanobis_multilayer_val_calibrated':
+    if (cfg.get('detector') or {}).get('name') in CALIBRATED_DETECTORS:
         validate_config(cfg['detector'])
     device_info = configure_process_device(gpu)
     attack_seed = role_seed(cfg, 'attack', seed)
@@ -128,6 +129,11 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     store.validate_template(target_cfg.get('checkpoint'), target_ckpt, target_seed, role='model')
     store.require('model', target_ckpt, seed=target_seed)
     target_meta = _load_checkpoint_metadata(target_ckpt)
+    configured_defense = str(target_cfg.get('training', {}).get('defense_mode', 'none'))
+    recorded_defense = str(target_meta.get('defense_mode', 'none'))
+    if (configured_defense in RF_EMPIRICAL_GENERATORS
+            or recorded_defense in RF_EMPIRICAL_GENERATORS) and configured_defense != recorded_defense:
+        raise ConfigurationError('RF empirical checkpoint and requested variant disagree')
     if target_meta.get('experiment_id') != store.read()['experiment_id']:
         raise ConfigurationError('Target checkpoint belongs to another experiment version')
     target_split_seed = int((target_meta.get('seed_roles') or {}).get('split', target_seed))

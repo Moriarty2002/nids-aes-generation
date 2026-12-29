@@ -20,6 +20,11 @@ from sklearn.linear_model import LogisticRegression
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings
 
+LEE = 'mahalanobis_multilayer_val_calibrated'
+RF_LEE = 'rf_mahalanobis_ensemble_val_calibrated'
+CALIBRATED_DETECTORS = frozenset((LEE, RF_LEE))
+RF_REPRESENTATION = 'ordered_tree_leaf_class_probabilities_v1'
+
 POLICIES = dict(calibration_population_policy='accepted_pairs_v2',
                 calibration_projection_policy='hard_linf_budget_aware_v1',
                 calibration_support_policy='all_registered_classes_descriptive_v1',
@@ -55,7 +60,13 @@ def array_digest(value):
 
 
 def validate_config(config):
+    rf = config.get('name') == RF_LEE
     allowed = {'enabled', 'name', 'params', 'checkpoint'} | set(POLICIES)
+    if rf:
+        allowed.add('calibration_per_class')
+        limit = config.get('calibration_per_class')
+        if type(limit) is not int or limit < 1:
+            raise ConfigurationError('RF calibration_per_class must be a positive integer')
     if (set(config) - allowed or any(config.get(k) != v or isinstance(config.get(k), bool)
                                     for k, v in POLICIES.items())
             or config.get('checkpoint') is not None):
@@ -68,7 +79,7 @@ def validate_config(config):
         batch = params.get('score_batch_size',1024)
         magnitude = params.get('preprocessing_magnitude',0.)
         if (not np.isfinite(ridge) or ridge <= 0 or isinstance(batch,bool) or int(batch) != batch or batch < 1
-                or not np.isfinite(magnitude) or magnitude < 0):
+                or not np.isfinite(magnitude) or magnitude < 0 or (rf and magnitude != 0)):
             raise ValueError('invalid finite domain')
     except (ValueError,TypeError,OverflowError) as exc:
         raise ConfigurationError('Invalid canonical Lee fit/scoring parameter') from exc
@@ -141,6 +152,18 @@ def validate_receipt(receipt):
                 or receipt['accepted_membership_sha256'] != _digest_strings(a)):
             raise ValueError('Full validation versus ordered accepted membership mismatch')
         context = receipt['context']
+        if context.get('detector_method') == RF_LEE:
+            full = context['full_validation_ids']
+            held = context['held_out_validation_ids']
+            if (not full or not held or len(full) != len(set(full)) or len(held) != len(set(held))
+                    or set(full) != v | set(held) or v & set(held)
+                    or set(full) & (t | h)
+                    or parts[1] != [i for i in full if i in v]
+                    or held != [i for i in full if i not in v]
+                    or context['validation_selection'] != 'stratified_id_sha256_v1'
+                    or context['target']['representation'] != RF_REPRESENTATION
+                    or context['fit_critical']['preprocessing_magnitude'] != 0.):
+                raise ValueError('RF calibration and held-out validation membership differ')
         if parts != [context[k] for k in ('train_ids', 'validation_ids', 'test_ids')]:
             raise ValueError('Full T/V/H membership differs from registered context')
         if context['source']['model_state_sha256'] == context['target']['model_state_sha256']:

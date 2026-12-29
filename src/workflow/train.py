@@ -22,6 +22,8 @@ from core.progress import ProgressCallback
 from core.provenance import create_split_manifest, manifest_hash, save_split_manifest, split_indices, source_revision_sha256, frozen_model_state_sha256
 from core.registry import ATTACKS, DETECTORS
 from core.seed_roles import role_seed
+from defenses.rf_variants import EMPIRICAL_MODES, RF_EMPIRICAL_GENERATORS
+from defenses.lee_contract import CALIBRATED_DETECTORS
 from defenses.empirical_at import (
     _make_endpoint_perturbation_mask_fn, _make_physical_projection_fn,
     _registered_applicability_for_indices, _run_empirical_at, _validated_packet_mask,
@@ -62,6 +64,12 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     cfg = _cfg(config)
     training = cfg.get('model', {}).get('training', {}) or {}
     defense_mode = str(training.get('defense_mode', 'none')).lower()
+    if defense_mode in RF_EMPIRICAL_GENERATORS:
+        if cfg.get('model', {}).get('name') != 'random_forest':
+            raise ConfigurationError('RF empirical variants require the random_forest target')
+        configured_attack = (training.get('empirical_at') or {}).get('attack') or {}
+        if configured_attack.get('name') != RF_EMPIRICAL_GENERATORS[defense_mode]:
+            raise ConfigurationError('RF empirical variant and inner attack objective disagree')
     # Source applicability is attached after verifying the registered TRAIN
     # membership, not inferred from the normalized packet values.
     device_info = configure_process_device(gpu)
@@ -90,7 +98,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     training_options = dict(cfg['model'].get('training', {}))
     mask_required = (
         str(training_options.get('defense_mode', 'none') or 'none').strip().lower()
-        in {'pgd', 'trades', 'empirical_at'}
+        in {'pgd', 'trades', *EMPIRICAL_MODES}
         or bool(training_options.get('adversarial_training', False))
     )
     # Admit the original topology before normalization or model construction.
@@ -274,7 +282,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         )
 
     eat_stats: dict[str, float] = {}
-    if defense_mode == "empirical_at" and wrapper.capabilities.model_family == "sklearn":
+    if defense_mode in EMPIRICAL_MODES and wrapper.capabilities.model_family == "sklearn":
         eat_cfg = dict(tcfg.get("empirical_at", {}) or {})
         if not eat_cfg:
             raise ConfigurationError(
@@ -282,7 +290,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 "compose configs/model/training/empirical_at.yaml."
             )
         adversarial_x, adversarial_y, eat_stats = _run_empirical_at(
-            eat_cfg=eat_cfg, x_tensor=x_tensor, y_np=y_np, train_idx=train_idx, val_idx=val_idx,
+            eat_cfg=eat_cfg, defense_mode=defense_mode, x_tensor=x_tensor, y_np=y_np, train_idx=train_idx, val_idx=val_idx,
             valid_mask_full=checked_packet_mask.cpu().numpy(),
             raw_traffic=getattr(dataset, 'raw_traffic', None),
             feature_names=tuple(dataset.feature_names), normalization=normalization,
@@ -299,6 +307,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             )} if hasattr(dataset, "pad_values") else None,
             padding_indicator_name=(str(dataset.padding_indicator_name)
                                     if getattr(dataset, "include_padding_indicator", False) else None),
+            projection_config=cfg,
         )
         augmented_train_x = np.vstack((x_tensor[train_idx].cpu().numpy(), adversarial_x))
         augmented_train_y = np.concatenate((y_np[train_idx], adversarial_y), axis=0)
@@ -312,7 +321,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         detector_train_loader = DataLoader(
             train_ds, batch_size=min(batch_size, 256), shuffle=False, num_workers=0, pin_memory=pin,
         )
-    elif defense_mode == "empirical_at":
+    elif defense_mode in EMPIRICAL_MODES:
         raise ConfigurationError(
             "defense_mode=empirical_at is specifically for sklearn targets; PyTorch targets should use "
             "defense_mode=pgd or defense_mode=trades."
@@ -378,7 +387,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     detector_params: dict[str, Any] = {}
     # Lee calibration is a separately registered action after the independently
     # pretrained surrogate exists. Never publish a fit-only unusable detector.
-    if detector_enabled and detector_cfg.get('name') != 'mahalanobis_multilayer_val_calibrated':
+    if detector_enabled and detector_cfg.get('name') not in CALIBRATED_DETECTORS:
         if not callable(getattr(wrapper, "extract_features", None)):
             raise ConfigurationError(
                 f"Model wrapper {type(wrapper).__name__} does not implement extract_features required by the detector"
@@ -429,6 +438,7 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         "normalization_std": normalization.std,
         "normalization_version": normalization.version,
         "defense_mode": defense_mode,
+        "empirical_generator": RF_EMPIRICAL_GENERATORS.get(defense_mode),
         "detector": None if detector is None else {
             "name": detector_name,
             "params": detector_params,
@@ -473,6 +483,8 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         },
         "experiment_id": store.read()['experiment_id'],
         "source_revision_sha256": source_revision_sha256(),
+        "defense_mode": defense_mode,
+        "empirical_generator": RF_EMPIRICAL_GENERATORS.get(defense_mode),
         "split_manifest_sha256": split_digest,
         "model_state_sha256": final_model_digest,
         "class_mapping": dict(getattr(dataset, "class_mapping", {})),
@@ -519,7 +531,9 @@ def _train_nids_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     result.update(eat_stats)
     for key, value in (projection_counts or {}).items():
         result[f"projection_rows_{key}"] = float(value)
-    result["defense_mode_empirical_at"] = float(defense_mode == "empirical_at")
+    result["defense_mode_empirical_at"] = float(defense_mode in EMPIRICAL_MODES)
+    for variant in RF_EMPIRICAL_GENERATORS:
+        result[f"defense_mode_{variant}"] = float(defense_mode == variant)
     return result
 
 

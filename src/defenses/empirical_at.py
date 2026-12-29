@@ -13,11 +13,14 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from attacks._physical_linf_finalizer import finalize, prepare
+from attacks.budget_mode import FINALIZER_VERSION
 from attacks.base import FeatureSpaceAttack
 from attacks.result import AttackResult
 from attacks.budget_mode import finalizer_receipt
 from constraints.gatekeeper import UniversalConstraintGatekeeper
 from core.packet_schema import CICIOMT2024_FIELDS
+from core.dual_representation import encode_normalized32
+from defenses.rf_variants import RF_EMPIRICAL_GENERATORS
 from data.ciciomt2024_source import verified_applicability
 from core.exceptions import ConfigurationError
 from core.provenance import _digest_strings, _file_sha256, manifest_hash, frozen_model_state_sha256
@@ -87,24 +90,18 @@ def _make_endpoint_perturbation_mask_fn(
     return endpoint_mask
 
 
-def _make_physical_projection_fn(
+def _make_physical_projection_result_fn(
     cfg: Mapping[str, Any],
     feature_names: Sequence[str],
     normalization: Any,
     *,
     epsilon: float,
-) -> tuple[Callable[..., torch.Tensor], Counter[str]]:
-    """Post-generation physical adaptation of PGD-AT/TRADES training views.
+) -> tuple[Callable[..., AttackResult], Counter[str]]:
+    """Shared post-generation projector with both physical64 and encoded32 outputs.
 
-    The inner optimizer is untouched. Its finished normalized batch is mapped
-    once, outside autograd, by the shared hard_linf_budget_aware_v1 finalizer:
-    declared ranges, integer wire fields, field applicability, padding,
-    sentinels, DIR/FLG and victim packets are preserved within the same epsilon.
-    A row without a legal change returns its clean source and is counted. This
-    is an integrity/range projection, not gatekeeper admission.
-
-    The registered ``pgd`` object only declares the budget and field contract
-    that the finalizer reads; its ``generate`` method is never called.
+    It uses the same budget-aware finalizer as neural PGD-AT/TRADES, never
+    queries a model, and does not decide which candidates the gate admits.
+    The configured PGD object supplies only the physical/budget contract.
     """
     attack_cls, params = _instantiate_attack(cfg, tuple(feature_names), attack_cfg_override={
         'name': 'pgd', 'epsilon': float(epsilon),
@@ -113,13 +110,12 @@ def _make_physical_projection_fn(
         'immutable_features': list(cfg['dataset']['immutable_features']),
     })
     attack = attack_cls(**params)
-    # The exact float32 statistics that encoded the clean training tensor.
     mean = np.asarray(normalization.mean, dtype=np.float32)
     std = np.asarray(normalization.std, dtype=np.float32)
     counts: Counter[str] = Counter()
 
-    def project(adversarial: torch.Tensor, clean: torch.Tensor, *, physical: torch.Tensor,
-                valid_mask: torch.Tensor, applicable: torch.Tensor) -> torch.Tensor:
+    def project(adversarial: Any, clean: Any, *, physical: Any,
+                valid_mask: Any, applicable: Any) -> AttackResult:
         context = prepare(attack, _as_numpy(clean), _as_numpy(physical), {
             'valid_mask': _as_numpy(valid_mask).astype(np.bool_),
             '_source_applicable': _as_numpy(applicable),
@@ -128,6 +124,30 @@ def _make_physical_projection_fn(
         result = finalize(attack, AttackResult(
             adversarial=_as_numpy(adversarial), feature_names=attack.feature_names), context)
         counts.update(result.metadata['physical_projection']['counts'])
+        return result
+
+    return project, counts
+
+
+def _make_physical_projection_fn(
+    cfg: Mapping[str, Any],
+    feature_names: Sequence[str],
+    normalization: Any,
+    *,
+    epsilon: float,
+) -> tuple[Callable[..., torch.Tensor], Counter[str]]:
+    """Neural PGD-AT/TRADES adapter for the shared post-generation projector.
+
+    The optimizer is unchanged; projection occurs once outside autograd.
+    A clean fallback is counted, never interpreted as gatekeeper admission.
+    """
+    project_result, counts = _make_physical_projection_result_fn(
+        cfg, feature_names, normalization, epsilon=epsilon)
+
+    def project(adversarial: torch.Tensor, clean: torch.Tensor, *, physical: torch.Tensor,
+                valid_mask: torch.Tensor, applicable: torch.Tensor) -> torch.Tensor:
+        result = project_result(adversarial, clean, physical=physical,
+                                valid_mask=valid_mask, applicable=applicable)
         return torch.as_tensor(result.adversarial, dtype=clean.dtype, device=clean.device)
 
     return project, counts
@@ -218,6 +238,7 @@ def _registered_applicability_for_indices(
 def _run_empirical_at(
     *,
     eat_cfg: Mapping[str, Any],
+    defense_mode: str = "empirical_at",
     x_tensor: torch.Tensor,
     y_np: np.ndarray,
     train_idx: np.ndarray,
@@ -238,6 +259,7 @@ def _run_empirical_at(
     seed_roles: Mapping[str, int],
     padding_values: Mapping[str, float] | None = None,
     padding_indicator_name: str | None = None,
+    projection_config: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
     """Train a differentiable surrogate and generate gatekeeper-filtered EAT samples.
 
@@ -254,6 +276,11 @@ def _run_empirical_at(
         raise ConfigurationError('EVIDENCE_HOLD: EAT requires registered source authority')
     # Custom TRAIN-only augmentation, not the TRADES defender objective. Bind
     # observed rows to the existing manifest before fitting or querying a source.
+    expected_attack = RF_EMPIRICAL_GENERATORS.get(defense_mode)
+    if expected_attack is not None:
+        configured_attack = (eat_cfg.get('attack') or {}).get('name')
+        if configured_attack != expected_attack:
+            raise ConfigurationError('RF empirical variant and generator objective disagree')
     ids = tuple(map(str, sample_ids))
     if len(ids) != len(x_tensor) or len(set(ids)) != len(ids):
         raise ConfigurationError('EAT requires unique registered sample IDs')
@@ -427,6 +454,10 @@ def _run_empirical_at(
         parameter.requires_grad_(False)
 
     augmentation_cfg = dict(eat_cfg.get("augmentation", {}))
+    use_training_projection = bool(augmentation_cfg.get("physical_projection", False))
+    if use_training_projection and (not canonical or projection_config is None):
+        raise ConfigurationError(
+            'RF training physical projection requires registered CICIoMT2024 source and dataset settings')
     ratio = float(augmentation_cfg.get("ratio", 0.5))
     if not 0.0 <= ratio <= 1.0:
         raise ConfigurationError("empirical_at.augmentation.ratio must be in [0, 1]")
@@ -475,6 +506,19 @@ def _run_empirical_at(
     if getattr(attack_cls, "requires_gradients", False) and not surrogate_wrapper.capabilities.differentiable:
         raise ConfigurationError(f"EAT attack {attack_cls.__name__} requires a differentiable surrogate")
     attack = attack_cls(**attack_params).bind_model(surrogate_wrapper)
+    # An additional training-view projection is opt-in. The attack's own
+    # lattice finalizer remains unchanged, and the independent gate checks
+    # the *post-projector* physical/encoded pair before sklearn sees a row.
+    training_projector = None
+    projection_counts: Counter[str] = Counter()
+    projection_adjusted = 0
+    if use_training_projection:
+        if attack.final_budget_contract() is None or attack.hard_budget_norm != 'linf':
+            raise ConfigurationError('RF training physical projection requires a native Linf generator')
+        training_projector, projection_counts = _make_physical_projection_result_fn(
+            projection_config, feature_names, normalization, epsilon=float(attack.epsilon))
+    if expected_attack is not None and attack.attack_name != expected_attack:
+        raise ConfigurationError('RF EAT registered attack mismatches declared variant')
     if getattr(attack, 'attack_name', None) == 'pgd':
         # PGD makes a singleton target-class probe. A one-row EAT batch
         # guarantees exact source attribution even for duplicate clean flows.
@@ -505,7 +549,9 @@ def _run_empirical_at(
     generated = 0
     accepted_count = 0
     attack_success_count = 0
-    unchanged_count = 0
+    unchanged_count = 0  # Gate-admitted physical no-ops (historical diagnostic).
+    physical_noop_count = 0  # All unchanged generation attempts, admitted or not.
+    changed_count = 0
     violation_counts: dict[str, int] = {}
     generation_counts = ModelQueryCounts()
     inference_costs: list[int] = []
@@ -623,12 +669,36 @@ def _run_empirical_at(
         if result_names != feature_names:
             raise ConfigurationError("EAT attack output feature schema differs from the target dataset")
 
+        physical_candidate = result.authoritative_physical
+        if training_projector is not None:
+            # Never let the post-generator projector conceal a forged or
+            # inconsistent physical/normalized pair. The attack finalizer must
+            # first have produced a canonical, source-bound candidate.
+            if physical_candidate is None:
+                raise ConfigurationError('EAT generator has no authoritative physical64 candidate')
+            previous_physical = _as_numpy(physical_candidate)
+            if previous_physical.dtype != np.float64 or previous_physical.shape != x_attack_phys.shape:
+                raise ConfigurationError('EAT generator physical64 candidate layout mismatch')
+            encoded = encode_normalized32(previous_physical, feature_names,
+                                          normalization.mean, normalization.std)
+            if not np.array_equal(encoded, x_adv):
+                raise ConfigurationError('EAT generator physical and normalized candidates disagree')
+            projected = training_projector(
+                x_adv, x_attack, physical=x_attack_phys,
+                valid_mask=batch_valid_mask, applicable=batch_applicable)
+            projected_x = _as_numpy(projected.adversarial)
+            projection_adjusted += int(np.any(
+                projected_x.reshape(len(x_clean), -1) != x_adv.reshape(len(x_clean), -1),
+                axis=1).sum())
+            x_adv = projected_x.astype(np.float32, copy=False)
+            physical_candidate = projected.authoritative_physical
+
         gate = gatekeeper.validate(
             x_adv,
             feature_names,
             valid_mask=batch_valid_mask,
             source_applicable=batch_applicable,
-            authoritative_physical=result.authoritative_physical,   # From AttackResult
+            authoritative_physical=physical_candidate,  # Authoritative post-projector physical64
             original_physical=x_attack_phys,                       # Pristine baseline in surrogate layout
             attack_budget=attack.final_budget_contract(),
             budget_normalization_mean=np.asarray(normalization.mean, dtype=np.float32),
@@ -636,7 +706,6 @@ def _run_empirical_at(
         )
         accepted = np.asarray(gate.accepted, dtype=bool).copy()
         # Do not silently augment sklearn TRAIN with an accepted clean no-op.
-        physical_candidate = result.authoritative_physical
         if canonical and physical_candidate is None:
             raise ConfigurationError('EVIDENCE_HOLD: EAT missing finalized physical64 candidate')
         if physical_candidate is not None:
@@ -648,7 +717,10 @@ def _run_empirical_at(
         else:
             changed = np.any(x_adv.reshape(len(x_clean), -1) !=
                              x_attack.reshape(len(x_clean), -1), axis=1)
+        # Physical no-op is counted independently from gate acceptance.
+        physical_noop_count += int((~changed).sum())
         unchanged_count += int((accepted & ~changed).sum())
+        changed_count += int(changed.sum())
         accepted &= changed
         if result.intrinsic_feasible_mask is not None:
             intrinsic = np.asarray(result.intrinsic_feasible_mask)
@@ -701,15 +773,75 @@ def _run_empirical_at(
         "eat_samples_selected": float(len(selected_idx)),
         "eat_samples_generated": float(generated),
         "eat_samples_realizable": float(accepted_count),
+        "eat_samples_physically_changed": float(changed_count),
         "eat_samples_accepted_unchanged": float(unchanged_count),
-        "eat_realizability_rate": float(accepted_count / generated) if generated else 1.0,
-        "eat_surrogate_attack_success_count": float(attack_success_count),
+        "eat_samples_physical_noop": float(physical_noop_count),
+        "eat_samples_rejected": float(generated - accepted_count - physical_noop_count),
+        # An empty selected cohort has no scientifically defined admission yield.
+        "eat_realizability_rate": float(accepted_count / generated) if generated else float('nan'),
+        # KL maximization has no targeted class-success predicate.
+        "eat_surrogate_attack_success_count": (
+            float(attack_success_count) if attack.attack_name == 'pgd' else float('nan')
+        ),
         "eat_surrogate_fit_loss": float(surrogate_summary.train_loss),
         "eat_surrogate_validation_loss": float(surrogate_summary.validation_loss or 0.0),
     }
     stats.update(generation_counts.metrics('eat_surrogate_generation'))
+    if use_training_projection:
+        for reason, count in projection_counts.items():
+            stats[f'eat_training_projection_rows_{reason}'] = float(count)
+        stats['eat_training_projection_rows_adjusted'] = float(projection_adjusted)
     evidence = {
-        'method': 'custom_empirical_augmentation', 'seed_roles': dict(seed_roles),
+        'method': 'custom_empirical_augmentation',
+        'defense_mode': defense_mode,
+        'generator_attack_name': attack.attack_name,
+        'generator_objective': (
+            'targeted_surrogate_cross_entropy_to_benign' if attack.attack_name == 'pgd'
+            else 'surrogate_clean_to_perturbed_kl_maximization'
+        ),
+        'generator_settings': {
+            'epsilon': float(attack.epsilon), 'alpha': float(attack.alpha),
+            'steps': int(attack.steps),
+            'targeted': bool(getattr(attack, 'targeted', False)),
+            'target_label': benign_label if attack.attack_name == 'pgd' else None,
+            'physical_finalizer': finalizer_receipt(attack),
+            # TRADESAttack accepts beta for its shared interface; this inner KL
+            # generator never uses it to update RF or to weight its KL ascent.
+            'trades_beta_constructor_value_not_used': (
+                float(attack.trades_beta) if attack.attack_name == 'trades' else None
+            ),
+        },
+        'surrogate_training_defense_mode': str(surrogate_training.get('defense_mode', 'none')),
+        'surrogate_training_trades_beta': (
+            float(surrogate_training.get('trades_beta', 6.0))
+            if str(surrogate_training.get('defense_mode', 'none')) == 'trades' else None
+        ),
+        'surrogate_reported_success_scope': (
+            'pre_finalizer_surrogate_target_prediction' if attack.attack_name == 'pgd'
+            else None
+        ),
+        'rf_outer_objective': 'supervised_tree_fit_on_clean_plus_admitted_train',
+        'rf_trades_beta_weighted_outer_loss': False,
+        'augmentation_training_physical_projection': {
+            'enabled': use_training_projection,
+            'policy': FINALIZER_VERSION if use_training_projection else None,
+            'stage': 'post_generation_once_before_independent_gatekeeper' if use_training_projection else None,
+            'gatekeeper_admission': False,
+            'row_counts': dict(projection_counts),
+            'rows_adjusted_from_generator': projection_adjusted,
+        },
+        'population_counts': {
+            'eligible_malicious_train': int(len(malicious_idx)),
+            'selected': int(len(selected_idx)), 'attempted': int(generated),
+            'physically_changed': int(changed_count), 'physical_noop': int(physical_noop_count),
+            'rejected': int(generated - accepted_count - physical_noop_count),
+            'admitted': int(accepted_count),
+            'surrogate_reported_success': (
+                int(attack_success_count) if attack.attack_name == 'pgd' else None
+            ),
+        },
+        'surrogate_model_state_sha256': frozen_model_state_sha256(surrogate_wrapper),
+        'seed_roles': dict(seed_roles),
         'split_manifest_sha256': manifest_hash(split_manifest),
         'training_sample_ids': list(partitions[0]), 'validation_sample_ids': list(partitions[1]),
         'selected_sample_ids': [ids[int(i)] for i in selected_idx],

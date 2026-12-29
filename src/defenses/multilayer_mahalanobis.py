@@ -26,9 +26,10 @@ from sklearn.exceptions import ConvergenceWarning
 
 from core.registry import register_detector
 from core.provenance import frozen_model_state_sha256, _digest_strings
-from models.wrapper import PyTorchModelWrapper
+from models.wrapper import PyTorchModelWrapper, SklearnModelWrapper
+from sklearn.ensemble import RandomForestClassifier
 from .base import BaseDetector
-from .lee_contract import batch_content, digest, validate_receipt
+from .lee_contract import RF_LEE, RF_REPRESENTATION, batch_content, digest, validate_receipt
 
 
 @register_detector('mahalanobis_multilayer_val_calibrated')
@@ -574,3 +575,67 @@ class LeeMultilayerMahalanobis(BaseDetector):
         self.calibration_receipt = deepcopy(dict(receipt))
         self._train_content = deepcopy(receipt['train_content'])
 
+
+
+@register_detector(RF_LEE)
+class RFTreeMahalanobisEnsemble(LeeMultilayerMahalanobis):
+    """Lee et al. (2018), Sec. 2.2, empirical RF adaptation (NOT neural Lee).
+
+    Replace neural hidden activations with each frozen tree's actual terminal
+    leaf class-probability vector. Trees are parallel ensemble members, not
+    neural layers. Shared Gaussian fitting, squared confidence, validation
+    logistic ensemble and matched-pair evidence are unchanged. Leaf probabilities
+    lie on a simplex; the same diagonal ridge handles singular covariance.
+    Non-differentiable RF has no Lee input gradient; preprocessing is disabled,
+    matching the accepted MLP baseline configuration. No RF retraining.
+    """
+    REGISTRY_NAME = RF_LEE
+    STATE_VERSION = 4  # distinct RF numerical state; neural v3 remains unchanged.
+
+    def __init__(self, covariance_ridge=1e-5, score_batch_size=1024, preprocessing_magnitude=0.):
+        if preprocessing_magnitude != 0:
+            raise ValueError('RF Lee adaptation requires zero gradient preprocessing')
+        super().__init__(covariance_ridge, score_batch_size, preprocessing_magnitude)
+
+    @staticmethod
+    def _validate_wrapper(wrapper):
+        if (not isinstance(wrapper, SklearnModelWrapper)
+                or not isinstance(wrapper.estimator, RandomForestClassifier)
+                or len(getattr(wrapper.estimator, 'estimators_', ())) < 2):
+            raise TypeError('RF Lee adaptation requires a fitted Random Forest with at least two trees')
+        return wrapper
+
+    def _extract(self, x, wrapper, valid_mask=None):
+        return self._validate_wrapper(wrapper).extract_tree_features(x)
+
+    def calibrate(self, *args, **kwargs):
+        receipt = kwargs.get('calibration_receipt') or {}
+        self._validate_rf_context(receipt.get('context') or {})
+        return super().calibrate(*args, **kwargs)
+
+    @staticmethod
+    def _validate_rf_context(context):
+        if (context.get('detector_method') != RF_LEE
+                or context.get('target', {}).get('representation') != RF_REPRESENTATION
+                or context.get('fit_critical', {}).get('preprocessing_magnitude') != 0.):
+            raise ValueError('RF tree representation and method identity required')
+
+    def load_state_dict(self, state, *, expected_context=None, expected_receipt_sha256=None):
+        self._validate_rf_context(expected_context or {})
+        trees = expected_context['target']['tree_count']
+        classes = len(expected_context['class_mapping'])
+        names = [f'tree_{i}' for i in range(trees)]
+        if state.get('layers') != names or any(
+                np.shape(state.get('means', {}).get(name)) != (classes, classes)
+                for name in names):
+            raise ValueError('RF detector tree feature identities or class dimensions differ')
+        super().load_state_dict(state, expected_context=expected_context,
+                                expected_receipt_sha256=expected_receipt_sha256)
+
+
+def calibrated_detector_class(name):
+    if name == RF_LEE:
+        return RFTreeMahalanobisEnsemble
+    if name == LeeMultilayerMahalanobis.REGISTRY_NAME:
+        return LeeMultilayerMahalanobis
+    raise ValueError(f'Unsupported calibrated detector {name!r}')

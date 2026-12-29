@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from attacks.budget_mode import training_configuration
 from core.exceptions import ConfigurationError
+from defenses.rf_variants import EMPIRICAL_MODES, RF_EMPIRICAL_GENERATORS
 from core.provenance import _file_sha256, source_revision_sha256
 
 _VERSION = 1
@@ -321,11 +322,11 @@ class ExperimentStore:
         canonical = self._canonical_split(split_manifest)
         eat_checkpoint = staged / 'empirical_at_surrogate' / 'nids.pt'
         eat_receipt = staged / 'empirical_at_provenance.json'
-        has_eat = (defense_mode == 'empirical_at' or eat_checkpoint.exists()
+        has_eat = (defense_mode in EMPIRICAL_MODES or eat_checkpoint.exists()
                    or eat_receipt.exists())
         eat_seed: int | None = None
         if has_eat:
-            if defense_mode not in {None, 'empirical_at'}:
+            if defense_mode not in {None, *EMPIRICAL_MODES}:
                 raise ConfigurationError('Unexpected EAT evidence in a non-EAT model')
             if (eat_checkpoint.is_symlink() or eat_receipt.is_symlink()
                     or not eat_checkpoint.is_file() or not eat_receipt.is_file()):
@@ -341,6 +342,13 @@ class ExperimentStore:
                         or eat_evidence['validation_sample_ids'] != canonical['validation_ids']
                         or eat_evidence['surrogate_checkpoint_sha256'] != _file_sha256(eat_checkpoint)):
                     raise ConfigurationError('EAT surrogate identity or registered split differs')
+                if defense_mode in RF_EMPIRICAL_GENERATORS:
+                    if (final_path.parent.parent.name != defense_mode
+                            or eat_evidence.get('defense_mode') != defense_mode
+                            or eat_evidence.get('generator_attack_name')
+                            != RF_EMPIRICAL_GENERATORS[defense_mode]
+                            or eat_evidence.get('surrogate_model_state_sha256') == str(state_sha256)):
+                        raise ConfigurationError('RF variant, surrogate identity or artifact namespace mismatch')
                 train_members = set(map(str, canonical['train_ids']))
                 if (not set(map(str, eat_evidence['selected_sample_ids'])) <= train_members
                         or not set(map(str, eat_evidence['accepted_sample_ids'])) <= train_members):
@@ -439,6 +447,19 @@ class ExperimentStore:
         if _file_sha256(path) != entry['sha256']:
             raise ConfigurationError(f'{kind} checkpoint bytes changed after registration: {path}')
         if kind == 'model':
+            variant = path.parent.parent.name
+            if variant in RF_EMPIRICAL_GENERATORS:
+                try:
+                    training = json.loads((path.parent / 'training_provenance.json').read_text())
+                    receipt = json.loads((path.parent / 'empirical_at_provenance.json').read_text())
+                except (OSError, ValueError) as exc:
+                    raise ConfigurationError('RF empirical variant provenance is unreadable') from exc
+                if (training.get('defense_mode') != variant
+                        or training.get('empirical_generator') != RF_EMPIRICAL_GENERATORS[variant]
+                        or receipt.get('defense_mode') != variant
+                        or receipt.get('generator_attack_name') != RF_EMPIRICAL_GENERATORS[variant]
+                        or entry.get('eat_surrogate_path') is None):
+                    raise ConfigurationError('RF empirical variant differs from registered artifact')
             if _file_sha256(path.parent / 'training_provenance.json') != entry.get('training_provenance_sha256'):
                 raise ConfigurationError('Model provenance sidecar changed after registration')
             if _file_sha256(path.parent / 'split_manifest.json') != entry.get('model_split_file_sha256'):

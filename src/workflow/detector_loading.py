@@ -14,7 +14,7 @@ import torch
 from core.exceptions import ConfigurationError
 from core.provenance import _file_sha256
 from core.registry import DETECTORS, discover_modules
-from defenses.lee_contract import validate_config
+from defenses.lee_contract import CALIBRATED_DETECTORS, validate_config
 from workflow.calibrate_detector import _editable_mask
 from workflow.lee_registration import load_registered_lee_detector
 
@@ -25,7 +25,7 @@ def load_registered_detector(*, cfg: Mapping[str, Any], store, target_wrapper,
                              seed: int, target_norm, feature_names: tuple[str, ...],
                              logger: logging.Logger | None = None):
     """Return the qualified detector and its checkpoint evidence, or (None, None)."""
-    if (cfg.get('detector') or {}).get('name') == 'mahalanobis_multilayer_val_calibrated':
+    if (cfg.get('detector') or {}).get('name') in CALIBRATED_DETECTORS:
         validate_config(cfg['detector'])
     # Detector identity and fitted parameters must match the target state.
     detector_cfg = dict(cfg.get("detector", {}) or {})
@@ -83,21 +83,21 @@ def load_registered_detector(*, cfg: Mapping[str, Any], store, target_wrapper,
             # Scoring batch size changes only bounded inference batching, not
             # fitted means/covariance. Apply the requested setting after load.
             scoring_batch_size = detector.score_batch_size
-        if detector_name == 'mahalanobis_multilayer_val_calibrated':
+        if detector_name in CALIBRATED_DETECTORS:
             state = detector_payload['state_dict']
-            if state.get('version') != 3:
-                raise ConfigurationError('Incompatible Lee detector schema; v3 required; recalibrate in a fresh experiment')
+            if state.get('version') != detector.STATE_VERSION:
+                raise ConfigurationError('Incompatible calibrated detector schema; recalibrate in a fresh experiment')
             if (state.get('calibration_coef') is None
                     or detector_payload.get('validation_membership_sha256') != state.get('calibration_membership_sha256')
                     or state.get('covariance_ridge') != detector.covariance_ridge
                     or state.get('preprocessing_magnitude') != detector.preprocessing_magnitude):
                 raise ConfigurationError('Lee detector calibration/fit parameters differ from registered state')
             scoring_batch_size = detector.score_batch_size
-        if detector_name == 'mahalanobis_multilayer_val_calibrated':
+        if detector_name in CALIBRATED_DETECTORS:
             detector = load_registered_lee_detector(store, target_ckpt, cfg, seed)
         else:
             detector.load_state_dict(detector_payload["state_dict"])
-        if detector_name == 'mahalanobis_multilayer_val_calibrated':
+        if detector_name in CALIBRATED_DETECTORS:
             detector.score_batch_size = scoring_batch_size
             if detector.preprocessing_magnitude:
                 # Virtual defense-side Lee gradient scores use the same

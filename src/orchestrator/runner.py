@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import torch
 
+from defenses.rf_variants import reported_attack_name
 from core.registry import discover_all
 from evaluator.logger import setup_logger, install_crash_handler
 from .device import configure_process_device
@@ -160,7 +161,7 @@ def run_seed_jobs(
         seeds=[job.seed for job in jobs], logs_dir=logs_dir,
         action=target.rsplit(':', 1)[-1].removesuffix('_seed'),
         model=str(config.get('model', {}).get('name', 'unknown')),
-        attack=str(config.get('attack', {}).get('name', 'none')),
+        attack=reported_attack_name(config, target.rsplit(':', 1)[-1].removesuffix('_seed')),
         enabled=progress_mode != 'off',
     )
     try:

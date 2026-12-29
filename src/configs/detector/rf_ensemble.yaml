@@ -1,0 +1,15 @@
+# Lee et al. (2018) RF adaptation: per-tree leaf probabilities, not neural layers.
+# Use action=calibrate_detector on frozen registered target and independent surrogate.
+enabled: true
+name: rf_mahalanobis_ensemble_val_calibrated
+params:
+  covariance_ridge: 1.0e-5
+  score_batch_size: 128
+  preprocessing_magnitude: 0.0
+calibration_epsilon: 0.01
+calibration_population_policy: accepted_pairs_v2
+calibration_projection_policy: hard_linf_budget_aware_v1
+calibration_support_policy: all_registered_classes_descriptive_v1
+# Deterministic class-stratified cap; reserve at least 20% of each VAL class.
+calibration_per_class: 256
+checkpoint: null

@@ -22,7 +22,8 @@ _GENERATORS = frozenset({
     'benign_centroid_drift', 'mirage', 'deepred', 'tantra',
 })
 _DEFERRED_GENERATORS = frozenset({'mirage', 'deepred', 'tantra'})
-_LEE = 'mahalanobis_multilayer_val_calibrated'
+from defenses.lee_contract import CALIBRATED_DETECTORS, RF_LEE
+from workflow.lee_registration import load_registered_lee_detector
 
 
 def _sha_json(value: Any) -> str:
@@ -83,7 +84,7 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
     centroid = str(attack['name']) == 'benign_centroid_drift'
     validate_configuration(attack, action='evaluate_attack')
     detector_enabled = bool(detector.get('enabled', False))
-    lee = detector_enabled and detector.get('name') == _LEE
+    lee = detector_enabled and detector.get('name') in CALIBRATED_DETECTORS
     issues: list[str] = []
     if need_surrogate and (not surrogate or not surrogate.get('enabled', True)):
         issues.append('Transfer access requires an enabled independent surrogate')
@@ -201,6 +202,14 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
         entry = store.require('detector', Path(detector_record['path']), seed=detector_record['seed'])
         if entry.get('target_model_state_sha256') != matching['model_state_sha256']:
             issues.append(f"Detector seed {detector_record['seed']}: target state binding differs")
+        if detector.get('name') == RF_LEE:
+            try:
+                worker = next(row['worker'] for row in role_map
+                              if row['target'] == matching['seed'])
+                load_registered_lee_detector(store, Path(matching['path']), cfg, worker)
+            except (ConfigurationError, ValueError, TypeError, OSError, KeyError) as exc:
+                issues.append(f"RF detector registration differs: {exc}")
+            continue
         provenance = json.loads((Path(matching['path']).parent / 'training_provenance.json').read_text())
         fitted = provenance.get('detector') or {}
         if fitted.get('name') != detector.get('name'):
@@ -277,7 +286,7 @@ def plan_seed_artifacts(store: ExperimentStore, config: Mapping[str, Any],
                 else:
                     training_attack = native_attack
         if lee and missing_detector:
-            issues.append('Lee detector calibration is postponed: missing registered detector blocks the plan')
+            issues.append('Calibrated detector requires explicit calibration: missing registered detector blocks the plan')
         if missing_detector and not missing_target:
             issues.append('Detector missing on an existing target; cannot refit it without '
                           'retraining the target in a fresh experiment version')

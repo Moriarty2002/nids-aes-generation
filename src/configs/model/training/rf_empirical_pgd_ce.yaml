@@ -1,0 +1,37 @@
+# RF empirical PGD generator: RF uses supervised tree fitting, not neural outer TRADES.
+# @package model.training
+defaults:
+  # Pulls configs/surrogate_model/jmila_surrogate.yaml into empirical_at.surrogate
+  - /surrogate_model@empirical_at.surrogate: jmila_surrogate
+  # The independent surrogate uses the registered pgd generator.
+  - /attack@empirical_at.attack: pgd
+  - _self_
+
+strategy: sklearn
+defense_mode: rf_empirical_pgd_ce
+batch_size: 128
+
+empirical_at:
+  benign_label: 0
+  augmentation:
+    ratio: 0.5
+    filter_realizable: true
+    # Shared baseline PGD-AT/TRADES hard-Linf physical projection, before the independent gate.
+    physical_projection: true
+    batch_size: 128
+
+  surrogate:
+    training:
+      epochs: 20
+      batch_size: 256
+      lr: 0.001
+      weight_decay: 0.0001
+      defense_mode: none
+
+  attack:
+    # No RF gradient or beta-weighted KL outer loss is optimized.
+    epsilon: 0.04
+    alpha: 0.01
+    steps: 10
+    physical_finalizer: lattice
+    immutable_features: [DIR, FLG]

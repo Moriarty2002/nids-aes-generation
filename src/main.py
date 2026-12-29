@@ -22,6 +22,7 @@ if _source_root not in sys.path:
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+from defenses.rf_variants import reported_attack_name
 from core.provenance import source_revision_sha256
 from core.registry import discover_all
 from core.seed_roles import role_seed, validated_worker_seeds
@@ -123,7 +124,8 @@ def _action(cfg: DictConfig) -> None:
         experiment_dir = Path(str(requested_experiment)).expanduser().resolve()
     store = ExperimentStore(experiment_dir, dataset=str(cfg.dataset.name), create=(action in {'train_nids', 'prepare_splits'}))
     cfg.experiment_dir = str(store.root)
-    execution_id = f'{action}_{cfg.model.name}_{cfg.attack.name}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}'
+    attack_label = reported_attack_name(cfg, action)
+    execution_id = f'{action}_{cfg.model.name}_{attack_label}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}'
     output_dir = store.root / 'executions' / execution_id
     cfg.output_dir = str(output_dir)
         
@@ -177,7 +179,7 @@ def _action(cfg: DictConfig) -> None:
         action,
         cfg.model.get("name"),
         cfg.dataset.get("name"),
-        cfg.attack.get("name"),
+        attack_label,
         seeds,
         workers,
         devices,

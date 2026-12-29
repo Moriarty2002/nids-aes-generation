@@ -8,12 +8,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import torch
 from sklearn.exceptions import NotFittedError
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, f1_score, log_loss
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, SequentialSampler, TensorDataset
 
 from core.exceptions import IncompatibleThreatModelError
+from defenses.rf_variants import EMPIRICAL_MODES
 
 from .architectures import BiLSTMNIDS, CNN1DNIDS, TransformerNIDS
 from .base import ModelCapabilities, ModelWrapper
@@ -415,7 +417,7 @@ class SklearnModelWrapper(ModelWrapper):
                 "Use empirical_at with a differentiable surrogate for sklearn."
             )
         defense_mode = str(config.get("defense_mode", "none") or "none").lower()
-        if defense_mode not in {"none", "", "null", "empirical_at"}:
+        if defense_mode not in {"none", "", "null", *EMPIRICAL_MODES}:
             raise ValueError(f"Unsupported sklearn defense_mode={defense_mode!r}")
         expected_classes = config.get("expected_classes")
         if expected_classes is not None and not np.array_equal(
@@ -500,6 +502,33 @@ class SklearnModelWrapper(ModelWrapper):
         raise IncompatibleThreatModelError(
             f"Unsupported sklearn MLP activation {name!r} for feature extraction"
         )
+
+    def extract_tree_features(self, x: Any) -> dict[str, np.ndarray]:
+        """Actual ordered RF leaf probabilities (not fictitious hidden layers).
+
+        sklearn RF trains its individual trees on encoded class indices. Only
+        full, aligned class columns are permitted for the calibrated detector.
+        """
+        rf = self.estimator
+        if not isinstance(rf, RandomForestClassifier) or not getattr(rf, 'estimators_', None):
+            raise ValueError('RF detector requires a fitted RandomForestClassifier')
+        classes = np.asarray(rf.classes_)
+        if classes.ndim != 1 or len(classes) < 2 or not np.array_equal(classes, np.arange(len(classes))):
+            raise ValueError('RF detector requires the full registered encoded class schema')
+        values = self._numpy(x)
+        if values.ndim != 2 or values.shape[1] != rf.n_features_in_ or not np.isfinite(values).all():
+            raise ValueError('RF detector input must be a finite registered flat matrix')
+        result = {}
+        for index, tree in enumerate(rf.estimators_):
+            if not np.array_equal(tree.classes_, np.arange(len(classes))):
+                raise ValueError('RF tree probability columns differ from registered class order')
+            p = np.asarray(tree.predict_proba(values), dtype=np.float64)
+            if (p.shape != (len(values), len(classes)) or not np.isfinite(p).all()
+                    or np.any(p < 0) or np.any(p > 1)
+                    or not np.allclose(p.sum(axis=1), 1., rtol=0., atol=1e-10)):
+                raise ValueError('Invalid RF tree probability domain')
+            result[f'tree_{index}'] = p
+        return result
 
     def extract_features(self, x: Any) -> torch.Tensor:
         """Extract CPU features from an sklearn estimator.

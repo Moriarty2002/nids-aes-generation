@@ -9,7 +9,7 @@ from ciciomt_evidence.barrier import (require_action_release, require_problem_sp
 from attacks.budget_mode import validate_configuration
 from core.exceptions import ConfigurationError
 from core.seed_roles import role_seed
-from defenses.lee_contract import validate_config
+from defenses.lee_contract import CALIBRATED_DETECTORS, RF_LEE, validate_config
 from runtime.experiment import ExperimentStore
 
 from .lee_registration import _registered_lee_context, load_registered_lee_detector
@@ -37,9 +37,11 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
     model = config['model']
     surrogate = config.get('surrogate_model') or {}
     enabled_detector = bool((config.get('detector') or {}).get('enabled', False))
-    lee = enabled_detector and config['detector'].get('name') == 'mahalanobis_multilayer_val_calibrated'
+    lee = enabled_detector and config['detector'].get('name') in CALIBRATED_DETECTORS
     if lee:
         validate_config(config['detector'])
+        if config['detector']['name'] == RF_LEE and model.get('name') != 'random_forest':
+            raise ConfigurationError('RF tree detector requires the random_forest target')
     centroid = str(attack.get('name')) == 'benign_centroid_drift'
     access = str((config.get('evaluation') or {}).get('attack_access', 'transfer'))
     if action in {'train_attack', 'evaluate_attack'} and centroid:
@@ -103,7 +105,7 @@ def preflight_action(store: ExperimentStore, config: Mapping[str, Any],
             store.validate_template(attack.get('checkpoint'), generator, attack_seed, role='attack')
             store.require('generator', generator, seed=attack_seed, configuration=attack)
         elif action == 'calibrate_detector':
-            if not enabled_detector or (config['detector'].get('name') != 'mahalanobis_multilayer_val_calibrated'):
+            if not enabled_detector or (config['detector'].get('name') not in CALIBRATED_DETECTORS):
                 raise ConfigurationError('Detector calibration requires the selected Lee multilayer profile')
             target_seed = role_seed(config, 'target', seed)
             if role_seed(config, 'detector', target_seed) != target_seed:

@@ -36,9 +36,9 @@ from core.provenance import (
 )
 from core.query_meter import ModelQueryMeter
 from core.seed_roles import role_seed
-from defenses.multilayer_mahalanobis import LeeMultilayerMahalanobis
+from defenses.multilayer_mahalanobis import calibrated_detector_class
 from defenses.lee_contract import (
-    POLICIES, PREDICATES, array_digest, batch_content,
+    POLICIES, PREDICATES, CALIBRATED_DETECTORS, RF_LEE, array_digest, batch_content,
     summarize, terminal_reason, validate_config, validate_receipt,
 )
 from defenses.empirical_at import _validated_packet_mask, _registered_applicability_for_indices
@@ -234,13 +234,14 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     """
     cfg = _cfg(config)
     detector_cfg = dict(cfg.get('detector') or {})
-    if not detector_cfg.get('enabled') or detector_cfg.get('name') != LeeMultilayerMahalanobis.REGISTRY_NAME:
+    if not detector_cfg.get('enabled') or detector_cfg.get('name') not in CALIBRATED_DETECTORS:
         raise ConfigurationError('calibrate_detector requires enabled Lee multilayer detector')
     # Reject legacy/noncanonical detector policy before dataset or device access.
     validate_config(detector_cfg)
     require_action_release(cfg['dataset']['name'], 'calibrate_detector')
     if str((cfg.get('evaluation') or {}).get('strict_constraints', True)).lower() == 'false':
         raise ConfigurationError('Detector calibration requires strict physical admission')
+    detector_cls = calibrated_detector_class(detector_cfg['name'])
     dc = dict(detector_cfg.get('params') or {})
     calibration_epsilon = float(detector_cfg['calibration_epsilon'])
     device = configure_process_device(gpu).torch_device
@@ -315,8 +316,9 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     target = _build_model(model_cfg, (len(labels), *saved_target['input_shape']),
                           device=device, num_classes=int(saved_target['num_classes']), seed=target_seed)
     _load_checkpoint(target, target_path, checkpoint_data=saved_target)
-    if not isinstance(target, PyTorchModelWrapper) or frozen_model_state_sha256(target) != saved_target['model_state_sha256']:
-        raise ConfigurationError('Lee requires exact registered PyTorch target state')
+    detector_cls._validate_wrapper(target)
+    if frozen_model_state_sha256(target) != saved_target['model_state_sha256']:
+        raise ConfigurationError('Detector requires exact registered target state')
     source_model_cfg = {'name': surrogate_cfg['name'], 'params': surrogate_cfg.get('params', {})}
     source = _build_model(source_model_cfg, (len(labels), *saved_source['input_shape']),
                           device=device, num_classes=int(saved_source['num_classes']), seed=source_seed)
@@ -363,7 +365,27 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         allowed_sha256=array_digest(allowed_train[j])) for j,index in enumerate(tr)]
     attempts = []
     train_errors = []
-    for j, index in enumerate(tr):
+    # RF qualification reuses the same clean gate on bounded batches; singleton
+    # fallback retains exact diagnostics on any rejected batch. Neural v3 path
+    # stays unchanged. No TRAIN sample is silently omitted.
+    clean_train_positions = range(len(tr))
+    if detector_cfg['name'] == RF_LEE:
+        failed = []
+        for start in range(0, len(tr), batch_size):
+            stop = min(start + batch_size, len(tr))
+            try:
+                ok, _ = _clean_admission(x_raw[tr[start:stop]], source_norm, names,
+                    mask[tr[start:stop]], dataset, ranges,
+                    None if applicable_train is None else applicable_train[start:stop])
+            except ConfigurationError:
+                raise
+            except (ValueError, TypeError, RuntimeError):
+                ok = False
+            if not ok:
+                failed.extend(range(start, stop))
+        clean_train_positions = failed
+    for j in clean_train_positions:
+        index = tr[j]
         try:
             ok, rules = _clean_admission(x_raw[index:index+1], source_norm, names,
                                          mask[index:index+1], dataset, ranges,
@@ -486,7 +508,7 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     # A is immutable in meaning before any target feature/score work starts.
     chosen = np.asarray(selected, dtype=np.int64)
     pair_ids = receipt['accepted_validation_ids']
-    detector = LeeMultilayerMahalanobis(**dc)
+    detector = detector_cls(**dc)
     defender_work = {}
     try:
         if progress is not None:
@@ -531,8 +553,8 @@ def calibrate_detector_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     if progress is not None:
         progress('lee_detector_registered', status='completed')
     if logger is not None:
-        logger.info('Lee v3 matched calibration seed=%s pairs=%s/%s checkpoint=%s',
-                    target_seed, len(selected), len(va), detector_path)
+        logger.info('%s matched calibration seed=%s pairs=%s/%s checkpoint=%s',
+                    detector.REGISTRY_NAME, target_seed, len(selected), len(va), detector_path)
     total = receipt['summary']['total']
     return dict(lee_train_sample_count=float(len(tr)), lee_validation_sample_count=float(len(va)),
         lee_calibration_accepted_count=float(len(selected)), lee_detector_only=1.,

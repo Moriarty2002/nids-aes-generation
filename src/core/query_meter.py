@@ -92,6 +92,7 @@ class ModelQueryMeter(AbstractContextManager['ModelQueryMeter']):
             methods = (
                 'predict', 'predict_proba', 'logits', 'predict_logits', 'get_logits',
                 'extract_features', 'forward_differentiable', 'get_gradients', 'loss',
+                'extract_tree_features',
             )
         for name in methods:
             method = getattr(self.wrapper, name, None)
@@ -99,7 +100,7 @@ class ModelQueryMeter(AbstractContextManager['ModelQueryMeter']):
                 continue
             if name in ('get_gradients', 'forward_differentiable', 'loss'):
                 kind = 'gradient'
-            elif name == 'extract_features':
+            elif name in ('extract_features', 'extract_tree_features'):
                 kind = 'feature'
             else:
                 kind = 'inference'

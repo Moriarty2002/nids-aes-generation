@@ -1,6 +1,6 @@
 # Configuration reference
 
-The tables describe the default values in `src/configs/`. Choose a Hydra group with options such as `model=mlp`, `attack=pgd`, `detector=lee_multilayer` or `budget=smoke`. Individual settings can be overridden with `group.field=value`. For training-specific configurations, use `model/training=trades_at` or `model/training=empirical_at`. Hydra resolves expressions such as `${experiment_dir}` when the command runs.
+The tables describe the default values in `src/configs/`. Choose a Hydra group with options such as `model=mlp`, `attack=pgd`, `detector=lee_multilayer` or `budget=smoke`. Individual settings can be overridden with `group.field=value`. For training-specific configurations, use `model/training=trades_at` or the RF groups `model/training=rf_empirical_pgd_ce` and `model/training=rf_empirical_trades_kl` (generic scikit-learn augmentation: `model/training=empirical_at`). Hydra resolves expressions such as `${experiment_dir}` when the command runs.
 
 The provided defaults are starting points for configuring experiments, not paper-optimized parameters or measured results. Dataset validation, registered checkpoints and a defined TRAIN/VALIDATION/TEST protocol are part of running a reproducible comparison. Attack-specific settings are described in the [attack parameter reference](src/attacks/ATTACK_PARAMETERS.md).
 
@@ -218,7 +218,7 @@ Model training group selection is distinct from attack-generation parameters. TR
 | `defense_mode` | `empirical_at` | Training mode: clean, PGD adversarial training, TRADES or empirical augmentation. |
 | `batch_size` | `128` | Training minibatch size. |
 | `empirical_at.benign_label` | `0` | Registered benign class during empirical training augmentation. |
-| `empirical_at.augmentation.ratio` | `0.5` | Amount of synthetic adversarial augmentation relative to TRAIN. |
+| `empirical_at.augmentation.ratio` | `0.5` | Requested malicious TRAIN augmentations relative to the number of malicious TRAIN records (rounded up). |
 | `empirical_at.augmentation.filter_realizable` | `true` | Only include physically feasible adversarial TRAIN augmentations. |
 | `empirical_at.augmentation.batch_size` | `128` | Physical generation/evaluation batch size for augmentation. |
 | `empirical_at.surrogate.training.epochs` | `20` | Independent source training epochs. |
@@ -231,6 +231,35 @@ Model training group selection is distinct from attack-generation parameters. TR
 | `empirical_at.attack.steps` | `10` | Inner gradient iterations in empirical augmentation. |
 | `empirical_at.attack.physical_finalizer` | `lattice` | Physical finalizer applied to augmented candidates. |
 | `empirical_at.attack.immutable_features` | `["DIR","FLG"]` | Protected packet fields during augmentation. |
+
+### `model/training/rf_empirical_pgd_ce.yaml` and `model/training/rf_empirical_trades_kl.yaml`
+
+Both groups use the same empirical augmentation and physical projector. The RF is fitted on the clean and admitted augmented TRAIN records with their original labels. The generator objective differs, not the supervised RF fitting algorithm.
+
+| Parameter | PGD-CE default | TRADES-KL default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `strategy` | `sklearn` | `sklearn` | RF trainer backend. |
+| `defense_mode` | `rf_empirical_pgd_ce` | `rf_empirical_trades_kl` | Distinct registry/checkpoint mode. |
+| `batch_size` | `128` | `128` | Training batch setting. |
+| `empirical_at.benign_label` | `0` | `0` | Benign class. |
+| `empirical_at.augmentation.ratio` | `0.5` | `0.5` | Requested augmentations relative to malicious TRAIN. |
+| `empirical_at.augmentation.filter_realizable` | `true` | `true` | Physical admission. |
+| `empirical_at.augmentation.physical_projection` | `true` | `true` | Shared hard-Linf physical projection before independent admission. |
+| `empirical_at.augmentation.batch_size` | `128` | `128` | Bounded generation batch. |
+| `empirical_at.surrogate` | `jmila_surrogate` | `jmila_surrogate` | Independent differentiable source. |
+| `empirical_at.surrogate.training.epochs` | `20` | `20` | Surrogate training epochs. |
+| `empirical_at.surrogate.training.batch_size` | `256` | `256` | Surrogate batch size. |
+| `empirical_at.surrogate.training.lr` | `0.001` | `0.001` | Surrogate learning rate. |
+| `empirical_at.surrogate.training.weight_decay` | `0.0001` | `0.0001` | Surrogate weight decay. |
+| `empirical_at.surrogate.training.defense_mode` | `none` | `none` | Surrogate training mode. |
+| `empirical_at.attack.name` | `pgd` | `trades` | Inner generator group. |
+| `empirical_at.attack.epsilon` | `0.04` | `0.04` | Normalized Linf radius. |
+| `empirical_at.attack.alpha` | `0.01` | `0.01` | Step size. |
+| `empirical_at.attack.steps` | `10` | `10` | Inner iterations. |
+| `empirical_at.attack.physical_finalizer` | `lattice` | `lattice` | Configured finalizer; the shared training projector and gate enforce physical admission. |
+| `empirical_at.attack.immutable_features` | `["DIR","FLG"]` | `["DIR","FLG"]` | Immutable fields. |
+
+The groups compose the corresponding attack YAML and independent surrogate YAML. Additional inner generator parameters are described in the [attack parameter reference](src/attacks/ATTACK_PARAMETERS.md). Neither group implements the neural outer PGD-AT or TRADES loss on the RF.
 
 ### `model/training/sklearn.yaml`
 
@@ -267,7 +296,7 @@ An authorized transfer attack uses an independently pretrained surrogate. Neithe
 
 ## Detectors
 
-Mahalanobis detectors fit scoring statistics rather than attack optimizers. The Lee multilayer detector fits Gaussian statistics on TRAIN data and calibrates with matched feasible VALIDATION pairs. It records the identities of the source, target and detector.
+Mahalanobis detectors fit scoring statistics rather than attack optimizers. Neural Lee and the RF tree-wise ensemble fit clean TRAIN Gaussian statistics and calibrate with physically admitted, matched VALIDATION pairs from an independently registered surrogate. The diagnostic `mahalanobis` is a separate single-layer score and does not implement this calibrated ensemble.
 
 ### `detector/lee_multilayer.yaml`
 
@@ -282,9 +311,31 @@ Mahalanobis detectors fit scoring statistics rather than attack optimizers. The 
 | `calibration_population_policy` | `accepted_pairs_v2` | Versioned C/D/G/P/S/Q pair admission contract. |
 | `calibration_projection_policy` | `hard_linf_budget_aware_v1` | Versioned canonical FGSM physical finalization identity for calibration. |
 | `calibration_support_policy` | `all_registered_classes_descriptive_v1` | Requires descriptive coverage of all registered classes. Coverage alone does not establish calibration quality. |
-| `checkpoint` | `null` | Read/write location of registered detector state, or null for registry resolution. |
+| `checkpoint` | `null` | Required registry resolution. |
+
+### `detector/rf_ensemble.yaml`
+
+RF-specific Lee adaptation (state v4), using the ordered individual tree leaf probability vectors of a fitted RandomForestClassifier with at least two trees. Neural `lee_multilayer` uses real PyTorch activations and rejects RF. The RF vectors lie on a probability simplex; the shared diagonal ridge regularizes the tied covariance.
+
+| Parameter | Shipped value | Meaning |
+| :--- | :--- | :--- |
+| `enabled` | `true` | Activate detector. |
+| `name` | `rf_mahalanobis_ensemble_val_calibrated` | Registered method name. |
+| `params.covariance_ridge` | `1e-05` | Positive ridge before symmetric pseudoinversion. |
+| `params.score_batch_size` | `128` | Bounded score batch. |
+| `params.preprocessing_magnitude` | `0.0` | Required zero; RF has no input gradient. |
+| `calibration_epsilon` | `0.01` | Fixed surrogate FGSM normalized Linf radius. |
+| `calibration_population_policy` | `accepted_pairs_v2` | Matched independent admission contract. |
+| `calibration_projection_policy` | `hard_linf_budget_aware_v1` | Physical finalization identity. |
+| `calibration_support_policy` | `all_registered_classes_descriptive_v1` | Class coverage, not efficacy. |
+| `calibration_per_class` | `256` | Positive per-class cap; deterministic ID selection of at most floor(0.8 × class VAL count). |
+| `checkpoint` | `null` | Required registry resolution. |
+
+Selection uses registered IDs and labels before score or candidate generation; the remaining VAL IDs are disjoint. The calibrated logistic score is higher for admitted modified observations. Changing fit-critical settings or membership requires a new compatible detector state; batch size changes scoring work only. Calibrated detectors resolve one immutable `detector.pt` beside each registered target `nids.pt`. The target training defense and checkpoint identities remain distinct. A missing registered detector blocks automatic evaluation planning; explicit `action=calibrate_detector` can attach to a frozen registered target with an empty detector slot and compatible surrogate. No operational abstention or threshold is configured.
 
 ### `detector/mahalanobis.yaml`
+
+Single-layer diagnostic. On RF, generic feature extraction concatenates clipped tree log probabilities up to 256 nominal dimensions and averages them across trees beyond that limit. It does not preserve the separate tree-wise statistics or validation logistic calibration of `rf_ensemble`.
 
 | Parameter | Shipped value | Meaning |
 | :--- | :--- | :--- |
@@ -351,5 +402,5 @@ Mahalanobis detectors fit scoring statistics rather than attack optimizers. The 
 - `data_split.test_fraction: 0.2` followed by `data_split.validation_fraction: 0.2` yields nominal 64/16/20 membership. Use `seed_roles.split: 42` for one fixed aligned record-level split across workers. Leave other role seeds null for seed-specific trained weights. The split does **not** establish independent acquisition groups.
 - `attack.budget_mode: native` and `attack.physical_finalizer` are independent. The exact post-finalization budget is checked against the registered surrogate normalization using canonical float32 forward encoding. The gatekeeper has final authority.
 - `evaluation.strict_constraints: true` is the shipped default. In diagnostic non-strict mode, ungated target scores must never be called feasible ASR. Rejected eligible attempts count as failed feasible evasions.
-- Use `action=calibrate_detector` with `detector=lee_multilayer` to fit calibration separately from classifier training. Detector scores are reported alongside classifier outcomes rather than replacing them.
-- Start a new registered experiment when the source or evaluation protocol changes. This keeps each checkpoint tied to the code and settings used to create it.
+- Use `action=calibrate_detector` with `detector=lee_multilayer` (PyTorch) or `detector=rf_ensemble` (RF) to fit calibration separately from classifier training. Detector scores are reported alongside classifier outcomes rather than replacing them.
+- Scientific incompatibilities in model/state, representation, split, normalization, or detector fit settings require a compatible registered artifact. A harmless descriptive source revision alone does not require recalibrating an otherwise compatible detector. An occupied detector slot is never overwritten.

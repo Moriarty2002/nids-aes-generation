@@ -66,7 +66,7 @@ The framework employs a two-tier execution lifecycle (parent orchestrator $\righ
 
 1. [`src/main.py`](./src/main.py) resolves Hydra configurations, initializes logging and experiment directories, discovers registered components, and manages seed execution.
 2. [`src/orchestrator/runner.py`](./src/orchestrator/runner.py) spawns isolated worker processes, assigning role-specific seeds and GPU/CPU devices.
-3. `src/workflow/` runs registered target/surrogate training, offline generator training, attack evaluation, optional detector calibration, and distributional stress evaluation, subject to the existing authorization holds.
+3. `src/workflow/` runs registered target/surrogate training, offline generator training, attack evaluation, optional detector calibration, and distributional stress evaluation.
 4. Workers load registered data and checkpoints, apply canonical normalization, check independent physical constraints, and write seed-local evidence.
 5. The main process aggregates the supported metrics and paired summaries. Statistical significance is reported when the comparison design provides a sound basis for it.
 
@@ -76,7 +76,7 @@ The framework employs a two-tier execution lifecycle (parent orchestrator $\righ
 
 Python callers import model interfaces from `models.base` and concrete wrappers from `models.wrapper`.
 Shared services live in `runtime`, with `ExperimentStore` in `runtime.experiment`.
-Import `FeatureNormalization` from `core.normalization` and the Lee detector loader from `workflow.lee_registration`.
+Import `FeatureNormalization` from `core.normalization` and the calibrated detector loader from `workflow.lee_registration`.
 Workflow entry points live in their training, calibration, or evaluation modules.
 
 ### 2.1 End-to-End Pipeline Flow
@@ -189,7 +189,7 @@ nids-aes-generation/
 │   │   ├── attack/                   # Attack parameters and physical finalizer
 │   │   ├── budget/                   # Research / diagnostic resource ceilings
 │   │   ├── dataset/                  # Sequence layout and physical ranges
-│   │   ├── detector/                 # Lee and Mahalanobis configurations
+│   │   ├── detector/                 # Mahalanobis, neural Lee and RF ensemble configurations
 │   │   ├── model/                    # Target architectures and training groups
 │   │   └── surrogate_model/          # Independent source models
 │   ├── core/                         # Registries, encoding, provenance and query records
@@ -240,7 +240,7 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 ### Core Global Parameters
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `action` | `str` | `evaluate_attack` | `prepare_splits` (experiment-local split preparation only), `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, or `evaluate_distribution_stress` (subject to separate scientific authorization holds). |
+| `action` | `str` | `evaluate_attack` | `prepare_splits` (experiment-local split preparation only), `train_nids`, `train_attack`, `evaluate_attack`, `calibrate_detector`, or `evaluate_distribution_stress` (distributional stress is outside the current per-flow benchmark). |
 | `experiment_dir` | `str / null` | `null` | Registered experiment directory. Initial training can create one, and subsequent actions use its path. |
 | `gpu` / `gpu_partitions` | `str / list` | `cpu` / `[cpu]` | Requested device and worker allocation. |
 | `seeds` | `list[int]` | `[1,2,3,4,5]` | Worker replicates. |
@@ -251,7 +251,7 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 ### Task Modes (AD vs. AC)
 * **Anomaly Detection (Binary):** The benign class is index `0` and other traffic is malicious.
 * **Attack Classification (Multi-Class):** The registered class map preserves a benign class (`0`) and distinct attack classes. Predicting a different malicious class is not benign evasion.
-* TRAIN is used to fit normalization, models and generators. VALIDATION is used for authorized parameter decisions and calibration, while TEST is held out for the final evaluation protocol.
+* TRAIN is used to fit normalization, models and generators. VALIDATION is used for parameter decisions and calibration, while TEST is held out for the final evaluation protocol.
 
 ### Component Configuration
 | Group | Description |
@@ -261,17 +261,18 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 | `surrogate_model` | Independent pretrained attack source and checkpoint identity. |
 | `attack` | Attack optimizer, `budget_mode`, `physical_finalizer`, method parameters and generator checkpoints. |
 | `budget` | Research/diagnostic work ceilings, distinct from the perturbation budget. |
-| `detector` | Inference-time Mahalanobis or validation-calibrated Lee detector. |
+| `detector` | Optional single-layer Mahalanobis diagnostic, neural Lee detector or RF tree-wise ensemble. |
 
 
 ### Defense & Training Flags (`model.training.*`)
-* `defense_mode` selects `none`, `pgd`, `trades` or `empirical_at` where supported by the model family.
-* Select `model/training=trades_at` for TRADES or `model/training=empirical_at` for scikit-learn empirical augmentation.
+* `defense_mode` identifies the training procedure and the registered target checkpoint. PyTorch supports clean, PGD and TRADES training; Random Forest supports clean and empirical augmentation.
+* Select `model/training=trades_at` for neural TRADES; for Random Forest select `model/training=rf_empirical_pgd_ce` or `model/training=rf_empirical_trades_kl`. The older generic scikit-learn augmentation group is `model/training=empirical_at`.
 * Training epochs, batches, optimizer settings and validation early stopping are defined by the selected training group. The full parameter list is in [configuration reference](CONFIGURATION.md#model-and-training-parameters).
 
 ### Inference-Time Detector Flags (`detector.*`)
 * Use `detector=none` to disable secondary detection or `detector=mahalanobis` to select clean-feature Mahalanobis scoring.
-* `detector=lee_multilayer` selects registered Lee v3 TRAIN Gaussian fitting with accepted matched VALIDATION adversarial calibration. It uses a separate `calibrate_detector` action and a bound checkpoint, rather than silently fitting at evaluation time.
+* `detector=lee_multilayer` selects the neural Lee v3 detector, which uses real PyTorch hidden activations. It does not support Random Forest.
+* `detector=rf_ensemble` selects the tree-wise RF adaptation (registered name `rf_mahalanobis_ensemble_val_calibrated`). Its features are individual tree leaf class probabilities, not neural activations or averaged RF probabilities. Both calibrated detectors use clean TRAIN Gaussian fitting and a separate `calibrate_detector` action for matched VALIDATION calibration; evaluation loads the registered state.
 
 ### Evaluation & Memory Safety Flags (`evaluation.*`)
 * `evaluation.batch_size=256` sets the evaluation batch size, and `evaluation.strict_constraints=true` enables strict physical feasibility checking by default.
@@ -283,7 +284,7 @@ The framework uses Hydra configuration groups under `src/configs/`. Select compo
 
 ## 5. Operational Workflows
 
-The following are configuration examples for a future separately authorized workflow, not executable authorization. Use the accepted external root and the same registered experiment directory across related actions. A fixed qualified split such as seed 1 uses the committed conversation-group-disjoint membership (nominal 64/16/20). It is not the official test protocol or proof of capture independence.
+The examples below illustrate experiment configuration. Use the registered external dataset root and the same experiment directory across related actions. A fixed qualified split such as seed 1 uses the committed conversation-group-disjoint membership (nominal 64/16/20). It is not the official test protocol or proof of capture independence.
 
 ```bash
 export CICIOMT2024_ROOT=/absolute/path/to/accepted/production-v2
@@ -314,15 +315,15 @@ python src/main.py action=train_nids model=mlp model/training=trades_at \
 For PGD adversarial training use a supported PyTorch training configuration with `model.training.defense_mode=pgd` and explicitly defined `model.training.pgd_epsilon`, `pgd_alpha` and `pgd_steps`. Do not treat TRADES and PGD-AT as interchangeable objectives.
 
 #### Empirical Adversarial Training for Sklearn Targets (EAT)
-For non-differentiable scikit-learn targets, select the empirical augmentation training group:
+For Random Forest, the two distinct projected empirical training groups use an independently trained differentiable surrogate to produce malicious TRAIN augmentations. The PGD variant uses a cross-entropy inner objective, while the TRADES variant uses a KL inner objective. The shared physical projector finalizes the proposals before the independent gatekeeper admits them. The RF is fitted conventionally on clean TRAIN and admitted examples with their original labels; neither method differentiates through the forest or applies the neural outer TRADES objective.
 
 ```bash
-python src/main.py action=train_nids model=random_forest model/training=empirical_at \
+python src/main.py action=train_nids model=random_forest model/training=rf_empirical_pgd_ce \
   experiment_dir="$EXPERIMENT" \
   budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
-Empirical augmentation must use an authorized independently trained source and physically feasible TRAIN candidates. Check the [training parameters](CONFIGURATION.md#model-and-training-parameters) before comparing defense modes.
+For the KL variant, replace the training group with `model/training=rf_empirical_trades_kl`. The default augmentation ratio is relative to malicious TRAIN records, not all TRAIN rows. The generic `empirical_at` group remains available but is distinct from these two projected variants. See the [training parameters](CONFIGURATION.md#model-and-training-parameters).
 
 #### Inference-Time Detector Fitting
 After registering the target and independent source models, fit the Lee multilayer detector on TRAIN statistics and matched VALIDATION pairs:
@@ -333,7 +334,25 @@ python src/main.py action=calibrate_detector model=mlp detector=lee_multilayer \
   budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
-Lee v3 requires valid changed physical proposals, exact source/target encoding changes and recorded generation costs. Rejected proposals are never relabeled as adversarial calibration positives.
+For Random Forest, the equivalent post-hoc action selects `rf_ensemble`. For example, with registered clean RF target seed 1 and independent surrogate seed 11 on split 1:
+
+```bash
+python src/main.py action=calibrate_detector model=random_forest detector=rf_ensemble \
+  experiment_dir="$EXPERIMENT" seed_roles.split=1 seed_roles.target=1 \
+  seed_roles.surrogate=11 seed_roles.detector=1 'seeds=[1]' gpu=cpu
+```
+
+For a projected RF target, include its original `model/training=rf_empirical_pgd_ce` or `model/training=rf_empirical_trades_kl` group and matching model parameters. A detector is attached to one frozen target's registered checkpoint; the target and surrogate are not retrained by this action. The detector slot beside `nids.pt` is `detector.pt`; an occupied slot cannot be overwritten. Use a distinct experiment version if another detector is needed for the same target. A missing calibrated detector causes automatic evaluation planning to hold, rather than fitting or silently bypassing it. The explicit calibration action can use an existing compatible target with an empty slot.
+
+Both calibrated detectors use TRAIN class-conditional Gaussian statistics and matched VALIDATION pairs from an independent surrogate, with physical admission and source/target encoder effect checks. Rejected proposals are not calibration positives. RF uses a deterministic class-stratified calibration cap (256 per class by default) and reserves at least 20% of each validation class. The RF score combines per-tree nearest-class Mahalanobis confidence through a fitted logistic model; gradient preprocessing is disabled. A higher score denotes the admitted modified class, not an operational alert probability or an improvement in the RF classifier.
+
+| RF training group | Detector disabled | `detector=rf_ensemble` |
+| :--- | :--- | :--- |
+| `sklearn` (clean) | Supported | Synthetic registered lifecycle verified |
+| `rf_empirical_pgd_ce` | Bounded real qualification | Bounded real registered fit and reload |
+| `rf_empirical_trades_kl` | Bounded real qualification | Bounded real registered fit and reload |
+
+The real detector qualification uses eight-tree smoke targets; a 100-tree numerical test checks the per-tree feature and covariance geometry. The clean RF research-budget checkpoint and detector effectiveness on held-out adversarial observations have not been qualified by these checks.
 
 ---
 
@@ -346,7 +365,7 @@ python src/main.py action=train_attack attack=tdtce model=mlp \
   budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
-AMD-GAN uses `action=evaluate_distribution_stress` because it evaluates distributional effects rather than per-flow feasible evasion. Transformer-GAN is registered as a placeholder and is not part of attack-effectiveness comparisons.
+AMD-GAN has a separate distributional-stress action (`action=evaluate_distribution_stress`) and is excluded from the current per-flow benchmark. Transformer-GAN is registered as a placeholder and is not part of attack-effectiveness comparisons.
 
 ---
 
@@ -362,7 +381,7 @@ python src/main.py action=evaluate_attack model=mlp attack=pgd \
   budget=research seed_roles.split=42 'seeds=[1,2,3,4,5]' gpu=cpu
 ```
 
-Use `detector=lee_multilayer` only after the corresponding detector has been registered and calibrated. An `unbounded` attack treatment removes a supported hard perturbation radius, **not** physical domains, immutable fields, ownership, query limits or independent gatekeeping. Record the selected finalizer alongside each result.
+Use `detector=lee_multilayer` for compatible PyTorch targets or `detector=rf_ensemble` for RF targets after the corresponding detector is registered. The detector is scored separately from the classifier; no operational threshold or prediction override is applied. An `unbounded` attack treatment removes a supported hard perturbation radius, **not** physical domains, immutable fields, ownership, query limits or independent gatekeeping. Record the selected finalizer alongside each result.
 
 #### Large-Dataset Memory Safety & Subsampling
 For disposable diagnostics, `budget=smoke` and a fixed sample-selection seed reduce work while retaining accounting:
@@ -505,6 +524,6 @@ This framework builds upon concepts and foundational implementations from open-s
   * **Paper:** *Theoretically Principled Trade-off between Robustness and Accuracy* - Zhang et al., ICML 2019
   * **Repository:** [https://github.com/yaodongyu/TRADES](https://github.com/yaodongyu/TRADES)
 * **Deep Mahalanobis Detector:**
-  * The `detector=lee_multilayer` configuration fits TRAIN features and calibrates on matched VALIDATION pairs that have passed physical feasibility checks and changed both source and target inputs. See [detector parameters](CONFIGURATION.md#detectors).
+  * The `detector=lee_multilayer` configuration fits neural hidden features. The RF adaptation `detector=rf_ensemble` substitutes actual tree leaf class-probability vectors, retains the shared class-conditional Gaussian and logistic ensemble, and omits gradient preprocessing. It is not exact neural Lee. Both calibrate on matched, physically admitted VALIDATION pairs. See [detector parameters](CONFIGURATION.md#detectors).
   * **Paper:** *A Simple Unified Framework for Detecting Out-of-Distribution Samples and Adversarial Attacks* - Lee et al., NeurIPS 2018
   * **Repository:** [https://github.com/pokaxpoka/deep_Mahalanobis_detector](https://github.com/pokaxpoka/deep_Mahalanobis_detector)
