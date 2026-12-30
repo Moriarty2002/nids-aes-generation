@@ -150,7 +150,7 @@ def test_paired_report_refuses_different_surrogate_identity(tmp_path):
     from fixtures.ciciomt2024.comparison_registry import comparison_directories, commit_comparison_fixtures
     roots = comparison_directories(tmp_path, ('a', 'b'))
     p={key:'same' for key in _COMMON_PROTOCOL_KEYS}
-    p.update({'target_label':0,'strict_constraints':True,'comparable_budget_id':'verified_equal_budget'})
+    p.update({'target_label':0,'strict_constraints':True,'comparable_budget_id':'verified_equal_budget', 'final_hard_budget':None})
     for root in roots:
         folder=root/'per_seed';folder.mkdir(parents=True)
         (folder/'evaluate_seed_1.json').write_text(json.dumps({'protocol':p}),encoding='utf-8')

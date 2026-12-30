@@ -226,7 +226,7 @@ def test_paired_report_with_no_eligible_produces_strict_json(monkeypatch, tmp_pa
     roots = comparison_directories(tmp_path, ('left', 'right'))
     from scripts.paired_compare import _COMMON_PROTOCOL_KEYS
     protocol={key:'same' for key in _COMMON_PROTOCOL_KEYS}
-    protocol.update({'target_label':0,'strict_constraints':True,'comparable_budget_id':'same_verified_budget'})
+    protocol.update({'target_label':0,'strict_constraints':True,'comparable_budget_id':'same_verified_budget', 'final_hard_budget':None})
     for root in roots:
         directory=root/'per_seed'
         directory.mkdir(parents=True)

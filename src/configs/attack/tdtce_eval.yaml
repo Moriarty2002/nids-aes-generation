@@ -1,0 +1,7 @@
+# Paper-aligned evaluation of the existing fitted generator.
+# Retain its inherited variant, epsilon and training identity/checkpoint path.
+defaults:
+  - tdtce
+  - _self_
+budget_mode: unbounded
+physical_finalizer: lattice

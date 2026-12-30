@@ -225,7 +225,7 @@ def training_configuration(config: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def attack_receipt(attack: Any) -> dict[str, Any]:
+def attack_receipt(attack: Any, *, seed_provider: str | None = None) -> dict[str, Any]:
     result = validate_attack(attack)
     final = attack.final_budget_contract()
     result.update(final_hard_budget=None if final is None else
@@ -246,6 +246,16 @@ def attack_receipt(attack: Any) -> dict[str, Any]:
                   intrinsic_limits={key: getattr(attack, key) for key in
                       ('alpha', 'steps', 'max_queries', 'init_queries', 'binary_steps',
                        'gamma', 'max_iter', 'max_iterations', 'overshoot') if hasattr(attack, key)})
+    if result['method'] == 'nids_constrained_pointwise':
+        # Distinguish the actual initialization from the final normalized cap.
+        # The provider is supplied by the generation result or validated cache.
+        relative = attack.relative_init_fraction
+        if seed_provider is not None:
+            result['initialization'] = 'external_adversarial_seed'
+        elif relative is not None:
+            result['initialization'] = 'source_relative'
+        result.update(relative_fraction=relative, seed_provider=seed_provider,
+                      zero_source='frozen' if relative is not None else None)
     return result
 
 

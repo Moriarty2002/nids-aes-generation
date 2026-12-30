@@ -173,7 +173,8 @@ class FeatureSpaceAttack(BaseAttack):
             result.metadata['physical_finalizer'] = policy
             if policy['effective'] == 'hard_linf_budget_aware':
                 result = finalize(self, result, context)
-                result.metadata['budget_contract'] = attack_receipt(self)
+                result.metadata['budget_contract'] = attack_receipt(
+                    self, seed_provider=result.metadata.get('seed_provider'))
                 return result
 
             if physical_mode and (
@@ -309,7 +310,8 @@ class FeatureSpaceAttack(BaseAttack):
                 ),
                 "dual_authoritative_representation": True,
                 "source_domain": ("physical_float64" if physical_mode else "normalized_float32"),
-                "budget_contract": attack_receipt(self),
+                "budget_contract": attack_receipt(
+                    self, seed_provider=result.metadata.get('seed_provider')),
             })
 
             return result

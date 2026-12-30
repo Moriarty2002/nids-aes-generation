@@ -1,0 +1,8 @@
+# Primary CICIoMT2024 RF evaluation; not a defense-training recipe.
+defaults:
+  - fgsm
+  - _self_
+epsilon: 0.10
+targeted: true
+target_label: 0
+physical_finalizer: hard_linf_budget_aware

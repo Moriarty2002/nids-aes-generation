@@ -2013,7 +2013,8 @@ class EvaluationEngine:
                           for key in perturbation_batches[0]} if perturbation_batches else None)
         if perturbations is not None:
             first_metadata['normalized_perturbation_summary'] = perturbation_summary(perturbations, accepted)
-            first_metadata['budget_contract'] = attack_receipt(self.attack)
+            first_metadata['budget_contract'] = attack_receipt(
+                self.attack, seed_provider=first_metadata.get('seed_provider'))
         if projection_metadata is not None:
             projection_metadata['independent_gate_rejected_count'] = int(np.count_nonzero(~accepted))
             first_metadata['physical_projection'] = projection_metadata

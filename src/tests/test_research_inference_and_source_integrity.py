@@ -205,7 +205,7 @@ def _paired_runs_for_inference(tmp_path, *, strict=True, reuse_source=False):
             protocol = {key: 'common' for key in _COMMON_PROTOCOL_KEYS}
             protocol.update(
                 target_label=0, strict_constraints=strict,
-                comparable_budget_id='verified_same_protocol_budget',
+                comparable_budget_id='verified_same_protocol_budget', final_hard_budget=None,
                 dataset_source_sha256=(
                     design.source_sha256[1] if reuse_source else design.source_sha256[seed]
                 ),

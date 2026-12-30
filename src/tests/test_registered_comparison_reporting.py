@@ -620,7 +620,7 @@ def _paired_fixture(tmp_path: Path):
         (run / 'resolved_config.json').write_text('{}', encoding='utf-8')
         report = {'protocol': {key: 'same' for key in _COMMON_PROTOCOL_KEYS}}
         report['protocol'].update(target_label=0, strict_constraints=True,
-                                  comparable_budget_id='same_locked_budget')
+                                  comparable_budget_id='same_locked_budget', final_hard_budget=None)
         (run / 'per_seed/evaluate_seed_1.json').write_text(json.dumps(report), encoding='utf-8')
         np.savez_compressed(run / 'per_seed/matched_outcomes_seed1.npz',
                             sample_ids=np.array(['a', 'b', 'c']),

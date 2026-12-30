@@ -21,6 +21,7 @@ _SOURCE_ROOT = str(Path(__file__).resolve().parents[1])
 if _SOURCE_ROOT not in sys.path:
     sys.path.insert(0, _SOURCE_ROOT)
 
+from constraints.budget import FinalAttackBudget
 from evaluator.statistical import (
     IndependentAcquisitionDesign, aggregate_by_seed, paired_record_delta,
     paired_wilcoxon, corrected_repeated_holdout_t,
@@ -190,6 +191,36 @@ def _validated_repeated_holdouts(
     return next(iter(sizes))
 
 
+def _matching_attack_budget(a: dict, b: dict, seed: int) -> None:
+    """The owner's common label cannot override the recorded final radius."""
+    if 'final_hard_budget' not in a or 'final_hard_budget' not in b:
+        raise ValueError(f'Cannot pair seed {seed}: explicit final_hard_budget required')
+    left, right = a['final_hard_budget'], b['final_hard_budget']
+    if left != right:
+        raise ValueError(f'Cannot pair seed {seed}: final_hard_budget differs')
+    if left is None:
+        # Explicit no-hard-norm treatments rely on the owner's certified group;
+        # null is not a certificate of equal achieved perturbation magnitude.
+        return
+    if (not isinstance(left, dict) or type(left.get('epsilon')) not in (int, float)
+            or not all(isinstance(left.get(key), str) and left[key].strip()
+                       for key in ('norm', 'domain', 'normalization_role', 'normalization_sha256'))):
+        raise ValueError(f'Cannot pair seed {seed}: incomplete final_hard_budget contract')
+    FinalAttackBudget(left['norm'], left['epsilon'], left['domain'])
+
+
+def _matching_pointwise_treatment(a: dict, b: dict, seed: int) -> None:
+    # The same registered name covers different initialization threat models.
+    if a.get('attack_name') == b.get('attack_name') == 'nids_constrained_pointwise':
+        keys = ('initialization', 'relative_fraction', 'seed_provider', 'zero_source')
+        left, right = a.get('budget_contract'), b.get('budget_contract')
+        if any(not isinstance(value, dict) or any(key not in value for key in keys)
+               for value in (left, right)):
+            raise ValueError(f'Cannot pair seed {seed}: explicit Pointwise treatment required')
+        if left != right:
+            raise ValueError(f'Cannot pair seed {seed}: Pointwise treatments differ')
+
+
 def compare_run_dirs(
     left: Path, right: Path, *, replicates: int = 2000,
     bootstrap_seed: int = 0,
@@ -208,6 +239,7 @@ def compare_run_dirs(
     _registered_comparison_files(left, left_reports)
     _registered_comparison_files(right, right_reports)
     per_seed = []
+    final_budgets = {}
     evaluation_is_strict: bool | None = None
     observed_sources: dict[int, str] = {}
     seen_independent_ids: set[str] = set()
@@ -241,6 +273,10 @@ def compare_run_dirs(
                 raise ValueError('Defense comparison requires matching target architecture hyperparameters')
             if a['attack_name'] != b['attack_name'] or a['final_hard_budget'] != b['final_hard_budget']:
                 raise ValueError('Defense comparison requires the same attack and mathematical budget')
+        if mode == 'attack':
+            _matching_attack_budget(a, b, seed)
+        _matching_pointwise_treatment(a, b, seed)
+        final_budgets[seed] = a['final_hard_budget']
         observed_sources[seed] = str(a['dataset_source_sha256'])
         if evaluation_is_strict is None:
             evaluation_is_strict = a['strict_constraints'] is True
@@ -402,6 +438,7 @@ def compare_run_dirs(
              else 'paired_non_strict_defense_diagnostic_not_sota_certified')
         ),
         'direction': 'right_minus_left',
+        'final_hard_budgets_by_seed': final_budgets,
         'uncertainty': (
             'Within-seed paired capture-group intervals are conditional on declared groups; '
             'across-seed inference is disabled by default for overlapping resamples. '

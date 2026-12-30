@@ -380,7 +380,7 @@ def test_paired_report_script_requires_identical_protocol_records_and_budget(tmp
         'final_budget_policy_version', 'padding_occupancy_policy_version',
         'query_accounting_policy_version', 'surrogate_checkpoint_sha256',
         'classification_metric_policy_version', 'split_policy_version')}
-    protocol.update({'target_label':0, 'strict_constraints':True, 'comparable_budget_id':'equal_q_budget_v1'})
+    protocol.update({'target_label':0, 'strict_constraints':True, 'comparable_budget_id':'equal_q_budget_v1', 'final_hard_budget':None})
     for side, root in enumerate(roots):
         directory = root / 'per_seed'
         directory.mkdir(parents=True)

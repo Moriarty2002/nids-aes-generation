@@ -1,0 +1,10 @@
+# Evaluation-only radius; the reused PGD training config is unchanged.
+defaults:
+  - pgd
+  - _self_
+epsilon: 0.10
+alpha: 0.01
+steps: 40
+targeted: true
+target_label: 0
+physical_finalizer: hard_linf_budget_aware

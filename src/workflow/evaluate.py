@@ -665,8 +665,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                 "source_revision_sha256": source_revision_sha256(),
                 "experiment_id": store.read()['experiment_id'],
                 "attack_name": str(cfg['attack']['name']),
-                "budget_contract": (attack_receipt(attack) if isinstance(attack, FeatureSpaceAttack)
-                                    else validate_configuration(cfg['attack'])),
+                "budget_contract": (attack_receipt(
+                    attack, seed_provider=seed_cache[3] if seed_cache is not None else None)
+                    if isinstance(attack, FeatureSpaceAttack)
+                    else validate_configuration(cfg['attack'])),
                 "budget_mode_requested": cfg['attack'].get('budget_mode', 'native'),
                 "budget_mode_effective": validate_configuration(cfg['attack'])['budget_mode_effective'],
                 "target_defense_mode": str(target_cfg.get('training', {}).get('defense_mode', 'none')),

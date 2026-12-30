@@ -318,6 +318,7 @@ def test_paired_report_versions_and_dependency_aware_intervals(tmp_path):
     protocol['target_label'] = 0
     protocol['strict_constraints'] = True
     protocol['comparable_budget_id'] = 'scientifically_verified_comparable_budget'
+    protocol['final_hard_budget'] = None
     from fixtures.ciciomt2024.comparison_registry import comparison_directories, commit_comparison_fixtures
     runs = comparison_directories(tmp_path, ('a', 'b'))
     for side, run in enumerate(runs):

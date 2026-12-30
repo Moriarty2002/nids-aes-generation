@@ -1,0 +1,9 @@
+# Standalone source-relative initialization, not the saved-seed hybrid.
+defaults:
+  - nids_constrained_pointwise
+  - _self_
+budget_mode: unbounded
+physical_finalizer: lattice
+relative_init_fraction: 0.50
+# The inherited epsilon is inactive: the source-relative fraction is the bound.
+variant: "source_relative_rho${.relative_init_fraction}_init${.init_queries}_q${.max_queries}_bs${.binary_steps}"
