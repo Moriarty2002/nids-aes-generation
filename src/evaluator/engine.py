@@ -1557,6 +1557,12 @@ class EvaluationEngine:
         for start in range(0, n_samples, self.batch_size):
             stop = min(start + self.batch_size, n_samples)
             batch_kwargs = dict(effective_attack_kwargs)
+            # Source-aligned saved Pointwise seeds are disk-backed arrays. Pass
+            # only this batch and never expose provider RF scoring to generation.
+            for field in ('_pointwise_starting_candidates', '_pointwise_seed_admitted',
+                          '_pointwise_seed_queries'):
+                if field in batch_kwargs:
+                    batch_kwargs[field] = _slice_batch(batch_kwargs[field], start, stop)
             if verified_applicable is not None:
                 batch_kwargs['_source_applicable'] = _isolated_attack_mask(verified_applicable[start:stop])
             if batch_kwargs.get("seed") is not None:
@@ -1624,6 +1630,9 @@ class EvaluationEngine:
                 attack_batch_input = attack_batch_input.reshape(
                     (stop - start, *self.surrogate_input_shape)
                 )
+            if '_pointwise_starting_candidates' in batch_kwargs:
+                batch_kwargs['_pointwise_starting_candidates'] = np.asarray(
+                    batch_kwargs['_pointwise_starting_candidates']).reshape(attack_batch_input.shape)
 
             expected_batch_size = stop - start
             # The authoritative mask is per-batch, not the entire corpus.

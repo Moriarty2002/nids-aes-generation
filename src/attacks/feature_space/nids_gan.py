@@ -889,4 +889,6 @@ class NIDSGANAttack(FeatureSpaceAttack):
                 adversarial[active] = self._constrained_candidate(normalized[active], delta[active], mask[active], labels[active])
             adversarial = adversarial.detach()
         del delta, mask, normalized
-        return AttackResult(adversarial=adversarial, feature_names=names)
+        # Generation uses the fitted generator, not surrogate decisions.
+        return AttackResult(adversarial=adversarial, feature_names=names,
+                            queries=np.zeros(len(adversarial), dtype=np.int64))

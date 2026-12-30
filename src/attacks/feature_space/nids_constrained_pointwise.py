@@ -27,6 +27,7 @@ from attacks.result import AttackResult
 from core.dual_representation import encode_normalized32, layout, stats_views
 from core.registry import register_attack
 from constraints.rules import DirectionalImmutabilityRule, RuleSet
+from constraints.budget import FinalAttackBudget, check_final_budget
 from core.packet_schema import validate_clean_window
 from models.wrapper import PyTorchModelWrapper
 
@@ -112,6 +113,12 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             raise ValueError('Pointwise requires positive epsilon, init_queries and query limit')
         if self.binary_steps < 0:
             raise ValueError('Pointwise binary_steps must be nonnegative')
+        # Optional saved-seed variant is an explicitly separate hybrid, not a
+        # replacement for the accepted random10 initialization baseline.
+        seeds = kwargs.get('_pointwise_starting_candidates')
+        seeded = seeds is not None
+        if seeded and self.relative_init_fraction is not None:
+            raise ValueError('Saved-seed Pointwise does not implement the source-relative policy')
         relative_fraction = self.relative_init_fraction
         if relative_fraction is not None:
             if (self.budget_mode != 'unbounded' or isinstance(relative_fraction, bool)
@@ -137,6 +144,35 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
         original = source.copy()
         adv = source.copy()
         n = len(source)
+        if seeded:
+            if not isinstance(seeds, np.ndarray) or seeds.dtype != np.float64 or seeds.shape != source.shape:
+                raise ValueError('Pointwise starting candidates require aligned physical float64')
+            if not np.isfinite(seeds).all():
+                raise ValueError('Pointwise starting candidates contain nonfinite values')
+            seed_admitted = np.asarray(kwargs.get('_pointwise_seed_admitted'))
+            previous_queries = np.asarray(kwargs.get('_pointwise_seed_queries'))
+            if (seed_admitted.dtype != np.bool_ or seed_admitted.shape != (n,)
+                    or previous_queries.dtype != np.int64 or previous_queries.shape != (n,)
+                    or np.any(previous_queries < 0)):
+                raise ValueError('Saved-seed admission/query attribution is required per source')
+            provider = kwargs.get('_pointwise_seed_provider')
+            if provider not in {'a2pm', 'nids_gan'}:
+                raise ValueError('Unregistered Pointwise starting provider')
+        else:
+            previous_queries = np.zeros(n, dtype=np.int64)
+            seed_admitted = np.zeros(n, dtype=bool)
+            provider = None
+        seeded_budget_compatible = np.zeros(n, dtype=bool)
+        seeded_outside_budget = np.zeros(n, dtype=bool)
+        seeded_final_feasible = np.zeros(n, dtype=bool)
+        # Under native mode an emitted seed refinement must enter epsilon;
+        # unbounded mode retains a surrogate-confirmed physical minimizer.
+        # Neither mode overrides independent gatekeeper admission.
+        best_feasible: list[np.ndarray | None] = [None] * n
+        seeded_surrogate_benign = np.zeros(n, dtype=bool)
+        seed_verification_queries = np.zeros(n, dtype=np.int64)
+        seeded_changed = np.zeros(n, dtype=bool)
+        seeded_over_query_cap = np.zeros(n, dtype=bool)
         calls = np.zeros(n, dtype=np.int64)
         success = np.zeros(n, dtype=bool)
         attempted = np.zeros(n, dtype=bool)
@@ -176,7 +212,7 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                 return None
             if not np.isfinite(candidate_value):
                 return None
-            if self.budget_mode == 'native' and abs(candidate_value - original_flat[i,j]) > bound_flat[i,j] + 1e-12 * max(1.,bound_flat[i,j]):
+            if not seeded and self.budget_mode == 'native' and abs(candidate_value - original_flat[i,j]) > bound_flat[i,j] + 1e-12 * max(1.,bound_flat[i,j]):
                 return None
             # Enforce the relative cap *after* discrete rounding, on the actual
             # packet value that will be passed to the surrogate and finalizer.
@@ -211,10 +247,29 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             if prediction.size != 1:
                 raise ValueError('Pointwise surrogate returned an invalid decision batch')
             calls[i] += 1
-            return int(prediction[0]) == int(self.target_label)
+            benign = int(prediction[0]) == int(self.target_label)
+            if benign and seeded and (self.budget_mode == 'unbounded' or bool(check_final_budget(
+                    shaped, original[i:i+1], self.feature_names,
+                    FinalAttackBudget('linf', self.epsilon), mean, std)[0])):
+                current = best_feasible[i]
+                # Prefer fewer changed physical coordinates, then lower
+                # normalized L2 distance; both compared to the same source.
+                def cost(values: np.ndarray) -> tuple[int, float]:
+                    changed = int(np.count_nonzero(values.view('u8') != original_flat[i].view('u8')))
+                    distance = float(np.sum(np.square((values - original_flat[i]) /
+                                                       sigma.reshape(n, -1)[i])))
+                    return changed, distance
+                if current is None or cost(proposal) < cost(current):
+                    best_feasible[i] = proposal.copy()
+            return benign
 
-        # Fixed per-record query budget, including the first clean-surrogate decision.
+        # The saved seed's queries happened in the earlier provider stage.
+        # They reduce the remaining composite query budget, but are never
+        # misreported as inference calls in this evaluator invocation.
         for i in range(n):
+            if previous_queries[i] >= self.max_queries:
+                seeded_over_query_cap[i] = seeded
+                continue
             baseline_decision = ask(i, original_flat[i])
             if baseline_decision:
                 # No changed candidate was generated: a clean sample already
@@ -226,52 +281,86 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             cols = np.flatnonzero(mutable_flat[i])
             if cols.size == 0:
                 continue
-            # Stage 1: constrained randomized initialization (not Pointwise).
-            init_limit = min(self.init_queries, self.max_queries - int(calls[i]))
-            for _ in range(init_limit):
-                proposal = original_flat[i].copy()
-                rng.shuffle(cols)
-                # Subset size is a local packet-feature sampling decision; the
-                # LCN's half-range on its flow schema is not a packet-wire bound.
-                count = int(rng.integers(1, cols.size + 1))
-                for j in cols[:count]:
-                    # Brockmann et al. initialize uniformly *within* each admissible
-                    # feature interval, not only on its epsilon-ball endpoints.
-                    # Integer packet attributes still pass through the wire lattice.
-                    key = str(coords_type[j])
-                    low = float(original_flat[i,j] - bound_flat[i,j])
-                    high = float(original_flat[i,j] + bound_flat[i,j])
-                    if self.budget_mode == 'unbounded':
-                        # Existing legal packet support; optionally intersect
-                        # it with the per-source, per-coordinate relative cap.
-                        low, high = map(float, ranges[key])
-                        high = min(high, {'PL':1500., 'WIN':65535., 'TTL':255., 'IAT':np.inf}[key])
-                        if relative_flat is not None:
-                            center = float(original_flat[i,j])
-                            radius = float(relative_flat[i,j])
-                            low, high = max(low, center - radius), min(high, center + radius)
-                    if key in ranges:
-                        low = max(low, float(ranges[key][0]))
-                        high = min(high, float(ranges[key][1]))
-                    if key == 'IAT':
-                        low = max(low, 0.)
-                    if low >= high:
-                        continue
-                    candidate = propose(i, proposal, int(j), float(rng.uniform(low, high)))
-                    if candidate is not None:
-                        proposal = candidate
-                if np.array_equal(proposal.view(np.uint64), original_flat[i].view(np.uint64)):
+            if seeded:
+                # The provider seed is source-bound and gate-admitted. Native
+                # final epsilon is enforced when selecting refined outputs;
+                # unbounded mode has no numerical norm cap.
+                # Surrogate verification is independent of RF outcomes.
+                if not seed_admitted[i]:
                     continue
-                initializer_nonzero_draws[i] += 1
+                candidate = np.asarray(seeds[i]).reshape(-1).copy()
+                changed = candidate.view('u8') != original_flat[i].view('u8')
+                seeded_changed[i] = bool(np.any(changed))
+                if not seeded_changed[i] or np.any(changed & ~mutable_flat[i]):
+                    continue
+                if not _pointwise_source_candidate_valid(
+                        candidate.reshape(1,t,f), original_flat[i].reshape(1,t,f),
+                        mask_np[i:i+1], source_applicable[i:i+1], self.feature_names, source_rules):
+                    continue
+                if self.budget_mode == 'native':
+                    seed_within = bool(check_final_budget(
+                        candidate.reshape((1,) + tuple(original.shape[1:])), original[i:i+1],
+                        self.feature_names, FinalAttackBudget('linf', self.epsilon), mean, std)[0])
+                    seeded_budget_compatible[i] = seed_within
+                    seeded_outside_budget[i] = not seed_within
+                if int(previous_queries[i] + calls[i]) >= self.max_queries:
+                    seeded_over_query_cap[i] = True
+                    continue
                 before_queries = calls[i]
-                initialized = ask(i, proposal)
-                initializer_surrogate_queries[i] += calls[i] - before_queries
-                if initialized:
-                    adv_flat[i] = proposal
-                    success[i] = True
-                    break
-                if calls[i] >= self.max_queries:
-                    break
+                initialized = ask(i, candidate)
+                seed_verification_queries[i] = calls[i] - before_queries
+                if not initialized:
+                    continue
+                seeded_surrogate_benign[i] = True
+                adv_flat[i] = candidate
+                success[i] = True
+            else:
+                # Stage 1: accepted constrained randomized initialization.
+                init_limit = min(self.init_queries, self.max_queries - int(calls[i]))
+                for _ in range(init_limit):
+                    proposal = original_flat[i].copy()
+                    rng.shuffle(cols)
+                    # Subset size is a local packet-feature sampling decision; the
+                    # LCN's half-range on its flow schema is not a packet-wire bound.
+                    count = int(rng.integers(1, cols.size + 1))
+                    for j in cols[:count]:
+                        # Brockmann et al. initialize uniformly *within* each admissible
+                        # feature interval, not only on its epsilon-ball endpoints.
+                        # Integer packet attributes still pass through the wire lattice.
+                        key = str(coords_type[j])
+                        low = float(original_flat[i,j] - bound_flat[i,j])
+                        high = float(original_flat[i,j] + bound_flat[i,j])
+                        if self.budget_mode == 'unbounded':
+                            # Existing legal packet support; optionally intersect
+                            # it with the per-source, per-coordinate relative cap.
+                            low, high = map(float, ranges[key])
+                            high = min(high, {'PL':1500., 'WIN':65535., 'TTL':255., 'IAT':np.inf}[key])
+                            if relative_flat is not None:
+                                center = float(original_flat[i,j])
+                                radius = float(relative_flat[i,j])
+                                low, high = max(low, center - radius), min(high, center + radius)
+                        if key in ranges:
+                            low = max(low, float(ranges[key][0]))
+                            high = min(high, float(ranges[key][1]))
+                        if key == 'IAT':
+                            low = max(low, 0.)
+                        if low >= high:
+                            continue
+                        candidate = propose(i, proposal, int(j), float(rng.uniform(low, high)))
+                        if candidate is not None:
+                            proposal = candidate
+                    if np.array_equal(proposal.view(np.uint64), original_flat[i].view(np.uint64)):
+                        continue
+                    initializer_nonzero_draws[i] += 1
+                    before_queries = calls[i]
+                    initialized = ask(i, proposal)
+                    initializer_surrogate_queries[i] += calls[i] - before_queries
+                    if initialized:
+                        adv_flat[i] = proposal
+                        success[i] = True
+                        break
+                    if calls[i] + previous_queries[i] >= self.max_queries:
+                        break
             if not success[i]:
                 continue
             attempted[i] = True
@@ -279,12 +368,12 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
             # neither operation improves the successful candidate, or queries run out.
             # binary_steps bounds a single coordinate's numerical search; it is
             # not treated as a claim about the original paper's iteration count.
-            while calls[i] < self.max_queries:
+            while calls[i] + previous_queries[i] < self.max_queries:
                 improved = False
                 different = np.flatnonzero(adv_flat[i].view('u8') != original_flat[i].view('u8'))
                 rng.shuffle(different)
                 for j in different:
-                    if calls[i] >= self.max_queries:
+                    if calls[i] + previous_queries[i] >= self.max_queries:
                         break
                     proposal = adv_flat[i].copy()
                     proposal[j] = original_flat[i,j]
@@ -294,12 +383,12 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                 different = np.flatnonzero(adv_flat[i].view('u8') != original_flat[i].view('u8'))
                 rng.shuffle(different)
                 for j in different:
-                    if calls[i] >= self.max_queries:
+                    if calls[i] + previous_queries[i] >= self.max_queries:
                         break
                     best = float(adv_flat[i,j])
                     closest = float(original_flat[i,j])
                     for _ in range(self.binary_steps):
-                        if calls[i] >= self.max_queries:
+                        if calls[i] + previous_queries[i] >= self.max_queries:
                             break
                         candidate = propose(i, adv_flat[i], int(j), (best + closest) / 2.)
                         if candidate is None:
@@ -312,14 +401,35 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                             closest = float(candidate[j])
                 if not improved:
                     break
+            if seeded:
+                # Select only a surrogate-confirmed physical candidate.
+                # Native mode additionally requires its original L-infinity cap.
+                # No valid candidate means a recorded clean fallback.
+                feasible = best_feasible[i]
+                if feasible is None:
+                    adv_flat[i] = original_flat[i]
+                    success[i] = False
+                else:
+                    adv_flat[i] = feasible
+                    seeded_final_feasible[i] = True
         return AttackResult(
             adversarial=adv,
             success_mask=success,
             queries=calls,
             intrinsic_feasible_mask=np.ones(n, dtype=bool),
             metadata={
-                'method': 'constrained_random_init_plus_pointwise',
-                'initialization_cap': int(self.init_queries),
+                'method': ('saved_' + str(provider) + '_plus_pointwise' if seeded else 'constrained_random_init_plus_pointwise'),
+                'initialization_cap': (1 if seeded else int(self.init_queries)),
+                'seed_budget_policy': (
+                    'saved_seed_unbounded_minimization_no_hard_norm'
+                    if seeded and self.budget_mode == 'unbounded' else
+                    'starting_seed_unbounded_final_native_linf'
+                    if seeded else 'unchanged_native_random_initialization'),
+                'starting_point_mode': ('saved_physical_seed' if seeded else 'constrained_random'),
+                'seed_provider': provider,
+                'seed_generation_inference_records': int(previous_queries.sum()),
+                'seed_verification_inference_records': int(seed_verification_queries.sum()),
+                'composite_surrogate_inference_records': int(previous_queries.sum() + calls.sum()),
                 'initialization_distribution': ('uniform_physical_and_native_epsilon_intersection'
                     if self.budget_mode == 'native' else 'uniform_packet_source_relative_then_round'
                     if relative_flat is not None else 'uniform_declared_legal_physical_support_then_round'),
@@ -336,11 +446,26 @@ class NIDSConstrainedPointwiseAttack(FeatureSpaceAttack):
                 'initialization_surrogate_query_count': int(initializer_surrogate_queries.sum()),
                 'initialization_failed_count': int(np.count_nonzero(
                     (labels != self.target_label) & ~attempted & ~clean_surrogate_benign)),
+                # Policy labels are metadata, not additive integer diagnostics.
+                'saved_seed_final_policy': ('no_hard_norm_independent_physical_gate'
+                    if seeded and self.budget_mode == 'unbounded'
+                    else 'native_linf' if seeded else 'not_seeded'),
                 # Additive per-batch counters for the evaluator's generic
                 # method-diagnostic aggregation. These distinguish a valid
                 # unchanged result from failure of the initializer/refinement.
                 'method_diagnostics': {
                     'source_count': int(n),
+                    'saved_seed_admitted_count': int(seed_admitted.sum()),
+                    'saved_seed_physically_changed_count': int(seeded_changed.sum()),
+                    'saved_seed_pointwise_budget_compatible_count': int(seeded_budget_compatible.sum()),
+                    'saved_seed_outside_budget_count': int(seeded_outside_budget.sum()),
+                    'saved_seed_final_feasible_count': int(seeded_final_feasible.sum()),
+                    'saved_seed_surrogate_benign_but_no_feasible_final_count': int(np.count_nonzero(
+                        seeded_surrogate_benign & ~seeded_final_feasible)),
+                    'saved_seed_surrogate_benign_count': int(seeded_surrogate_benign.sum()),
+                    'saved_seed_query_cap_exhausted_count': int(seeded_over_query_cap.sum()),
+                    'saved_seed_generation_query_count': int(previous_queries.sum()),
+                    'saved_seed_verification_query_count': int(seed_verification_queries.sum()),
                     'clean_surrogate_benign_count': int(clean_surrogate_benign.sum()),
                     'initialization_nonzero_draw_count': int(initializer_nonzero_draws.sum()),
                     'initialization_surrogate_query_count': int(initializer_surrogate_queries.sum()),

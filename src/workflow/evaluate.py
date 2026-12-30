@@ -4,6 +4,8 @@ import gc
 import hashlib
 import json
 import logging
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -32,8 +34,10 @@ from core.seed_roles import role_seed
 from defenses.lee_contract import CALIBRATED_DETECTORS, validate_config
 from defenses.rf_variants import RF_EMPIRICAL_GENERATORS
 from evaluator.engine import EvaluationEngine, completed_feature_outcome_columns
+from evaluator.pointwise_seed_cache import load_seed_cache, save_seed_index
 from evaluator.logger import ExperimentReporter
-from evaluator.metrics import classification_metrics, classification_support, CLASSIFICATION_METRIC_POLICY_VERSION
+from evaluator.metrics import (classification_metrics, classification_support,
+                               normalized_perturbations, CLASSIFICATION_METRIC_POLICY_VERSION)
 from models.base import ModelWrapper
 from models.wrapper import PyTorchModelWrapper
 from orchestrator.device import configure_process_device
@@ -472,6 +476,47 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
     declared_budget = (
         attack.final_budget_contract() if isinstance(attack, FeatureSpaceAttack) else None
     )
+    # Optional same-session seed handoff: the provider keeps its own TRAIN
+    # checkpoint and evaluation. Pointwise later consumes only its final physical
+    # candidates and independent gate flags, never the provider's RF outcomes.
+    export_seeds = bool(evaluation_cfg.get('export_pointwise_seeds', False))
+    import_path = evaluation_cfg.get('pointwise_seed_cache')
+    if export_seeds and import_path:
+        raise ConfigurationError('A run cannot export and consume Pointwise seeds simultaneously')
+    if (export_seeds and cfg['attack']['name'] not in {'a2pm', 'nids_gan'}
+            or import_path and cfg['attack']['name'] != 'nids_constrained_pointwise'):
+        raise ConfigurationError('Seed export needs A2PM/NIDS-GAN; seed import needs Pointwise')
+    if (export_seeds or import_path) and (not strict_constraints or selected_source_view is None):
+        raise ConfigurationError('Saved Pointwise seeds require strict registered CICIoMT admission')
+    seed_identity = dict(
+        experiment_id=store.read()['experiment_id'],
+        split_sha256=manifest_hash(manifest),
+        target_state_sha256=target_digest,
+        surrogate_state_sha256=surrogate_digest,
+        normalization_sha256=hashlib.sha256(
+            np.ascontiguousarray(attack_norm.mean, dtype=np.float32).tobytes()
+            + np.ascontiguousarray(attack_norm.std, dtype=np.float32).tobytes()
+        ).hexdigest(),
+    )
+    selected_ids = [str(dataset.sample_ids[i]) for i in sample_indices]
+    attack_kwargs = {'seed': int(attack_seed)}
+    seed_cache = None
+    if import_path:
+        seed_cache = load_seed_cache(Path(import_path), clean=clean_physical,
+            source_ids=selected_ids, labels=y_np, identity=seed_identity)
+        candidates, seed_admitted, seed_queries, provider = seed_cache
+        attack_kwargs.update(_pointwise_starting_candidates=candidates,
+            _pointwise_seed_admitted=seed_admitted, _pointwise_seed_queries=seed_queries,
+            _pointwise_seed_provider=provider)
+    output_run = Path(cfg.get('output_dir', '../runs')) / 'per_seed'
+    physical_staging = None
+    physical_sink = None
+    if export_seeds or import_path:
+        output_run.mkdir(parents=True, exist_ok=True)
+        physical_staging = Path(tempfile.mkdtemp(prefix='.pointwise_seed_stage_', dir=output_run))
+        physical_sink = np.lib.format.open_memmap(
+            physical_staging / 'candidates.npy', mode='w+', dtype=np.float64,
+            shape=clean_physical.shape)
     if progress is not None:
         progress('evaluate_clean_and_attacked')
     output = engine.run(
@@ -481,9 +526,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
         attack_input=attack_input,
         attack_input_is_target_normalized=attack_input_is_target_normalized,
         clean_physical=clean_physical,
+        authoritative_physical_output=physical_sink,
         valid_mask=valid_mask,
         source_view=selected_source_view,
-        attack_kwargs={"seed": int(attack_seed)},
+        attack_kwargs=attack_kwargs,
         progress=progress,
     )
 
@@ -531,6 +577,10 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
             if output.attack_result.queries is not None else
             np.full(len(y_np), -1, dtype=np.int64)
         ),
+        **({'seed_generation_queries_per_sample': seed_cache[2],
+            'composite_inference_queries_per_sample': seed_cache[2] + np.asarray(
+                output.attack_result.queries, dtype=np.int64)}
+           if seed_cache is not None else {}),
         **{key: value for key, value in observed_outcomes.items()
            if key not in ('surrogate_inference_queries_per_sample',)},
         **({f'normalized_perturbation_{key}': value
@@ -674,4 +724,91 @@ def evaluate_attack_seed(*, config: Mapping[str, Any], seed: int, gpu: str,
                if 'physical_projection' in output.attack_result.metadata else {}),
         },
     )
+    if physical_sink is not None:
+        physical_sink.flush()
+        del physical_sink
+    if export_seeds:
+        if output.attack_result.queries is None:
+            raise ConfigurationError('Seed provider must attribute all generation inference records')
+        destination = output_run / f'pointwise_seeds_{cfg["attack"]["name"]}_seed{seed}'
+        if destination.exists():
+            raise FileExistsError(f'Refusing to overwrite an existing Pointwise seed cache: {destination}')
+        final_physical = np.load(physical_staging / 'candidates.npy', mmap_mode='r')
+        save_seed_index(physical_staging, candidates=final_physical, clean=clean_physical,
+            source_ids=selected_ids, labels=y_np, admitted=output.accepted_mask,
+            queries=np.asarray(output.attack_result.queries, dtype=np.int64),
+            method=str(cfg['attack']['name']), identity=seed_identity)
+        physical_staging.rename(destination)
+        metrics['pointwise_seed_cache_exported_records'] = float(len(y_np))
+        if logger:
+            logger.info('pointwise.saved_seeds path=%s', destination)
+    elif seed_cache is not None:
+        candidates, seed_admitted, seed_queries, provider = seed_cache
+        refined = np.load(physical_staging / 'candidates.npy', mmap_mode='r')
+        seed_distances = normalized_perturbations(
+            candidates, clean_physical, feature_names, attack_norm.mean, attack_norm.std)
+        refined_distances = normalized_perturbations(
+            refined, clean_physical, feature_names, attack_norm.mean, attack_norm.std)
+        original = clean_physical.reshape(len(y_np), -1)
+        seed_l0 = np.count_nonzero(candidates.reshape(len(y_np), -1).view('u8') !=
+                                   original.view('u8'), axis=1)
+        refined_l0 = np.count_nonzero(refined.reshape(len(y_np), -1).view('u8') !=
+                                      original.view('u8'), axis=1)
+        # Exclude clean fallbacks and unchanged seeds from refinement credit.
+        # These are descriptive paired outcomes, never attack-side selection.
+        refined_changed = refined_l0 > 0
+        seed_qualified = seed_admitted & (seed_l0 > 0)
+        changed_from_seed = np.any(
+            refined.reshape(len(y_np), -1).view('u8') !=
+            candidates.reshape(len(y_np), -1).view('u8'), axis=1)
+        actual_refinement = (seed_qualified & refined_changed & changed_from_seed &
+                             output.accepted_mask & output.scored_mask)
+        paired = output_run / f'pointwise_paired_seed{seed}.npz'
+        if paired.exists():
+            raise FileExistsError(f'Refusing to overwrite paired Pointwise receipt: {paired}')
+        np.savez_compressed(paired, source_ids=np.asarray(selected_ids),
+            provider=np.asarray(provider), seed_admitted=seed_admitted,
+            refined_admitted=output.accepted_mask,
+            seed_generation_queries=seed_queries,
+            pointwise_queries=np.asarray(output.attack_result.queries, dtype=np.int64),
+            composite_queries=seed_queries + np.asarray(output.attack_result.queries, dtype=np.int64),
+            seed_physical_l0=seed_l0, refined_physical_l0=refined_l0,
+            seed_qualified_physical=seed_qualified,
+            refined_nontrivial=refined_changed,
+            refinement_pair_qualified=actual_refinement,
+            seed_normalized_l1=seed_distances['l1'], refined_normalized_l1=refined_distances['l1'],
+            seed_normalized_l2=seed_distances['l2'], refined_normalized_l2=refined_distances['l2'],
+            seed_normalized_linf=seed_distances['linf'], refined_normalized_linf=refined_distances['linf'],
+            clean_predictions=output.baseline_predictions,
+            refined_rf_predictions_scored_only=output.adversarial_predictions,
+            refined_scored=output.scored_mask)
+        metrics['pointwise_saved_seed_total_inference_records'] = float(seed_queries.sum())
+        metrics['pointwise_composite_total_inference_records'] = float(
+            seed_queries.sum() + np.asarray(output.attack_result.queries).sum())
+        metrics['pointwise_paired_seed_l0_reduced_count'] = float(np.count_nonzero(
+            (refined_l0 < seed_l0) & actual_refinement))
+        metrics['pointwise_paired_nontrivial_refined_count'] = float(actual_refinement.sum())
+        metrics['pointwise_paired_clean_fallback_count'] = float(np.count_nonzero(
+            seed_qualified & ~refined_changed))
+        if logger:
+            logger.info('pointwise.paired_receipt path=%s', paired)
+        shutil.rmtree(physical_staging)
+    if export_seeds or seed_cache is not None:
+        _save_json(output_run / f'pointwise_seed_stage_metrics_seed{seed}.json', {
+            'stage': 'seed_provider' if export_seeds else 'pointwise_refinement',
+            'method': str(cfg['attack']['name']),
+            'source_ids_sha256': _digest_strings(selected_ids),
+            'experiment_id': seed_identity['experiment_id'],
+            'split_sha256': seed_identity['split_sha256'],
+            'seed_generation_inference_records': (
+                int(np.asarray(output.attack_result.queries).sum()) if export_seeds
+                else int(seed_cache[2].sum())),
+            'pointwise_generation_inference_records': (
+                0 if export_seeds else int(np.asarray(output.attack_result.queries).sum())),
+            'seed_admitted': int(output.accepted_mask.sum()) if export_seeds
+                else int(seed_cache[1].sum()),
+            'method_diagnostics': output.attack_result.metadata.get('method_diagnostics', {}),
+            'metrics': {key: value for key, value in metrics.items()
+                        if key.startswith('pointwise_')},
+        })
     return metrics
