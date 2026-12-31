@@ -1,13 +1,15 @@
 budget_mode: native  # native | unbounded: evaluation treatment, not resource budget
 name: pgd
-epsilon: 0.04
+# Earlier native PGD default: epsilon: 0.04
+epsilon: 0.10
 alpha: 0.01
 steps: 40
 targeted: true
 target_label: 0
 clip_min: null
 clip_max: null
-physical_finalizer: lattice
+# Earlier native PGD default: physical_finalizer: lattice
+physical_finalizer: hard_linf_budget_aware
 clip_ranges: ${dataset.clip_ranges} # set to null to disable clipping
 immutable_features: ${dataset.immutable_features} # set to null to disable immutable feature projection
 variant: "eps${.epsilon}_steps${.steps}"

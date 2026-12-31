@@ -6,6 +6,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from attacks.budget_mode import training_configuration, validate_configuration
+from defenses.lee_contract import PRODUCER as LEE_PRODUCER
 from core.registry import discover_all
 from runtime.factory import _instantiate_attack
 from workflow.budget import apply_budget
@@ -33,7 +34,7 @@ def instance(cfg):
 @pytest.mark.parametrize('name,alpha,steps', [('fgsm', None, None),
     ('bim', .02, 10), ('pgd', .01, 40)])
 def test_primary_linf_contract(monkeypatch, name, alpha, steps):
-    cfg = configured(monkeypatch, f'{name}_eval')
+    cfg = configured(monkeypatch, name)
     a = cfg['attack']
     assert a['name'] == name and a['targeted'] and a['target_label'] == 0
     assert a['immutable_features'] == ['DIR', 'FLG']
@@ -49,31 +50,42 @@ def test_primary_linf_contract(monkeypatch, name, alpha, steps):
 
 @pytest.mark.parametrize('name', ['bim', 'pgd'])
 def test_smoke_remains_resource_profile(monkeypatch, name):
-    cfg = configured(monkeypatch, f'{name}_eval', 'budget=smoke')
+    cfg = configured(monkeypatch, name, 'budget=smoke')
     assert cfg['attack']['steps'] == 2
     assert cfg['attack']['epsilon'] == .10
     assert cfg['evaluation']['max_samples'] == 128
 
 
 def test_rf_augmentation_unchanged(monkeypatch):
+    # The embedded defense recipe must remain eps=.04 even though the
+    # canonical PGD evaluation profile now uses eps=.10.
     for training, method in [('rf_empirical_pgd_ce', 'pgd'),
                               ('rf_empirical_trades_kl', 'trades')]:
-        opts = (f'model/training={training}', 'action=train_nids')
-        old = configured(monkeypatch, 'pgd', *opts)
-        new = configured(monkeypatch, 'pgd_eval', *opts)
-        a = new['model']['training']['empirical_at']['attack']
-        assert a == old['model']['training']['empirical_at']['attack']
+        cfg = configured(monkeypatch, 'pgd',
+                         f'model/training={training}', 'action=train_nids')
+        a = cfg['model']['training']['empirical_at']['attack']
         assert a['name'] == method
         assert (a['epsilon'], a['alpha'], a['steps']) == (.04, .01, 10)
         assert a['physical_finalizer'] == 'lattice'
 
 
+def test_lee_native_fgsm_recipe_is_not_canonical_evaluation(monkeypatch):
+    cfg = configured(monkeypatch, 'fgsm')
+    assert cfg['attack']['epsilon'] == .10
+    # Lee calibration constructs its own frozen FGSM, not the Hydra attack.
+    assert LEE_PRODUCER['epsilon'] == .01
+    assert LEE_PRODUCER['targeted'] is True
+    assert LEE_PRODUCER['target_label'] == 0
+    assert LEE_PRODUCER['physical_finalizer'] == 'hard_linf_budget_aware'
+
+
 @pytest.mark.parametrize('profile', ['smoke', 'research'])
 def test_tdtce_fit_identity_unchanged(monkeypatch, profile):
     old = configured(monkeypatch, 'tdtce', f'budget={profile}')
-    new = configured(monkeypatch, 'tdtce_eval', f'budget={profile}')
+    new = configured(monkeypatch, 'tdtce_unbounded', f'budget={profile}')
     a, b = old['attack'], new['attack']
     assert training_configuration(a) == training_configuration(b)
+    assert b['name'] == 'tdtce'
     assert a['checkpoint'] == b['checkpoint'] and a['variant'] == b['variant']
     assert a['epsilon'] == b['epsilon'] == .04
     assert instance(new).final_budget_contract() is None
@@ -86,8 +98,9 @@ def test_pointwise_standalone_and_saved_seed_distinct(monkeypatch):
     a = instance(native)
     assert a.final_budget_contract().epsilon == .03
     assert a.relative_init_fraction is None
-    relative = configured(monkeypatch, 'pointwise_relative_eval')
+    relative = configured(monkeypatch, 'pointwise_relative')
     b = instance(relative)
+    assert relative['attack']['name'] == 'nids_constrained_pointwise'
     assert b.final_budget_contract() is None and b.relative_init_fraction == .50
     assert (b.init_queries, b.max_queries, b.binary_steps) == (10, 1000, 10)
     hybrid = configured(monkeypatch, 'nids_constrained_pointwise',

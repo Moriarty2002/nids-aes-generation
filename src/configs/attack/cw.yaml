@@ -17,4 +17,5 @@ immutable_features: ${dataset.immutable_features}
 # normalizer. No image [0,1] box or float32-to-physical inversion is assumed.
 clip_ranges: ${dataset.clip_ranges}
 variant: "steps${attack.max_steps}_bs${attack.binary_search_steps}_c${attack.initial_const}"
-physical_finalizer: auto
+# Earlier native C&W default: physical_finalizer: auto
+physical_finalizer: lattice

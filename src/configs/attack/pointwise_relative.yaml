@@ -1,4 +1,4 @@
-# Standalone source-relative initialization, not the saved-seed hybrid.
+# Standalone source-relative Pointwise variant; NOT the A2PM-seeded hybrid.
 defaults:
   - nids_constrained_pointwise
   - _self_

@@ -8,7 +8,7 @@ The tables below list the fields and default values from `src/configs/attack/*.y
 
 `evaluation.attack_access=transfer` is an isolation policy, not a claim that every transfer method uses gradients. A2PM and NIDS-constrained Pointwise use surrogate decision queries; TDTCE and Transformer-GAN have distinct training-time surrogate dependencies. Oracle inference and gradient costs are separately metered. Model-independent benign centroid drift uses no surrogate or target feedback for generation.
 
-`physical_finalizer: auto` selects the method's default finalization policy. The `continuous` setting does not round to an integer lattice, while `lattice` applies physical rounding and clipping. For compatible hard-Linf attacks, `hard_linf_budget_aware` selects a legal physical candidate within the registered norm budget. This final step does not replace projection inside the optimizer or the independent gatekeeper. Native FGSM uses the budget-aware finalizer by default, and any alternative should be recorded as a separate experimental treatment.
+`physical_finalizer: auto` selects the method's default finalization policy. The `continuous` setting does not round to an integer lattice, while `lattice` applies physical rounding and clipping. For compatible hard-Linf attacks, `hard_linf_budget_aware` selects a legal physical candidate within the registered norm budget. This final step does not replace projection inside the optimizer or the independent gatekeeper.
 
 ## Feature-space attack profiles
 
@@ -33,14 +33,14 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | :--- | :--- | :--- |
 | `budget_mode` | `native` | `native` keeps the registered hard radius. `unbounded` removes it for supported attack variants. |
 | `name` | `fgsm` | Registered component or experiment-budget identifier. |
-| `epsilon` | `0.01` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
-| `targeted` | `false` | Whether optimizer uses targeted rather than untargeted loss. |
-| `target_label` | `null` | Requested target class. When null, the evaluator generally uses the registered benign class. |
+| `epsilon` | `0.10` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
+| `targeted` | `true` | Whether optimizer uses targeted rather than untargeted loss. |
+| `target_label` | `0` | Requested target class. When null, the evaluator generally uses the registered benign class. |
 | `clip_min` | `null` | Optional normalized-feature lower clipping limit. |
 | `clip_max` | `null` | Optional normalized-feature upper clipping limit. |
 | `immutable_features` | `${dataset.immutable_features}` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `clip_ranges` | `${dataset.clip_ranges}` | Physical field bounds used during attack generation. The independent gatekeeper applies the final checks. |
-| `physical_finalizer` | `auto` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
+| `physical_finalizer` | `hard_linf_budget_aware` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 | `variant` | `eps${attack.epsilon}_${attack.physical_finalizer}` | Immutable human-readable configuration identity used for artifacts. |
 
 ### `attack/bim.yaml`
@@ -49,16 +49,17 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | :--- | :--- | :--- |
 | `budget_mode` | `native` | `native` keeps the registered hard radius. `unbounded` removes it for supported attack variants. |
 | `name` | `bim` | Registered component or experiment-budget identifier. |
-| `epsilon` | `0.01` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
-| `alpha` | `0.002` | Gradient step size or a method-specific optimization coefficient. |
+| `epsilon` | `0.10` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
+| `alpha` | `0.02` | Gradient step size or a method-specific optimization coefficient. |
 | `steps` | `10` | Number of iterative attack updates. |
-| `targeted` | `false` | Whether optimizer uses targeted rather than untargeted loss. |
-| `target_label` | `null` | Requested target class. When null, the evaluator generally uses the registered benign class. |
+| `targeted` | `true` | Whether optimizer uses targeted rather than untargeted loss. |
+| `target_label` | `0` | Requested target class. When null, the evaluator generally uses the registered benign class. |
 | `clip_min` | `null` | Optional normalized-feature lower clipping limit. |
 | `clip_max` | `null` | Optional normalized-feature upper clipping limit. |
+| `clip_ranges` | `${dataset.clip_ranges}` | Wire-derived physical clipping ranges. |
 | `immutable_features` | `${dataset.immutable_features}` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `variant` | `eps${attack.epsilon}_alpha${attack.alpha}_steps${attack.steps}` | Immutable human-readable configuration identity used for artifacts. |
-| `physical_finalizer` | `auto` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
+| `physical_finalizer` | `hard_linf_budget_aware` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 
 ### `attack/pgd.yaml`
 
@@ -66,14 +67,14 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | :--- | :--- | :--- |
 | `budget_mode` | `native` | `native` keeps the registered hard radius. `unbounded` removes it for supported attack variants. |
 | `name` | `pgd` | Registered component or experiment-budget identifier. |
-| `epsilon` | `0.04` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
+| `epsilon` | `0.10` | Perturbation radius in native mode. A supported unbounded variant may still use this value to set its step magnitude. |
 | `alpha` | `0.01` | Gradient step size or a method-specific optimization coefficient. |
 | `steps` | `40` | Number of iterative attack updates. |
 | `targeted` | `true` | Whether optimizer uses targeted rather than untargeted loss. |
 | `target_label` | `0` | Requested target class. When null, the evaluator generally uses the registered benign class. |
 | `clip_min` | `null` | Optional normalized-feature lower clipping limit. |
 | `clip_max` | `null` | Optional normalized-feature upper clipping limit. |
-| `physical_finalizer` | `lattice` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
+| `physical_finalizer` | `hard_linf_budget_aware` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 | `clip_ranges` | `${dataset.clip_ranges}` | Physical field bounds used during attack generation. The independent gatekeeper applies the final checks. |
 | `immutable_features` | `${dataset.immutable_features}` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `variant` | `eps${.epsilon}_steps${.steps}` | Immutable human-readable configuration identity used for artifacts. |
@@ -98,7 +99,7 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | `immutable_features` | `${dataset.immutable_features}` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `clip_ranges` | `${dataset.clip_ranges}` | Physical field bounds used during attack generation. The independent gatekeeper applies the final checks. |
 | `variant` | `steps${attack.max_steps}_bs${attack.binary_search_steps}_c${attack.initial_const}` | Immutable human-readable configuration identity used for artifacts. |
-| `physical_finalizer` | `auto` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
+| `physical_finalizer` | `lattice` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 
 ### `attack/deepfool.yaml`
 
@@ -132,10 +133,11 @@ Each entry in `params.patterns` is an ordered pattern definition. The default li
 | `direction` | `auto` | Direction of saliency search (`auto` resolves from target). |
 | `clip_min` | `null` | Optional normalized-feature lower clipping limit. |
 | `clip_max` | `null` | Optional normalized-feature upper clipping limit. |
+| `clip_ranges` | `${dataset.clip_ranges}` | Wire-derived physical clipping ranges. |
 | `immutable_features` | `${dataset.immutable_features}` | Fields that attacks cannot modify. The independent gatekeeper checks them. |
 | `saliency_epsilon` | `1e-12` | Numerical tolerance when comparing saliency values. |
 | `variant` | `theta${attack.theta}_l0${attack.max_perturbation_ratio}` | Immutable human-readable configuration identity used for artifacts. |
-| `physical_finalizer` | `auto` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
+| `physical_finalizer` | `lattice` | Physical finalization applied after generation. Select `auto`, `continuous`, `lattice` or `hard_linf_budget_aware` where supported. |
 
 ### `attack/nids_constrained_pointwise.yaml`
 

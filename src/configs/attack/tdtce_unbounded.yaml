@@ -1,4 +1,4 @@
-# Paper-aligned evaluation of the existing fitted generator.
+# Distinct paper-aligned unbounded evaluation of the existing fitted TDTCE generator.
 # Retain its inherited variant, epsilon and training identity/checkpoint path.
 defaults:
   - tdtce
